@@ -198,7 +198,12 @@ transition S on EventPattern where Guard {
 }
 ```
 
-- `S`, `T` are `State` variants; exactly one `next` is required.
+- `S`, `T` are `State` variants; exactly one `next` is required. This is a
+  deliberate design choice, not an omission: NO implicit or invisible transition
+  exists - a transition that stays in its own state is written explicitly as
+  `next <same-state>`, and a body with no `next` is ill-formed. Rationale:
+  implicit behaviour routinely leads to subtle errors, so the language keeps
+  every transition explicit and visible even at the cost of some extra code.
 - The event pattern selects a variant of an event group and constrains its
   payload fields. Field patterns: `_` (wildcard), `name` (bind the field to
   `name`), an integer/boolean literal, or `Enum::Variant`; a named pattern

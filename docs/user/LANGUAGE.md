@@ -208,6 +208,12 @@ transition <state> on <event_pattern> where <guard> {
 }
 ```
 
+Every transition carries **exactly one explicit `next`** - there is no implicit or
+invisible transition. A transition that stays in its own state must say so with
+`next <same-state>`; a body with no `next` is a parse error. This is a deliberate
+design choice: implicit behaviour routinely leads to subtle errors, so RFS keeps
+everything explicit and visible even where it costs a little extra code.
+
 ### Event patterns
 
 The pattern selects an event variant and constrains its payload fields:

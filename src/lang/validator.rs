@@ -310,7 +310,7 @@ pub fn validate_module(module: &Module) -> Vec<ValidationError> {
     }
 
     for p in module.properties.iter().chain(module.assumptions.iter()) {
-        if let Err(e) = type_formula(&p.formula, &env0, &mut Vec::new()) {
+        if let Err(e) = type_formula(&p.formula, module, &env0, &mut Vec::new()) {
             errors.push(ValidationError::new(format!(
                 "module '{}' property '{}': {}",
                 module.name, p.name, e
@@ -358,18 +358,26 @@ fn pattern_variant_name(p: &PatternVariant) -> &str {
     }
 }
 
-fn validate_event_pattern(
-    pattern: &EventPattern,
-    module: &Module,
-    env: &mut Env,
+/// Structural validation of an event/output PATTERN against a list of declared
+/// constructor groups - group existence, V7 variant existence, field-count match,
+/// unit/struct-shape match, and per-field literal fit (V8a). NO binding management:
+/// a named field is treated purely as a pattern expression (`Bind` passes the fit
+/// check unconditionally), so this serves BOTH the transition path (which adds binding
+/// management on top) and the formula path (task 4B / P5 - formula patterns are
+/// structurally validated like transitions but introduce no usable bindings, task 3F).
+/// `kind` is "event" or "output" for the error messages.
+fn validate_pattern_structure(
+    groups: &[ConstructorGroup],
+    kind: &str,
+    group_name: &str,
+    variant: &Option<PatternVariant>,
 ) -> Result<(), String> {
-    let group = module
-        .events
+    let group = groups
         .iter()
-        .find(|g| g.name == pattern.group)
-        .ok_or_else(|| format!("unknown event group '{}'", pattern.group))?;
+        .find(|g| g.name == group_name)
+        .ok_or_else(|| format!("unknown {} group '{}'", kind, group_name))?;
 
-    let Some(variant) = &pattern.variant else {
+    let Some(variant) = variant else {
         return Ok(());
     };
 
@@ -383,8 +391,8 @@ fn validate_event_pattern(
         })
         .ok_or_else(|| {
             format!(
-                "unknown event variant '{}' in group '{}'",
-                vname, group.name
+                "unknown {} variant '{}' in group '{}'",
+                kind, vname, group.name
             )
         })?;
 
@@ -398,12 +406,68 @@ fn validate_event_pattern(
         ) => {
             if fields.len() != pfields.len() {
                 return Err(format!(
-                    "event variant '{}' has {} fields, pattern has {}",
+                    "{} variant '{}' has {} fields, pattern has {}",
+                    kind,
                     vname,
                     fields.len(),
                     pfields.len()
                 ));
             }
+            for (f, pf) in fields.iter().zip(pfields.iter()) {
+                pattern_expr_compatible(&pf.pattern, &f.ty)
+                    .map_err(|e| format!("field '{}': {}", f.name, e))?;
+            }
+            Ok(())
+        }
+        (ConstructorVariant::Unit { .. }, PatternVariant::Struct { .. }) => Err(format!(
+            "{} variant '{}' is unit but pattern has fields",
+            kind, vname
+        )),
+        (ConstructorVariant::Struct { .. }, PatternVariant::Unit { .. }) => Err(format!(
+            "{} variant '{}' has fields but pattern is unit",
+            kind, vname
+        )),
+    }
+}
+
+fn validate_event_pattern(
+    pattern: &EventPattern,
+    module: &Module,
+    env: &mut Env,
+) -> Result<(), String> {
+    // Structural checks (group / variant / arity / unit-struct / fit) shared with
+    // the formula path (task 4B / P5). Binding management follows.
+    validate_pattern_structure(&module.events, "event", &pattern.group, &pattern.variant)?;
+
+    // Transition-only: a named field binds a usable variable. The structural pass
+    // just proved the group and variant exist, so re-locate the declared fields to
+    // type each binding and reject duplicate names (the `unwrap`s are unreachable -
+    // a missing group/variant would have failed the structural pass above).
+    if let Some(PatternVariant::Struct {
+        fields: pfields, ..
+    }) = &pattern.variant
+    {
+        let vname = pattern_variant_name(
+            pattern
+                .variant
+                .as_ref()
+                .expect("matched a struct pattern above"),
+        )
+        .to_string();
+        let group = module
+            .events
+            .iter()
+            .find(|g| g.name == pattern.group)
+            .expect("structural pass proved the group exists");
+        let decl = group
+            .variants
+            .iter()
+            .find(|v| match v {
+                ConstructorVariant::Unit { name } => name == &vname,
+                ConstructorVariant::Struct { name, .. } => name == &vname,
+            })
+            .expect("structural pass proved the variant exists");
+        if let ConstructorVariant::Struct { fields, .. } = decl {
             let mut seen = HashSet::new();
             for (f, pf) in fields.iter().zip(pfields.iter()) {
                 if let Some(name) = &pf.name {
@@ -412,20 +476,10 @@ fn validate_event_pattern(
                     }
                     env.bindings.insert(name.clone(), type_to_expr_type(&f.ty));
                 }
-                pattern_expr_compatible(&pf.pattern, &f.ty)
-                    .map_err(|e| format!("field '{}': {}", f.name, e))?;
             }
-            Ok(())
         }
-        (ConstructorVariant::Unit { .. }, PatternVariant::Struct { .. }) => Err(format!(
-            "event variant '{}' is unit but pattern has fields",
-            vname
-        )),
-        (ConstructorVariant::Struct { .. }, PatternVariant::Unit { .. }) => Err(format!(
-            "event variant '{}' has fields but pattern is unit",
-            vname
-        )),
     }
+    Ok(())
 }
 
 fn pattern_expr_compatible(pe: &PatternExpr, ty: &Type) -> Result<(), String> {
@@ -769,15 +823,20 @@ pub fn is_safety_formula(f: &Formula) -> bool {
     }
 }
 
-pub fn type_formula(f: &Formula, env: &Env, warns: &mut Vec<String>) -> Result<(), String> {
+pub fn type_formula(
+    f: &Formula,
+    module: &Module,
+    env: &Env,
+    warns: &mut Vec<String>,
+) -> Result<(), String> {
     match f {
         Formula::Expr { expr } => {
             let ty = type_expr(expr, env, warns)?;
             ty.must_bool("formula expression")?;
             Ok(())
         }
-        Formula::InputIs { pattern } => check_pattern_group(pattern, env, true),
-        Formula::OutputHas { pattern } => check_output_pattern_group(pattern, env),
+        Formula::InputIs { pattern } => check_pattern_group(pattern, module, env),
+        Formula::OutputHas { pattern } => check_output_pattern_group(pattern, module, env),
         // `eventually (p)` produces a boolean formula; its body must
         // type-check as boolean like any other temporal body.
         Formula::Not { inner }
@@ -785,33 +844,38 @@ pub fn type_formula(f: &Formula, env: &Env, warns: &mut Vec<String>) -> Result<(
         | Formula::Always { inner }
         | Formula::BoundedAlways { inner, .. }
         | Formula::BoundedEventually { inner, .. }
-        | Formula::Eventually { inner } => type_formula(inner, env, warns),
+        | Formula::Eventually { inner } => type_formula(inner, module, env, warns),
         // `p until q` produces a boolean formula; both operands must
         // type-check as boolean.
         Formula::And { left, right }
         | Formula::Or { left, right }
         | Formula::Implies { left, right }
         | Formula::Until { left, right } => {
-            type_formula(left, env, warns)?;
-            type_formula(right, env, warns)
+            type_formula(left, module, env, warns)?;
+            type_formula(right, module, env, warns)
         }
     }
 }
 
-fn check_pattern_group(pattern: &EventPattern, env: &Env, is_input: bool) -> Result<(), String> {
-    // Formula patterns introduce no usable bindings (task 3F): a named field is a
-    // labeled wildcard - both MC backends render PatternExpr::Bind as a
-    // no-constraint match (ref_mc.rs::input_matches / smt_plan.rs::resolve_input_is),
-    // and the bound name is not referenceable anywhere in a formula. Mirrors
-    // check_output_pattern_group, which never restricted names - this removes the
-    // input/output asymmetry flagged by V1_R_R_AUDIT.md (row V17).
-    let _ = (pattern, env, is_input);
-    Ok(())
+fn check_pattern_group(pattern: &EventPattern, module: &Module, env: &Env) -> Result<(), String> {
+    // Task 4B / P5: formula input patterns are structurally validated EXACTLY like
+    // transitions (group / variant / arity / unit-struct / literal fit) - closing the
+    // silent-never-matches family (incl. the Group(_) trap) the old no-op left open.
+    // Named fields remain labeled wildcards (task 3F): the structural check passes
+    // `Bind` unconditionally and introduces no binding, so a named field still
+    // constrains nothing and is not referenceable in a formula.
+    let _ = env;
+    validate_pattern_structure(&module.events, "event", &pattern.group, &pattern.variant)
 }
 
-fn check_output_pattern_group(pattern: &OutputPattern, env: &Env) -> Result<(), String> {
-    let _ = (pattern, env);
-    Ok(())
+fn check_output_pattern_group(
+    pattern: &OutputPattern,
+    module: &Module,
+    env: &Env,
+) -> Result<(), String> {
+    // Task 4B / P5: the same structural validation for output_has patterns.
+    let _ = env;
+    validate_pattern_structure(&module.outputs, "output", &pattern.group, &pattern.variant)
 }
 
 // ---------------------------------------------------------------------------
@@ -921,7 +985,7 @@ pub fn module_warnings(module: &Module) -> Vec<String> {
         }
     }
     for p in module.properties.iter().chain(module.assumptions.iter()) {
-        let _ = type_formula(&p.formula, &env0, &mut w);
+        let _ = type_formula(&p.formula, module, &env0, &mut w);
     }
 
     // Unreachable states (guards ignored: reachability is over-approximated).
@@ -1411,22 +1475,102 @@ mod tests {
     }
 
     #[test]
-    fn formula_pattern_structural_checks_absent_by_design() {
-        // Formula patterns NEVER had structural checks (task 3F finding):
-        // check_pattern_group / check_output_pattern_group are no-ops, so an
-        // unknown group, an arity mismatch, or an out-of-range literal inside
-        // a formula input_is validates and is soundly VACUOUS in both MC modes
-        // (the atom can never match). Pin the absence so nobody "restores" a
-        // check that never existed.
-        for src in [
-            "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Nope(Q(_))) -> state == A) ; }",
-            "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Recv(Ack(x, y))) -> state == A) ; }",
-            "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Recv(Ack(300))) -> state == A) ; }",
-        ] {
+    fn formula_pattern_structural_checks_present() {
+        // Task 4B / P5 (flips the old absent-by-design pin): formula patterns are now
+        // structurally validated EXACTLY like transitions - an unknown group, an arity
+        // mismatch, or an out-of-range literal inside a formula input_is is REJECTED up
+        // front instead of silently never matching. Each shape carries the transition-
+        // side message.
+        let cases = [
+            (
+                "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Nope(Q(_))) -> state == A) ; }",
+                "unknown event group 'Nope'",
+            ),
+            (
+                "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Recv(Ack(x, y))) -> state == A) ; }",
+                "event variant 'Ack' has 1 fields, pattern has 2",
+            ),
+            (
+                "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Recv(Ack(300))) -> state == A) ; }",
+                "literal 300 does not fit bit<8>",
+            ),
+        ];
+        for (src, want) in cases {
+            let m = module_from(src);
+            let errs = validate_module(&m);
+            assert!(
+                errs.iter().any(|e| e.message.contains(want)),
+                "formula pattern must be rejected with '{want}': {src} -> {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn formula_group_underscore_trap_rejected_like_transition() {
+        // The Group(_) trap: `_` in VARIANT position is a unit-variant name, not a
+        // wildcard. With no `_` variant declared, a formula pattern naming it is rejected
+        // with the exact transition-side V7 text (task 4B closes the trap by rejection,
+        // not by P2's reinterpretation of `_` as any-variant).
+        let m = module_from(
+            "module m { enum State { A } initial A event Wake(W(src: bit<8>)) \
+             prop p : always (input_is(Wake(_)) -> state == A) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e
+                .message
+                .contains("unknown event variant '_' in group 'Wake'")),
+            "formula Group(_) must be rejected like a transition: {errs:?}"
+        );
+        // The output_has analog carries the output-side message.
+        let m = module_from(
+            "module m { enum State { A } initial A event E output O(W(v: bit<8>)) \
+             prop p : always (output_has(O(_)) -> state == A) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e
+                .message
+                .contains("unknown output variant '_' in group 'O'")),
+            "formula output Group(_) must be rejected like a transition: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn formula_declared_underscore_variant_still_accepted() {
+        // A unit variant CAN be declared literally named `_` (event E(_) -> Input::E__);
+        // P5 applies the ordinary V7 check, so a formula pattern naming that REAL variant
+        // still validates - no special-casing of `_`.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(_) \
+             prop p : always (input_is(E(_)) -> state == A) ; }",
+        );
+        assert!(
+            validate_module(&m).is_empty(),
+            "a declared `_` variant must be matchable in a formula: {:?}",
+            validate_module(&m)
+        );
+    }
+
+    #[test]
+    fn formula_pattern_valid_shapes_still_validate() {
+        // No over-rejection: every structurally-valid formula pattern still validates -
+        // bare group, a real unit variant, `_` wildcard fields, named (labeled-wildcard)
+        // binds, a fitting integer literal, and a valid Enum::Variant path.
+        let ok = [
+            "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Recv) -> state == A) ; }",
+            "module m { enum State { A } initial A event Recv(Syn) prop p : always (input_is(Recv(Syn)) -> state == A) ; }",
+            "module m { enum State { A } initial A event Recv(Ack(x: bit<8>, y: bool)) prop p : always (input_is(Recv(Ack(_, _))) -> state == A) ; }",
+            "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Recv(Ack(n))) -> state == A) ; }",
+            "module m { enum State { A } initial A event Recv(Ack(x: bit<8>)) prop p : always (input_is(Recv(Ack(5))) -> state == A) ; }",
+            "module m { enum State { A } initial A enum Color { Red, Green } event Go(C(c: Color)) prop p : always (input_is(Go(C(Color::Red))) -> state == A) ; }",
+        ];
+        for src in ok {
             let m = module_from(src);
             assert!(
                 validate_module(&m).is_empty(),
-                "formula patterns are structurally unchecked by design: {src}"
+                "valid formula pattern must still validate: {src} -> {:?}",
+                validate_module(&m)
             );
         }
     }

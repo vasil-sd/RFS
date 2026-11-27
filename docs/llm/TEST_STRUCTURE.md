@@ -1,4 +1,4 @@
-<!-- llm-budget: 1507 -->
+<!-- llm-budget: 1510 -->
 # RFS Test Structure - function and type inventory
 
 Complete, dependency-annotated inventory of every function and every data
@@ -825,7 +825,6 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/lang/validator.rs::tests::liveness_operators_are_not_safety_formulas | src/lang/validator.rs::tests::liveness_module, src/lang/validator.rs::is_safety_formula, src/lang/ir.rs::Formula | Inline unit tests, Validator | behavior pinning | eventually and until formulas are not safety formulas (they leave the monitor subset). |  |
 | src/lang/validator.rs::tests::formula_input_is_named_fields_validate |  |  |  | task 3I: named-field formula input_is validates (V17 lift). |  |
 | src/lang/validator.rs::tests::transition_pattern_field_typing_still_fires |  |  |  | task 3I: transition-pattern V8a field typing still fires (narrowness). |  |
-| src/lang/validator.rs::tests::formula_pattern_structural_checks_absent_by_design |  |  |  | task 3I: formula patterns have no structural checks by design (vacuity pin). |  |
 | src/lang/validator.rs::tests::rule4_positive_out_of_range_is_an_error_naming_the_cast |  | Inline unit tests, Validator | behavior pinning | x + 300 on bit<8> is a validation error naming the value, width, and the bit<8>(...) cast escape (task 3L rule 4) |  |
 | src/lang/validator.rs::tests::rule4_masked_constant_folds_positive_and_validates |  | Inline unit tests, Validator | behavior pinning | (300 & 255) folds to positive 44 which fits bit<8> - no diagnostic (a mask is just a bitwise op under rule 1) |  |
 | src/lang/validator.rs::tests::rule4_negative_fitting_is_a_warning_not_an_error |  | Inline unit tests, Validator | behavior pinning | init -5 on bit<4> validates with the pinned implicit-conversion warning (value 11) via module_warnings (task 3L rule 4) |  |
@@ -838,6 +837,10 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/lang/validator.rs::tests::constant_expression_overflow_is_an_error |  | Inline unit tests, Validator | behavior pinning | (2^64-1)^2 exceeds i128::MAX - the fold errors with the pinned message, never a silent wrap (task 3L rule 1) |  |
 | src/lang/validator.rs::tests::shift_refinement_constant_value_variable_amount_takes_amount_width |  | Inline unit tests, Validator | behavior pinning | 1 << k with k: bit<3> types as bit<3> (was bit<8> pre-3L) and validates against a bit<3> var; 1 << 4 stays a full-precision constant (task 3L rule 2) |  |
 | src/lang/validator.rs::tests::bitwise_two_complement_pins_validate |  | Inline unit tests, Validator | behavior pinning | 2 + -3 == -1, 2 + ((-1) & 1) == 3, 2 + (-4) & 3 == 2 all validate (two's-complement interpretation of negative constants in bitwise ops, task 3L rule 1) |  |
+| src/lang/validator.rs::tests::formula_pattern_structural_checks_present |  |  |  | task 4B / P5 (flips the old absent-by-design pin): unknown group, arity mismatch, and non-fitting literal in a formula input_is are now rejected with the transition-side messages. |  |
+| src/lang/validator.rs::tests::formula_group_underscore_trap_rejected_like_transition |  |  |  | task 4B: the Group(_) trap - input_is(Wake(_)) / output_has(O(_)) with no declared _ variant are rejected with the exact transition-side V7 text (event and output forms). |  |
+| src/lang/validator.rs::tests::formula_declared_underscore_variant_still_accepted |  |  |  | task 4B: a unit variant declared literally named _ (event E(_)) is still matchable in a formula - P5 applies the ordinary V7 check with no _ special-casing. |  |
+| src/lang/validator.rs::tests::formula_pattern_valid_shapes_still_validate |  |  |  | task 4B: no over-rejection - bare group, real unit variant, _ wildcard fields, named labeled-wildcard binds, a fitting literal, and a valid Enum::Variant path all still validate in formula patterns. |  |
 | src/json/json_rw.rs::tests::writer_escapes_specials | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | quote/backslash and the six control escapes render as \" \\ \b \t \n \f \r. |  |
 | src/json/json_rw.rs::tests::writer_escapes_control_chars_as_u00xx | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | U+0001 and U+001B become \u00XX; DEL (0x7F) stays raw - JSON only mandates escaping U+0000..=U+001F. |  |
 | src/json/json_rw.rs::tests::writer_keeps_non_ascii_raw | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | non-ASCII text (accented, arrow, CJK, emoji) is emitted unescaped. |  |

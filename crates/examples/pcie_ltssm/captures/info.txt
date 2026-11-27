@@ -1,0 +1,27 @@
+module pcie_ltssm
+  initial state: Detect
+  enums:
+    State: Detect, Polling, Configuration, L0, Recovery, L1, Disabled
+  events:
+    Ts1: Ts1
+    Ts2: Ts2
+    SpeedChange: S(s: bit<3>)
+    DataTLP: DataTLP
+    EnterLowPower: EnterLowPower
+    Wake: Wake
+    Error: Error
+  outputs:
+    SendTs1: SendTs1
+    SendTs2: SendTs2
+    SendData: SendData
+    DisableLink: DisableLink
+  variables:
+    link_speed: bit<3> = 0
+    ts_count: bit<4> = 0
+  transitions: 13
+  properties:
+    data_only_in_l0: always (output_has(SendData) -> (state == L0)) - monitored
+    valid_speed_in_l0: always ((state == L0) -> (link_speed > 0)) - monitored
+    reaches_l0_or_disabled: always (bounded_eventually[32] ((state == L0) || (state == Disabled))) - monitored
+  assumptions: (none)
+

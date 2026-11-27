@@ -1,0 +1,28 @@
+module raft_election_log
+  initial state: Follower
+  enums:
+    State: Follower, Candidate, Leader
+  events:
+    ElectionTimeout: ElectionTimeout
+    VoteReq: T(t: bit<5>, id: bit<3>)
+    VoteGranted: VoteGranted
+    VoteRejected: VoteRejected
+    Heartbeat: H(t: bit<5>, leader: bit<3>)
+    AppendOk: A(idx: bit<5>)
+  outputs:
+    RequestVote: RequestVote
+    GrantVote: GrantVote
+    RejectVote: RejectVote
+    DeclareLeader: DeclareLeader
+    AppendEntry: AppendEntry
+  variables:
+    term: bit<5> = 0
+    votes: bit<3> = 0
+    last_log_index: bit<5> = 0
+    append_advanced: bool = false
+  transitions: 10
+  properties:
+    single_leader_per_term: always ((state == Leader) -> (votes >= 3)) - monitored
+    log_append_only_advances: always (output_has(AppendEntry) -> append_advanced) - monitored
+  assumptions: (none)
+

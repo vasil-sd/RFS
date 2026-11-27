@@ -1,0 +1,22 @@
+module cache_writeback
+  initial state: Idle
+  enums:
+    State: Idle, Writeback
+  events:
+    Write: Write
+    Read: Read
+    Replace: Replace
+    Invalidate: I(t: bit<8>)
+    WritebackDone: WritebackDone
+  outputs:
+    ServeRead: ServeRead
+    Writeback: Writeback
+  variables:
+    line_state: bit<2> = 0
+    dirty_data_held: bool = false
+  transitions: 8
+  properties:
+    no_data_loss: always ((line_state == 0) -> !dirty_data_held) - monitored
+    no_stale_read: always (output_has(ServeRead) -> (line_state != 0)) - monitored
+  assumptions: (none)
+

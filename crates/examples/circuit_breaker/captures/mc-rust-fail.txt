@@ -1,0 +1,14 @@
+FAIL
+model-check summary: status=fail states=4 transitions=13 max_depth=3 reason=property-violation label=no_request_while_open step=4
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 136 bytes
+property violation: no_request_while_open
+  violation step: 4
+  vars at violation step: Vars { failures: 3, cooldown: 4, probes: 0 }
+counterexample trace:
+  initial state=State::Closed vars=Vars { failures: 0, cooldown: 0, probes: 0 }
+  step 0 input=Input::Failure outputs=[] from=State::Closed to=State::Closed vars=Vars { failures: 1, cooldown: 0, probes: 0 }
+  step 1 input=Input::Failure outputs=[] from=State::Closed to=State::Closed vars=Vars { failures: 2, cooldown: 0, probes: 0 }
+  step 2 input=Input::Failure outputs=[] from=State::Closed to=State::Open vars=Vars { failures: 3, cooldown: 4, probes: 0 }
+  step 3 input=Input::Request outputs=[Output::AllowRequest] from=State::Open to=State::Open vars=Vars { failures: 3, cooldown: 4, probes: 0 }

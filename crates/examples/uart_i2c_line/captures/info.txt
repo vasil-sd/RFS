@@ -1,0 +1,23 @@
+module uart_i2c_line
+  initial state: Idle
+  enums:
+    State: Idle, Receiving, StopBit, FramingError
+  events:
+    StartBit: StartBit
+    DataBit: DataBit
+    StopOk: StopOk
+    StopBad: StopBad
+    I2cAck: A(ack: bool)
+  outputs:
+    EmitByte: EmitByte
+    FramingErr: FramingErr
+  variables:
+    bit_index: bit<4> = 0
+    frame_complete: bool = false
+    i2c_ack: bool = false
+  transitions: 7
+  properties:
+    no_byte_mid_frame: always (output_has(EmitByte) -> frame_complete) - monitored
+    no_byte_on_framing_error: always (output_has(FramingErr) -> !output_has(EmitByte)) - monitored
+  assumptions: (none)
+

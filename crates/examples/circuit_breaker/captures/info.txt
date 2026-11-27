@@ -1,0 +1,23 @@
+module circuit_breaker
+  initial state: Closed
+  enums:
+    State: Closed, Open, HalfOpen
+  events:
+    Request: Request
+    Success: Success
+    Failure: Failure
+    Tick: Tick
+  outputs:
+    AllowRequest: AllowRequest
+    BlockRequest: BlockRequest
+    ProbeRequest: ProbeRequest
+  variables:
+    failures: bit<3> = 0
+    cooldown: bit<4> = 0
+    probes: bit<2> = 0
+  transitions: 15
+  properties:
+    no_request_while_open: always ((state == Open) -> !output_has(AllowRequest)) - monitored
+    half_open_single_probe: always ((probes <= 1)) - monitored
+  assumptions: (none)
+

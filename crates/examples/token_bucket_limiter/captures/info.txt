@@ -1,0 +1,18 @@
+module token_bucket_limiter
+  initial state: Idle
+  enums:
+    State: Idle, Serving, Throttled
+  events:
+    Refill: R(n: bit<6>)
+    Request: Request
+  outputs:
+    Admit: Admit
+    Delay: Delay
+  variables:
+    tokens: bit<6> = 0
+    capacity: bit<6> = 8
+  transitions: 11
+  properties:
+    tokens_bounded: always ((tokens <= capacity)) - monitored
+  assumptions: (none)
+

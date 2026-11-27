@@ -1,0 +1,47 @@
+# rfs 1.0
+# cache_writeback - FAILING VARIANT (Phase 18 C5): the writeback-before-replace guard is removed, so a dirty line is replaced without being written back. The original spec is pass.rfs. a single-line cache controller with write-back coherence -
+# a line is Invalid or Modified, a write makes it dirty, and a dirty line MUST be written
+# back to memory before it is replaced or invalidated (no data loss). The safety core is the
+# WRITEBACK-BEFORE-REPLACE guard: replacing or invalidating a dirty line first takes the
+# controller into the Writeback state; only once the writeback completes is the line actually
+# dropped. Rationale: a digital-cache coherence model - "a dirty line is written back before
+# it is replaced" (no data loss) and "no stale read is served after an invalidate" (coherence
+# safety), pinned by the dirty_data_held witness.
+module cache_writeback {
+  enum State { Idle, Writeback }
+  initial Idle
+
+  event Write
+  event Read
+  event Replace
+  event Invalidate(I(t: bit<8>))
+  event WritebackDone
+
+  output ServeRead
+  output Writeback
+
+  # Line coherence state: 0 = Invalid, 3 = Modified (dirty).
+  var line_state: bit<2> init 0
+  # Witness: true iff this line holds dirty data that has NOT yet been written back.
+  var dirty_data_held: bool init false
+
+  # No data loss: an invalid line never holds unwritten-back dirty data.
+  prop no_data_loss : always (line_state == 0 -> !dirty_data_held) ;
+  # Coherence safety: a read is served only from a valid (non-invalidated) line.
+  prop no_stale_read : always (output_has(ServeRead) -> line_state != 0) ;
+
+  # A write makes the line Modified / dirty (write-allocate if it was invalid).
+  transition Idle on Write { next Idle; set line_state = 3; set dirty_data_held = true; }
+  # A read is served only from a valid line.
+  transition Idle on Read where line_state != 0 { next Idle; emit ServeRead; }
+  // DEFECT: the writeback-before-replace guard is gone - a dirty line is replaced directly,
+  // dropping unwritten-back dirty data (dirty_data_held stays true).
+  transition Idle on Replace { next Idle; set line_state = 0; }
+  # A coherence invalidate of a dirty line also requires a writeback first.
+  transition Idle on Invalidate(I(t)) where dirty_data_held { priority 1; next Writeback; emit Writeback; }
+  transition Idle on Invalidate(I(t)) where !dirty_data_held { priority 2; next Idle; set line_state = 0; }
+  # The writeback completes: only now is the line actually dropped (clean).
+  transition Writeback on WritebackDone { next Idle; set line_state = 0; set dirty_data_held = false; }
+  # A stray writeback-done while idle is absorbed (defensive).
+  transition Idle on WritebackDone { next Idle; }
+}

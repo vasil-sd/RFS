@@ -1,0 +1,46 @@
+# rfs 1.0
+# two_phase_commit (Phase 18 C2): a two-phase-commit PARTICIPANT state machine - the
+# atomicity half of 2PC. The participant votes yes on a prepare (entering the in-doubt /
+# Prepared state) and then commits or aborts ONLY on the coordinator's explicit decision.
+# The safety core is the COORDINATOR-DECISION guard: the participant never commits on its
+# own - it waits out recovery timeouts until the coordinator's Commit/Abort arrives, which
+# is what gives 2PC its all-or-nothing atomicity. Rationale: classic atomic-commit safety -
+# "no commit without a coordinator commit" and "an in-doubt participant always resolves."
+module two_phase_commit {
+  enum State { Idle, Prepared, Committed, Aborted }
+  initial Idle
+
+  event Prepare(P(txn: bit<8>))
+  event CommitDecision
+  event AbortDecision
+  event Timeout
+
+  output VoteYes
+  output DoCommit
+  output DoAbort
+
+  # The coordinator's commit decision has been received (the only thing that may commit).
+  var decision: bool init false
+  var prepared: bool init false
+  # Recovery-timeout count while in-doubt (the participant keeps polling the coordinator).
+  var timeout_count: bit<3> init 0
+
+  # Atomicity: the participant commits only on the coordinator's explicit decision.
+  prop no_commit_without_coordinator : always (state == Committed -> decision) ;
+  # An in-doubt participant always resolves to a terminal decision.
+  prop in_doubt_resolves : always (state == Prepared -> bounded_eventually[8] (state == Committed || state == Aborted)) ;
+  # The coordinator recovers and issues a decision within every 6 samples while in-doubt.
+  assume coord_recovers : always (state == Prepared -> bounded_eventually[6] (input_is(CommitDecision) || input_is(AbortDecision))) ;
+
+  # Vote yes on a well-formed prepare and enter the in-doubt / Prepared state.
+  transition Idle on Prepare(P(txn)) { next Prepared; set prepared = true; emit VoteYes; }
+  # The COORDINATOR-DECISION guard: commit only when the coordinator says so.
+  transition Prepared on CommitDecision { next Committed; set decision = true; emit DoCommit; }
+  transition Prepared on AbortDecision { next Aborted; set decision = true; emit DoAbort; }
+  # A recovery timeout does NOT decide - it just keeps waiting for the coordinator.
+  transition Prepared on Timeout { next Prepared; set timeout_count = timeout_count + 1; }
+  # Terminal states absorb timeouts (the assumption must be satisfiable everywhere).
+  transition Committed on Timeout { next Committed; }
+  transition Aborted on Timeout { next Aborted; }
+  transition Idle on Timeout { next Idle; }
+}

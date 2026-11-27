@@ -1,0 +1,48 @@
+# rfs 1.0
+# uart_i2c_line (Phase 18 C7): a bit-level UART receive line machine - idle -> start-bit ->
+# data-bits -> stop-bit, with framing-error detection on a bad stop bit - plus an I2C
+# ack/nak handler. The safety core is the FRAME-COMPLETE guard: a byte is emitted only once
+# the full frame (start + 8 data bits + a VALID stop bit) has been received - never mid-frame,
+# and never on a framing error. Rationale: bit-level protocol sequencing - "no byte is emitted
+# mid-transmission" (frame atomicity) and "a framing error is detected on a bad stop bit"
+# (safety), pinned by the frame_complete witness. This spec also becomes a no_std cargo-member
+# crate in task 7.
+module uart_i2c_line {
+  enum State { Idle, Receiving, StopBit, FramingError }
+  initial Idle
+
+  event StartBit
+  event DataBit
+  event StopOk
+  event StopBad
+  event I2cAck(A(ack: bool))
+
+  output EmitByte
+  output FramingErr
+
+  # Bit index within the current frame (0..8; a full frame is start + 8 data + stop).
+  var bit_index: bit<4> init 0
+  # Witness: true iff the most recent frame completed with a valid stop bit.
+  var frame_complete: bool init false
+  # I2C ack flag (the last ack/nak seen on the bus).
+  var i2c_ack: bool init false
+
+  # Frame atomicity: a byte is emitted only once the frame is complete (valid stop bit).
+  prop no_byte_mid_frame : always (output_has(EmitByte) -> frame_complete) ;
+  # A framing error and a byte emit are mutually exclusive (a bad stop never emits a byte).
+  prop no_byte_on_framing_error : always (output_has(FramingErr) -> !output_has(EmitByte)) ;
+
+  # A start bit begins a new frame.
+  transition Idle on StartBit { next Receiving; set bit_index = 0; set frame_complete = false; }
+  # Receive the 8 data bits; the 8th moves to the stop-bit phase.
+  transition Receiving on DataBit where bit_index < 7 { priority 1; next Receiving; set bit_index = bit_index + 1; }
+  transition Receiving on DataBit where bit_index >= 7 { priority 2; next StopBit; set bit_index = bit_index + 1; }
+  # The FRAME-COMPLETE guard: a valid stop bit completes the frame and emits the byte.
+  transition StopBit on StopOk { next Idle; set frame_complete = true; emit EmitByte; }
+  # A bad stop bit is a framing error - NO byte is emitted.
+  transition StopBit on StopBad { next FramingError; emit FramingErr; }
+  # Resynchronise on the next start bit after a framing error.
+  transition FramingError on StartBit { next Receiving; set bit_index = 0; set frame_complete = false; }
+  # I2C ack/nak: record the acknowledgement (handled in Idle, the quiescent bus state).
+  transition Idle on I2cAck(A(ack)) { next Idle; set i2c_ack = ack; }
+}

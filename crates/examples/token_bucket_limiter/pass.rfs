@@ -1,0 +1,43 @@
+# rfs 1.0
+# token_bucket_limiter (Phase 18 C4): a token-bucket rate limiter - tokens refill up to a
+# fixed capacity (the burst bound), each admitted request consumes one token, and a request
+# with no token available is throttled (delayed) instead of served. The safety core is the
+# TOKEN-BALANCE guard: a request is admitted only when a token is actually available, so the
+# bucket can never be drained below zero - which is what keeps the admitted rate bounded by
+# the configured rate and the burst bounded by the capacity. Rationale: arithmetic + window
+# reasoning - the balance guard and the capacity cap together pin "never exceed rate".
+module token_bucket_limiter {
+  enum State { Idle, Serving, Throttled }
+  initial Idle
+
+  event Refill(R(n: bit<6>))
+  event Request
+
+  output Admit
+  output Delay
+
+  # Current tokens in the bucket (the burst bound is the capacity).
+  var tokens: bit<6> init 0
+  # Bucket capacity: the maximum burst.
+  var capacity: bit<6> init 8
+
+  # The admitted rate never exceeds the configured rate: the bucket is never drained below
+  # zero, so tokens stay within [0, capacity] (a below-zero consume would wrap past capacity).
+  prop tokens_bounded : always (tokens <= capacity) ;
+
+  # Refill up to the capacity (the burst bound) - never above it.
+  transition Idle on Refill(R(n)) where tokens + n <= capacity { priority 1; next Idle; set tokens = tokens + n; }
+  transition Idle on Refill(R(n)) where tokens + n > capacity { priority 2; next Idle; set tokens = capacity; }
+  # The TOKEN-BALANCE guard: admit only when a token is available, else throttle.
+  transition Idle on Request where tokens > 0 { priority 1; next Serving; set tokens = tokens - 1; emit Admit; }
+  transition Idle on Request where tokens == 0 { priority 2; next Throttled; emit Delay; }
+  # Serving (burst): keep consuming tokens while they last.
+  transition Serving on Request where tokens > 0 { priority 1; next Serving; set tokens = tokens - 1; emit Admit; }
+  transition Serving on Request where tokens == 0 { priority 2; next Throttled; emit Delay; }
+  transition Serving on Refill(R(n)) where tokens + n <= capacity { priority 1; next Serving; set tokens = tokens + n; }
+  transition Serving on Refill(R(n)) where tokens + n > capacity { priority 2; next Serving; set tokens = capacity; }
+  # Throttled: requests are delayed until a refill restores tokens.
+  transition Throttled on Request { next Throttled; emit Delay; }
+  transition Throttled on Refill(R(n)) where tokens + n <= capacity { priority 1; next Idle; set tokens = tokens + n; }
+  transition Throttled on Refill(R(n)) where tokens + n > capacity { priority 2; next Idle; set tokens = capacity; }
+}

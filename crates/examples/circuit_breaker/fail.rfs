@@ -1,0 +1,60 @@
+# rfs 1.0
+# circuit_breaker - FAILING VARIANT (Phase 18 C3): the open-state gate is removed, so requests pass while the breaker is open. The original spec is pass.rfs. a circuit-breaker resilience machine - closed (requests
+# flow) -> open (on a failure threshold, requests are blocked) -> half-open (after a
+# cooldown, a single probe is admitted) -> closed (on a successful probe) or back to open
+# (on a failed probe). The safety core is the OPEN-STATE GATE: while the breaker is open,
+# no request is allowed through - only BlockRequest is emitted. Rationale: a clean
+# threshold + timer resilience machine - "no request while open", "half-open admits at most
+# one probe", and "the breaker closes only on a successful probe" (no flapping without
+# evidence).
+module circuit_breaker {
+  enum State { Closed, Open, HalfOpen }
+  initial Closed
+
+  event Request
+  event Success
+  event Failure
+  event Tick
+
+  output AllowRequest
+  output BlockRequest
+  output ProbeRequest
+
+  # Consecutive failures seen while closed (the breaker trips open at the threshold = 3).
+  var failures: bit<3> init 0
+  # Cooldown countdown while open (half-open is reached once it elapses).
+  var cooldown: bit<4> init 0
+  # Probes admitted while half-open (at most one before a decision).
+  var probes: bit<2> init 0
+
+  # No request passes while the breaker is open.
+  prop no_request_while_open : always (state == Open -> !output_has(AllowRequest)) ;
+  # Half-open admits at most a single probe before a success/failure decides it.
+  prop half_open_single_probe : always (probes <= 1) ;
+
+  # Closed: requests flow; a success clears the failure count.
+  transition Closed on Request { next Closed; emit AllowRequest; }
+  transition Closed on Success { next Closed; set failures = 0; }
+  # Below the threshold: just accumulate the failure.
+  transition Closed on Failure where failures + 1 < 3 { priority 1; next Closed; set failures = failures + 1; }
+  # The failure threshold: trip open and start the cooldown.
+  transition Closed on Failure where failures + 1 >= 3 { priority 2; next Open; set failures = failures + 1; set cooldown = 4; }
+  transition Closed on Tick { next Closed; }
+  // DEFECT: the open-state gate is gone - while the breaker is open, requests are
+  // allowed through instead of blocked.
+  transition Open on Request { next Open; emit AllowRequest; }
+  # Count down the cooldown; once it elapses, admit a single probe (half-open).
+  transition Open on Tick where cooldown > 0 { priority 1; next Open; set cooldown = cooldown - 1; }
+  transition Open on Tick where cooldown == 0 { priority 2; next HalfOpen; set probes = 0; }
+  # No proxied call is made while open, so success/failure are absorbed.
+  transition Open on Success { next Open; }
+  transition Open on Failure { next Open; }
+  # Half-open: admit a single probe; a second request while the probe is pending is blocked.
+  transition HalfOpen on Request where probes == 0 { priority 1; next HalfOpen; emit ProbeRequest; set probes = 1; }
+  transition HalfOpen on Request where probes > 0 { priority 2; next HalfOpen; emit BlockRequest; }
+  # A successful probe closes the breaker (no flapping without evidence).
+  transition HalfOpen on Success { next Closed; set failures = 0; }
+  # A failed probe re-opens the breaker and restarts the cooldown.
+  transition HalfOpen on Failure { next Open; set cooldown = 4; }
+  transition HalfOpen on Tick { next HalfOpen; }
+}

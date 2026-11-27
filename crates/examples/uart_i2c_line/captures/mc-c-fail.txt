@@ -1,0 +1,20 @@
+FAIL
+model-check summary: status=fail states=17 transitions=20 max_depth=8 reason=property-violation label=no_byte_mid_frame step=9
+  unexpected terminations: 72
+  first unexpected: config 0 input index 1
+  monitor size: 0 bits
+  memory estimate: 561 bytes
+property violation: no_byte_mid_frame
+  violation step: 9
+  vars at violation step: Vars { bit_index: 8, frame_complete: false, i2c_ack: false }
+counterexample trace:
+  initial state=State::Idle vars=Vars { bit_index: 0, frame_complete: false, i2c_ack: false }
+  step 0 input=Input::StartBit outputs=[] from=State::Idle to=State::Receiving vars=Vars { bit_index: 0, frame_complete: false, i2c_ack: false }
+  step 1 input=Input::DataBit outputs=[] from=State::Receiving to=State::Receiving vars=Vars { bit_index: 1, frame_complete: false, i2c_ack: false }
+  step 2 input=Input::DataBit outputs=[] from=State::Receiving to=State::Receiving vars=Vars { bit_index: 2, frame_complete: false, i2c_ack: false }
+  step 3 input=Input::DataBit outputs=[] from=State::Receiving to=State::Receiving vars=Vars { bit_index: 3, frame_complete: false, i2c_ack: false }
+  step 4 input=Input::DataBit outputs=[] from=State::Receiving to=State::Receiving vars=Vars { bit_index: 4, frame_complete: false, i2c_ack: false }
+  step 5 input=Input::DataBit outputs=[] from=State::Receiving to=State::Receiving vars=Vars { bit_index: 5, frame_complete: false, i2c_ack: false }
+  step 6 input=Input::DataBit outputs=[] from=State::Receiving to=State::Receiving vars=Vars { bit_index: 6, frame_complete: false, i2c_ack: false }
+  step 7 input=Input::DataBit outputs=[] from=State::Receiving to=State::Receiving vars=Vars { bit_index: 7, frame_complete: false, i2c_ack: false }
+  step 8 input=Input::DataBit outputs=[Output::EmitByte] from=State::Receiving to=State::StopBit vars=Vars { bit_index: 8, frame_complete: false, i2c_ack: false }

@@ -1,0 +1,60 @@
+# rfs 1.0
+# pcie_ltssm (Phase 18 C6): the PCIe Link Training and Status State Machine (LTSSM) -
+# Detect -> Polling -> Configuration -> L0, with Recovery and L1/L2 low-power states. The
+# link exchanges training-sequence ordered sets (TS1/TS2) to negotiate speed and width, then
+# carries data TLPs only in L0. The safety core is the L0-ONLY DATA GATE: a data TLP flows
+# only while the link is in L0 - never during Detect/Polling/Configuration/Recovery or the
+# low-power states. Rationale: a real, well-specified digital protocol FSM - "no data in
+# recovery" (and more generally no data outside L0), "the negotiated speed is valid once in
+# L0", and "the link reaches L0 or disables cleanly" (no stuck training).
+module pcie_ltssm {
+  enum State { Detect, Polling, Configuration, L0, Recovery, L1, Disabled }
+  initial Detect
+
+  event Ts1
+  event Ts2
+  event SpeedChange(S(s: bit<3>))
+  event DataTLP
+  event EnterLowPower
+  event Wake
+  event Error
+
+  output SendTs1
+  output SendTs2
+  output SendData
+  output DisableLink
+
+  # Negotiated link speed (0 = none yet; a valid L0 link has speed > 0).
+  var link_speed: bit<3> init 0
+  # Training-sequence token count (the exchange must complete before the link is up).
+  var ts_count: bit<4> init 0
+
+  # No data outside L0: a data TLP flows only while the link is in L0 (never in Recovery,
+  # Detect, Polling, Configuration, or the low-power states).
+  prop data_only_in_l0 : always (output_has(SendData) -> state == L0) ;
+  # A valid speed is negotiated once the link is up.
+  prop valid_speed_in_l0 : always (state == L0 -> link_speed > 0) ;
+  # No stuck training: the link reaches L0 or disables cleanly within a bounded number of steps.
+  prop reaches_l0_or_disabled : always (bounded_eventually[32] (state == L0 || state == Disabled)) ;
+
+  # Detect: a TS1 begins training; an error before training disables the link.
+  transition Detect on Ts1 { next Polling; set ts_count = 0; emit SendTs1; }
+  transition Detect on Error { next Disabled; emit DisableLink; }
+  # Polling: exchange TS2 ordered sets until the count completes, then configure.
+  transition Polling on Ts2 where ts_count < 7 { priority 1; next Polling; set ts_count = ts_count + 1; emit SendTs2; }
+  transition Polling on Ts2 where ts_count >= 7 { priority 2; next Configuration; set ts_count = 0; }
+  # Configuration: negotiate a valid speed/width and enter L0.
+  transition Configuration on SpeedChange(S(s)) where s > 0 { next L0; set link_speed = s; }
+  # L0: data TLPs flow (the L0-ONLY DATA GATE). An error drops to Recovery.
+  transition L0 on DataTLP { next L0; emit SendData; }
+  transition L0 on Error { next Recovery; set ts_count = 0; }
+  transition L0 on EnterLowPower { next L1; }
+  # Recovery: retrain with TS2s until the link is restored to L0. NO DATA FLOWS HERE.
+  transition Recovery on Ts2 where ts_count < 3 { priority 1; next Recovery; set ts_count = ts_count + 1; emit SendTs2; }
+  transition Recovery on Ts2 where ts_count >= 3 { priority 2; next L0; set ts_count = 0; }
+  # L1 low-power: wake retrains; an error disables the link.
+  transition L1 on Wake { next Recovery; set ts_count = 0; }
+  transition L1 on Error { next Disabled; emit DisableLink; }
+  # Disabled is not terminal: a new TS1 (hot-reset / re-detect) restarts training.
+  transition Disabled on Ts1 { next Detect; set ts_count = 0; emit SendTs1; }
+}

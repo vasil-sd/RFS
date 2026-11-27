@@ -1,0 +1,57 @@
+# rfs 1.0
+# raft_election_log - FAILING VARIANT (Phase 18 C1): the majority-vote guard is removed, so a node declares itself leader without a quorum. The original spec is pass.rfs. a single-node view of the Raft (Ongaro & Ousterhout)
+# leader-election and log-replication machine - follower / candidate / leader roles,
+# request-vote and append-entry RPCs, heartbeat preemption. The safety core is the
+# MAJORITY-VOTE guard: this node declares itself leader only once it holds a quorum
+# (3 of 5) of the votes for its term, which is what keeps at most one leader per term.
+# The log index is monotonic - an append-entry only advances last_log_index, so a
+# committed entry is never lost (pinned by the append_advanced witness: every emitted
+# AppendEntry was a genuine forward advance). Rationale: the strongest distributed-
+# safety teaching example in the set (mutual exclusion over time + a log invariant).
+module raft_election_log {
+  enum State { Follower, Candidate, Leader }
+  initial Follower
+
+  event ElectionTimeout
+  event VoteReq(T(t: bit<5>, id: bit<3>))
+  event VoteGranted
+  event VoteRejected
+  event Heartbeat(H(t: bit<5>, leader: bit<3>))
+  event AppendOk(A(idx: bit<5>))
+
+  output RequestVote
+  output GrantVote
+  output RejectVote
+  output DeclareLeader
+  output AppendEntry
+
+  var term: bit<5> init 0
+  # Votes held for the current term (a 5-node cluster; quorum = 3, the node votes for itself).
+  var votes: bit<3> init 0
+  var last_log_index: bit<5> init 0
+  # Witness: true iff the most recent append-entry advanced the log index.
+  var append_advanced: bool init false
+
+  # At most one leader per term: this node leads only while it holds a majority.
+  prop single_leader_per_term : always (state == Leader -> votes >= 3) ;
+  # Committed entries are never lost: every emitted AppendEntry was a forward advance.
+  prop log_append_only_advances : always (output_has(AppendEntry) -> append_advanced) ;
+  transition Follower on ElectionTimeout { next Candidate; set term = term + 1; set votes = 1; emit RequestVote; }
+  # A higher-term request-vote: stay follower and grant the vote.
+  transition Follower on VoteReq(T(t, id)) where t > term { priority 1; next Follower; set term = t; emit GrantVote; }
+  # An equal-or-lower-term request: reject (already voted this term).
+  transition Follower on VoteReq(T(t, id)) where t <= term { priority 2; next Follower; emit RejectVote; }
+  // DEFECT: the majority-vote guard is gone - a single grant (even just this node's own
+  // vote plus one) declares it leader, so two nodes can both believe they won a term.
+  transition Candidate on VoteGranted { next Leader; set votes = votes + 1; emit DeclareLeader; }
+  # A higher-term candidate appears: step down to follower and grant it the vote.
+  transition Candidate on VoteReq(T(t, id)) where t > term { next Follower; set term = t; set votes = 0; emit GrantVote; }
+  # A current-or-higher-term heartbeat: a leader is already present, step down.
+  transition Candidate on Heartbeat(H(t, leader)) where t >= term { next Follower; set term = t; set votes = 0; }
+  # Append-entry success advances the log (only forward) and marks the witness.
+  transition Leader on AppendOk(A(idx)) where idx > last_log_index { priority 1; next Leader; set last_log_index = idx; set append_advanced = true; emit AppendEntry; }
+  # A duplicate / stale append is ignored (the index never regresses).
+  transition Leader on AppendOk(A(idx)) where idx <= last_log_index { priority 2; next Leader; set append_advanced = false; }
+  # A higher-term leader takes over: step down.
+  transition Leader on Heartbeat(H(t, leader)) where t > term { next Follower; set term = t; set votes = 0; }
+}

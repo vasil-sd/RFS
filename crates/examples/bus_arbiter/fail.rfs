@@ -1,0 +1,37 @@
+# rfs 1.0
+# bus_arbiter - FAILING VARIANT (Phase 18 C8): the single-grant guard is removed, so two requestors are granted at once. The original spec is pass.rfs. a bus arbiter / interrupt-grant machine with priority
+# arbitration across requestors - request -> grant -> service -> deassert. The safety core is
+# the SINGLE-GRANT guard: at most one grant is active at any time - a second requestor cannot
+# be granted while another holds the bus. Rationale: a canonical arbiter safety + liveness
+# pair - "at most one grant is active at any time" (the key mutual-exclusion invariant) and
+# "the grant is released when the granted requestor deasserts", pinned by the active_grants
+# counter.
+module bus_arbiter {
+  enum State { Idle, Service }
+  initial Idle
+
+  event Request(R(i: bit<2>))
+  event Deassert(D(i: bit<2>))
+
+  output Grant(G(i: bit<2>))
+
+  # Which requestor currently holds the grant (valid only while in Service).
+  var grant_index: bit<2> init 0
+  # Count of active grants - the single-grant invariant keeps this at most 1.
+  var active_grants: bit<2> init 0
+
+  # The key mutual-exclusion invariant: at most one grant is active at any time.
+  prop at_most_one_grant : always (active_grants <= 1) ;
+  # The grant is released when the granted requestor deasserts (Idle means no active grant).
+  prop grant_released_on_deassert : always (state == Idle -> active_grants == 0) ;
+
+  # A request from an idle arbiter is granted (the single grant is taken).
+  transition Idle on Request(R(i)) { next Service; set grant_index = i; set active_grants = 1; emit Grant(G(i)); }
+  // DEFECT: the single-grant guard is gone - a second requestor is granted at the same time,
+  // so two grants are active at once.
+  transition Service on Request(R(i)) where i != grant_index { next Service; set active_grants = active_grants + 1; emit Grant(G(i)); }
+  # The granted requestor deasserts: the grant is released and the arbiter goes idle.
+  transition Service on Deassert(D(i)) where i == grant_index { next Idle; set active_grants = 0; }
+  # An unrelated deassert (not the granted requestor) is ignored.
+  transition Service on Deassert(D(i)) where i != grant_index { priority 2; next Service; }
+}

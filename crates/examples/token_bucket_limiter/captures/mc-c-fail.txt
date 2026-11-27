@@ -1,0 +1,11 @@
+FAIL
+model-check summary: status=fail states=9 transitions=65 max_depth=1 reason=property-violation label=tokens_bounded step=1
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 306 bytes
+property violation: tokens_bounded
+  violation step: 1
+  vars at violation step: Vars { tokens: 63, capacity: 8 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { tokens: 0, capacity: 8 }
+  step 0 input=Input::Request outputs=[Output::Admit] from=State::Idle to=State::Serving vars=Vars { tokens: 63, capacity: 8 }

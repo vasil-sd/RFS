@@ -1,0 +1,18 @@
+module bus_arbiter
+  initial state: Idle
+  enums:
+    State: Idle, Service
+  events:
+    Request: R(i: bit<2>)
+    Deassert: D(i: bit<2>)
+  outputs:
+    Grant: G(i: bit<2>)
+  variables:
+    grant_index: bit<2> = 0
+    active_grants: bit<2> = 0
+  transitions: 4
+  properties:
+    at_most_one_grant: always ((active_grants <= 1)) - monitored
+    grant_released_on_deassert: always ((state == Idle) -> (active_grants == 0)) - monitored
+  assumptions: (none)
+

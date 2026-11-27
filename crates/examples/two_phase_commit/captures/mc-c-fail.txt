@@ -1,0 +1,13 @@
+FAIL
+model-check summary: status=fail states=4 transitions=5 max_depth=2 reason=property-violation label=no_commit_without_coordinator step=2
+  unexpected terminations: 3
+  first unexpected: config 0 input index 1
+  monitor size: 9 bits
+  memory estimate: 136 bytes
+property violation: no_commit_without_coordinator
+  violation step: 2
+  vars at violation step: Vars { decision: false, prepared: true, timeout_count: 0 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { decision: false, prepared: false, timeout_count: 0 }
+  step 0 input=Input::Prepare_P { txn: 0 } outputs=[Output::VoteYes] from=State::Idle to=State::Prepared vars=Vars { decision: false, prepared: true, timeout_count: 0 }
+  step 1 input=Input::Timeout outputs=[Output::DoCommit] from=State::Prepared to=State::Committed vars=Vars { decision: false, prepared: true, timeout_count: 0 }

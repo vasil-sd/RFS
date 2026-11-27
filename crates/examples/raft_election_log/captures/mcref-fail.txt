@@ -1,0 +1,13 @@
+FAIL
+model-check summary: status=fail states=33 transitions=64 max_depth=1 reason=property-violation label=single_leader_per_term step=2
+  unexpected terminations: 69
+  first unexpected: config 0 input index 33
+  monitor size: 0 bits
+  memory estimate: 1122 bytes
+property violation: single_leader_per_term
+  violation step: 2
+  vars at violation step: Vars { term: 1, votes: 2, last_log_index: 0, append_advanced: false }
+counterexample trace:
+  initial state=State::Follower vars=Vars { term: 0, votes: 0, last_log_index: 0, append_advanced: false }
+  step 0 input=Input::ElectionTimeout outputs=[Output::RequestVote] from=State::Follower to=State::Candidate vars=Vars { term: 1, votes: 1, last_log_index: 0, append_advanced: false }
+  step 1 input=Input::VoteGranted outputs=[Output::DeclareLeader] from=State::Candidate to=State::Leader vars=Vars { term: 1, votes: 2, last_log_index: 0, append_advanced: false }

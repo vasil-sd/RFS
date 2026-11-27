@@ -1,0 +1,24 @@
+module two_phase_commit
+  initial state: Idle
+  enums:
+    State: Idle, Prepared, Committed, Aborted
+  events:
+    Prepare: P(txn: bit<8>)
+    CommitDecision: CommitDecision
+    AbortDecision: AbortDecision
+    Timeout: Timeout
+  outputs:
+    VoteYes: VoteYes
+    DoCommit: DoCommit
+    DoAbort: DoAbort
+  variables:
+    decision: bool = false
+    prepared: bool = false
+    timeout_count: bit<3> = 0
+  transitions: 7
+  properties:
+    no_commit_without_coordinator: always ((state == Committed) -> decision) - monitored
+    in_doubt_resolves: always ((state == Prepared) -> bounded_eventually[8] ((state == Committed) || (state == Aborted))) - monitored
+  assumptions:
+    coord_recovers: always ((state == Prepared) -> bounded_eventually[6] (input_is(CommitDecision) || input_is(AbortDecision))) - monitored
+

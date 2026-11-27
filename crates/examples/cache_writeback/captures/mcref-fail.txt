@@ -1,0 +1,13 @@
+FAIL
+model-check summary: status=fail states=2 transitions=7 max_depth=1 reason=property-violation label=no_data_loss step=2
+  unexpected terminations: 1
+  first unexpected: config 0 input index 1
+  monitor size: 0 bits
+  memory estimate: 66 bytes
+property violation: no_data_loss
+  violation step: 2
+  vars at violation step: Vars { line_state: 0, dirty_data_held: true }
+counterexample trace:
+  initial state=State::Idle vars=Vars { line_state: 0, dirty_data_held: false }
+  step 0 input=Input::Write outputs=[] from=State::Idle to=State::Idle vars=Vars { line_state: 3, dirty_data_held: true }
+  step 1 input=Input::Replace outputs=[] from=State::Idle to=State::Idle vars=Vars { line_state: 0, dirty_data_held: true }

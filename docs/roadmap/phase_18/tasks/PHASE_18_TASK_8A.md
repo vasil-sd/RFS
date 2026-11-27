@@ -15,7 +15,13 @@ assumption there must be SEVERAL trace visualizations (hold cases AND violation 
 each with a detailed step-by-step description of what happens at every sample. Rationale:
 give a user a strong understanding and intuition about temporal operators, their
 combinations, and the assumption/property distinction - the single biggest usability gap
-of the property language.
+of the property language. EXTENDED SCOPE (user request, runs after task 4B): also add a
+comprehensive PATTERN-LANGUAGE reference - a table | pattern-name | examples | explanation
+with detailed information | covering every event/output pattern class for BOTH surfaces
+(formula `input_is`/`output_has` AND transition `on ...`), explaining in detail what a
+BINDING captures (which variable gets which values), what a CONSTRAINT restricts, and what
+a WILDCARD means - so a user develops an intuition for the pattern-matching language itself,
+not just the temporal operators that wrap it.
 
 ## Context
 - **The reference style (matrix.ai LTL blog):** each operator is illustrated with a
@@ -41,6 +47,16 @@ of the property language.
   discipline with the timeline visualizations and the hold/violate case pairs. The
   operator reference is sections 3-7 (atoms, operators one by one, bounded-eventually
   obligation model, liveness, monitor subset).
+- **Pattern-language source (task 4A Table 1 + post-4B validation):** the pattern classes to
+  document are exactly task 4A's Table 1 - bare group, unit variant, struct with `_` wildcard
+  fields / named binds / integer+boolean literal constraints / `Enum::Variant` paths / named
+  `name:<pattern>` fields. After task 4B, formula patterns are structurally validated like
+  transitions (unknown group/variant, arity mismatch, non-fitting literal are all errors), so
+  the docs must state that a formula pattern is checked the same way an `on`-pattern is - while
+  a NAMED field in a formula is still a labeled wildcard (captures nothing, since 3F) whereas
+  the SAME named field in a transition binds a usable variable referenceable in guards /
+  assignments / emits. This binding-vs-constraint-vs-wildcard distinction across the two
+  surfaces is the core of the new reference and the main thing a user currently cannot infer.
 - **Candidate educational material (select from these; each was chosen in Phase 18 for
   demonstrating a distinct temporal concept):**
   - `coap_retransmit` (crates/examples): `ack_or_abort : always (state == AwaitingAck ->
@@ -74,6 +90,7 @@ of the property language.
 | # | Task | Description + explanation |
 |---|------|----------------------------|
 | 8. | EXAMPLES.md "Other examples" section | same docs/user pass; 8A runs right after it in the plan order (user-scheduled) and reuses the example projects' captures |
+| 4B. | Patterns validation in formulae (P5) | the pattern-language reference must describe the POST-4B validated surface (formula patterns structurally checked like transitions); task 4A's Table 1 is the class inventory to document - 8A assumes 4B is complete before writing it |
 
 ### Affected documentation files
 
@@ -146,11 +163,45 @@ the referenced spec byte-for-byte on the relevant lines (state counts, labels, s
 |------|-----------|-------------------------|
 | (none - verification only) | - | docs gates green; quoted outputs re-verified against live runs |
 
+### 8A.5 - Pattern-language reference: bindings, constraints, wildcards (both surfaces)
+Add a new PROPERTIES.md section (sibling to the temporal-operator visualizations) that is a
+single comprehensive table | pattern-name | examples | explanation with detailed information |
+covering EVERY event/output pattern class from task 4A's Table 1, for BOTH the formula surface
+(`input_is(...)` / `output_has(...)`) and the transition surface (`on ...`). For each class the
+explanation must give the user a working intuition, not just a definition: (a) BARE GROUP -
+"any variant of this group", the payload-agnostic form; (b) UNIT VARIANT - names one
+payload-less variant; (c) STRUCT WITH `_` WILDCARD FIELDS - which positions are unconstrained;
+(d) STRUCT WITH NAMED BINDS - what a bind CAPTURES: in a transition `on Temp(T(n))` the name
+`n` becomes a variable holding that field's value, usable in the guard / `set` / `emit`; in a
+formula `input_is(Job(J(n)))` the SAME `n` is a LABELED WILDCARD - it captures nothing and is
+not referenceable (task 3F), so it constrains no value; (e) INTEGER / BOOLEAN LITERAL
+CONSTRAINTS - which exact values make the field match, and the V8a fit rule (a literal must fit
+the field's bit width); (f) `Enum::Variant` PATH CONSTRAINTS - naming the enum variant rather
+than its index; (g) NAMED `name:<pattern>` FIELDS - binding a name AND constraining it at once.
+Each row cites a REAL example from the corpus or test suite (task 4A's Table 1 already collected
+these). The section must also state, plainly, that after task 4B a formula pattern is validated
+exactly like an `on`-pattern (unknown group/variant, wrong arity, non-fitting literal are all
+rejected up front) - so the user learns both surfaces share one pattern grammar and one set of
+structural rules, differing only in whether a named field binds a usable variable (transition)
+or is a labeled wildcard (formula). Rationale: this is the detailed understanding-and-intuition
+deliverable the user asked for - bindings (what variable captures which values), constraints,
+and wildcards - made concrete across both surfaces.
+
+#### Affected files
+
+| File | Operation | Description + rationale |
+|------|-----------|-------------------------|
+| `docs/user/PROPERTIES.md` | change | the new pattern-language reference section: the full table (every 4A Table-1 class, both surfaces) with binding/constraint/wildcard intuition + real examples + the post-4B validation statement |
+
 ## Task deliverables
 - A new PROPERTIES.md section: 5-7 selected properties/assumptions, each with its formula,
   a plain-language operator explanation, and >=2 trace visualizations (hold + violate)
   with per-sample descriptions - covering always / next / bounded_eventually[N] /
   until-or-eventually / input_is-output_has anchoring / the assumption distinction.
+- A second new PROPERTIES.md section: the pattern-language reference table
+  | pattern-name | examples | explanation with detailed information | covering every task-4A Table-1 class for
+  both the formula and transition surfaces, with binding/constraint/wildcard intuition and a
+  statement that formula patterns are now validated like transitions (post-4B).
 
 ## Task exit criteria
 - [ ] The new section exists in `docs/user/PROPERTIES.md`, numbered after the existing sections, with an intro stating the selection + rationales.
@@ -158,9 +209,12 @@ the referenced spec byte-for-byte on the relevant lines (state counts, labels, s
 - [ ] The operator-coverage requirement from Context is met (always, next, bounded_eventually[N], until-or-eventually, anchoring atoms, assumptions as first-class).
 - [ ] No binary images; all visualizations are code-fence ASCII timelines (+ mermaid stateDiagrams where used); `cargo test --test docs_md_test` and `cargo test --test dev_docs_test` green.
 - [ ] If a new teaching spec was added to `examples/valid/`: the corpus tests account for it (example_corpus_test count moves by exactly that, recorded) - otherwise no example changes at all.
+- [ ] The pattern-language reference section exists in PROPERTIES.md as a table | pattern-name | examples | explanation with detailed information | covering every task-4A Table-1 class for BOTH surfaces; each row explains what a binding captures (transition: a usable variable holding the field value; formula: a labeled wildcard capturing nothing), what a constraint restricts, and what a wildcard means; real corpus/test examples are cited; and the post-4B statement (formula patterns validated like transitions) is present.
 
 ## Non-goals
-- No property-language, parser, validator, or MC-engine change - documentation only.
+- No property-language, parser, validator, or MC-engine change - documentation only. (The
+  pattern-language reference DOCUMENTS the post-4B validated surface; it assumes task 4B is
+  already complete and makes no behavior change of its own.)
 - No PNG/SVG binary assets (START.md rule 7); the matrix.ai style is reproduced in text.
 - No restructuring of PROPERTIES.md's existing sections 1-10 (the new section is appended;
   at most a one-line pointer from section 10 to it).

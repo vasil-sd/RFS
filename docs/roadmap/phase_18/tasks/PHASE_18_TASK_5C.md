@@ -118,28 +118,74 @@ per the 5C.2 decisions. Record the proposal + an effort estimate for the impleme
 - No change to production-codegen semantics beyond noting how a terminal state would surface there.
 
 ## Other information
-- **Open questions (to be resolved in 5C.2 - the decision table is appended here during execution):**
-  1. Can a terminal state have outgoing transitions? (working recommendation: NO - "terminal" and
-     "has successors" contradict; a validator error. Reconsider only if a use case needs a state
-     that is both a normal end AND can continue on specific inputs.)
-  2. How are input events processed in a terminal state when there is no outgoing transition for
-     that event - are inputs even ALLOWED in a terminal state? (working recommendation: every
-     unmatched input in a terminal state is a NORMAL trace end, not an unexpected termination and
-     not a deadlock; if outgoing transitions are disallowed (Q1), then ALL inputs end the trace.)
-  3. Can the INITIAL state be terminal? (working recommendation: reject or warn - a machine that is
-     done before it starts is degenerate.)
-  4. Can there be MULTIPLE terminal states? (working recommendation: yes - e.g. Done and Aborted.)
-  5. Must a terminal state be REACHABLE? (working recommendation: not required, but an unreachable
-     terminal is pointless - warn.)
-- **Per-mode impact (to be completed in 5C.1 - appended here during execution):** exact (exclude
-  terminal configs from the section 8.4 deadlock check; safety props checked at the final sample;
-  liveness weak/vacuous per 3A), smt-bounded (classify a terminal end as a declared normal end in
-  the alive[] handling - not an accidental death, not an unexpected termination, not a deadlock),
-  fuzz/random (do not count terminal-state unmatched inputs in `unexpected=`), generated runtimes
-  (mirror exact's exclusion).
-- **Design proposal (to be completed in 5C.3 - appended here during execution):** syntax
-  `terminal <State>` (module-level, mirrors `initial`, multiple allowed); IR additive optional
-  field (set of terminal-state names), no IR_VERSION bump, printer + JSON round-trip; validator
-  rules per Q1-Q5. Effort estimate for the implementation task: MODERATE (parser + IR + printer +
-  validator + exact deadlock check + smt alive classification + fuzz counting + both generated
-  runtimes + parity pins + docs), concentrated in the MC engines with a small front-end surface.
+
+> Research deliverable (task 5C). No code was changed; this section records the completed
+> per-mode impact analysis, the open-question decision table, and the concrete design proposal
+> + effort estimate for the follow-up implementation task. All source references were verified
+> against the current tree; the current behaviour was confirmed empirically with a no-exit-state
+> spec (`rfs mc-ref` -> `status=fail reason=deadlock label=- step=1`, with or without a liveness
+> property - the deadlock fires before liveness is ever analysed).
+
+### Per-mode impact analysis (5C.1)
+
+| Mode | Current behaviour at a no-exit state | Change required for a declared terminal state | Property evaluation at the terminal config |
+|---|---|---|---|
+| Exact (`ref_mc_exact.rs`) | `if !any_successor { fail = Deadlock }` (~line 555) - a config with no surviving successor is a FAILURE (reason=deadlock, label=-). Liveness is never analysed because the safety failure short-circuits first. | Exclude terminal configs from the deadlock check: `if !any_successor && !is_terminal(state) { deadlock }`. A terminal config is marked `complete` with no successors - a NORMAL end, not a failure. The BFS simply does not expand it further. | Safety props are still checked at the final (terminal) sample as today. Liveness obligations (`bounded_eventually[N]`) active at the terminal end become WEAK/vacuous - the path ended normally before the deadline, so the obligation is unconfirmable and NOT a violation. This matches the task-3A trace-death rule already used by SMT mode (`alive[hi-1] AND NOT(...)` - a dead end makes `alive[hi-1]` false). Reaching a declared terminal state is a normal end, not a stuck state. |
+| SMT-bounded (`smt_plan.rs` / `smt_emit.rs`) | A path that dies (no transition fires) sets `alive[i+1] = false`; liveness uses the `alive[]` gate so a dead end is already weak/vacuous. Bounded MC reports pass-within-bound / fail / unknown - there is no separate "deadlock" verdict. | Minimal: a terminal end is classified exactly like an existing trace death (alive goes false). The only change is that it is a DECLARED normal end rather than an accidental death - no new failure class, no formula-size change. The `alive[]` machinery needs no modification; at most a comment/note that terminal ends are expected. | Identical to today's trace-death semantics: a liveness obligation whose deadline lies past the terminal end is unconfirmable -> weak/vacuous (PASS within bound). A safety prop is checked at every alive sample including the terminal one. |
+| Fuzz / random (`ref_mc_fuzz.rs`) | `Err(StepErr::UnexpectedEvent) => { unexpected_count += 1; break; }` (~line 428) - in a no-exit state EVERY input is unexpected, so a fuzz run that reaches it immediately counts an unexpected termination and stops. | Reaching a terminal state must END the run as a NORMAL completion (`status_completed` stays true), not as an unexpected termination. `step_fsm` needs to know the current state is terminal and return a "normal end" outcome instead of `UnexpectedEvent` for the unmatched inputs. The `unexpected=` summary statistic must NOT inflate from terminal-state inputs. | A fuzz run that ends at a terminal state reports a completed run (no violation, no unexpected). Any liveness obligation pending at the end is simply not confirmed (fuzz is random testing, not a liveness proof) - no change to the per-run report shape. |
+| Generated MC runtimes (rust `mc.rs` ~line 1500, c mirror) | Mirror exact: `if !any_successor { status = 4; fail_wire = "deadlock"; ... }`. | Mirror the exact exclusion: `if !any_successor && !is_terminal(state) { deadlock }`. A terminal config is a normal end - the search completes it with no successors and no failure. The `ce_deadlock_json` path is untouched (it only fires on a genuine deadlock). | Same as exact mode: safety checked at the terminal sample, liveness weak/vacuous at the terminal end. Parity-pinned against exact mode (the Phase 18 unification invariant). |
+
+### Open-question decision table (5C.2)
+
+| # | Question | Recommendation | Rationale |
+|---|---|---|---|
+| 1 | Can a terminal state have outgoing transitions? | NO - a validator error if any transition is declared `on` a terminal state. | "Terminal" (traces may end here, no further behaviour) and "has successors" (it can continue) contradict. Allowing both would make the deadlock-exclusion ambiguous (is it a normal end or a live state?). If a future use case needs a state that is both a normal end AND can continue on specific inputs, that is a different concept (a "co-terminal" or "absorbing-with-exits" state) and should be designed separately - do not overload `terminal`. |
+| 2 | How are input events processed in a terminal state when there is no outgoing transition - are inputs even allowed? | Every unmatched input in a terminal state is a NORMAL trace end (not an unexpected termination, not a deadlock). Since Q1 disallows outgoing transitions, ALL inputs end the trace. | This is the core of the feature: a terminal state is where a finished machine sits. Feeding it any input just ends that trace cleanly. It must not be counted as an unexpected termination (fuzz `unexpected=`) nor trigger the deadlock check (exact/generated). |
+| 3 | Can the INITIAL state be terminal? | Reject - a validator error. | A machine that is done before it starts is degenerate: every trace has length 0, every liveness obligation is vacuous, and the model checks nothing. If a user wants an instantly-finished machine, that is a modelling smell worth surfacing as an error, not silently allowing. |
+| 4 | Can there be MULTIPLE terminal states? | YES - allow any number of `terminal <State>` declarations. | Real machines have several normal ends (washing_machine Done AND Aborted; a workflow Approved AND Rejected; pcie L0-exit AND Disabled). Forcing a single terminal state would misrepresent the system. |
+| 5 | Must a terminal state be REACHABLE? | Not required to be reachable, but WARN if a declared terminal state is unreachable. | An unreachable terminal is harmless (it never fires) but pointless - it suggests a modelling mistake (a typo in the state name, or a forgotten path). A warning surfaces it without rejecting an otherwise-valid spec. Reachability is already computable from the transition graph. |
+
+### Design proposal for the follow-up implementation task (5C.3)
+
+- **Syntax:** a module-level declaration `terminal <State>`, mirroring `initial <State>`:
+  ```rfs
+  module m {
+    enum State { Run, Done, Aborted }
+    initial Run
+    terminal Done
+    terminal Aborted        # multiple allowed
+    ...
+  }
+  ```
+  Parsed as a new `ModuleItem::Terminal(String)` via `keyword(i, "terminal")` (the parser already
+  has the `initial` precedent at `parser.rs:427`); `"terminal"` is added to the KEYWORDS list
+  (`parser.rs:33`). The module assembly (the `ModuleItem::Initial` arm at `parser.rs:764`) gains a
+  matching `ModuleItem::Terminal` arm that pushes the name onto the new field.
+- **IR:** an ADDITIVE optional field on `Module`: `pub terminal_states: Vec<String>` (empty by
+  default). Because it is additive and optional, NO `IR_VERSION` bump is needed (the hand-rolled
+  JSON reader-writer in `ir.rs` gains an optional key; old documents without it parse as empty).
+  The printer emits one `terminal <State>` line per entry (after the `initial` line); the JSON
+  round-trips it. `specgen.rs` needs no change (its walkers carry wildcard arms, so the new field
+  flows through harmlessly - the task-3L precedent).
+- **Validator rules** (per the decision table): (1) a terminal state with any outgoing transition
+  is an error; (2) the initial state declared terminal is an error; (3) multiple terminals allowed;
+  (4) an unreachable terminal state is a WARNING. A terminal state must name a declared state
+  (guaranteed by parsing it as a `State` variant).
+- **MC engines:** exact (`ref_mc_exact.rs`) and both generated runtimes gain the
+  `!any_successor && !is_terminal(state)` deadlock exclusion; SMT-bounded needs at most a
+  classification note (the `alive[]` machinery already handles dead ends); fuzz (`ref_mc_fuzz.rs`)
+  returns a normal-end outcome instead of `UnexpectedEvent` in a terminal state so `unexpected=`
+  does not inflate. Liveness at a terminal end is weak/vacuous per the task-3A rule (no new
+  liveness algorithm needed - the existing trace-death semantics apply).
+- **Docs:** SEMANTICS.md section 8.4 (the deadlock definition must carve out declared terminal
+  states - it currently cites "a terminal state with no outgoing transitions" as the canonical
+  deadlock example, which is exactly what this feature changes); LANGUAGE.md (the new `terminal`
+  declaration); MODEL_CHECKING.md (how each mode treats a terminal end).
+- **Effort estimate for the implementation task: MODERATE.** The front-end surface is small
+  (parser keyword + ModuleItem arm + IR field + printer + JSON + validator rules). The bulk is the
+  four MC-engine touch points (exact deadlock exclusion, SMT classification note, fuzz normal-end,
+  both generated runtimes' mirrored exclusion) plus parity pins (exact vs generated vs SMT on a
+  terminal-state spec, incl. a liveness-at-terminal-end weak/vacuous pin and a fuzz `unexpected=`
+  non-inflation pin) and the doc sync. No new algorithm - it reuses the existing trace-death /
+  weak-liveness semantics. Estimated at the same order as task 3M (a cross-mode semantic unification
+  with parity pins), i.e. a single focused implementation task, not an arc.

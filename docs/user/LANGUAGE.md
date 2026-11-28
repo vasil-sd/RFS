@@ -117,7 +117,7 @@ module handshake version "1.0" {
 
 See [MIGRATION.md](MIGRATION.md) for the versioning and compatibility policy.
 
-## 4. States and the initial state
+## 4. States, the initial state, and terminal states
 
 ```rfs
 enum State { Idle, Sending, Established }
@@ -132,6 +132,34 @@ initial Idle
 ```rfs
 enum Mode { Normal, Retransmit, Error }
 ```
+
+### Terminal states
+
+A state declared `terminal` is one in which traces may END normally - it is a
+finished machine, not a deadlock. Use it for genuine DONE states (a completed
+workflow, a disabled link, an end-of-transaction) so you do NOT have to add an
+artificial exit edge just to avoid a reported deadlock.
+
+```rfs
+enum State { Idle, Processing, Done, Aborted }
+initial Idle
+terminal Done
+terminal Aborted        # multiple terminal states are allowed
+```
+
+- `terminal <State>` is a module-level declaration mirroring `initial`; any
+  number may be given.
+- A terminal state must have NO outgoing transitions (a validation error
+  otherwise) and must NOT be the initial state (also an error - a machine done
+  before it starts is degenerate).
+- In model checking, reaching a terminal state completes that path as a NORMAL
+  end: it is not a deadlock, its unmatched inputs are not counted as unexpected
+  terminations, and a `bounded_eventually[N]` obligation whose deadline lies
+  past the terminal end is weak/vacuous (the path ended before the deadline,
+  so the obligation is unconfirmable, not a violation). See
+  [SEMANTICS.md section 8.4](../SEMANTICS.md#84-deadlock---precise-definition).
+- An unreachable declared terminal state is a warning (it never fires - likely a
+  typo or a forgotten path).
 
 ## 5. Events and outputs
 

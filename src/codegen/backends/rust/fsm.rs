@@ -196,6 +196,7 @@ impl<'a> Gen<'a> {
         g.compile_monitors(warnings);
         g.emit_prelude();
         g.emit_enums();
+        g.emit_terminal_helper();
         g.emit_vars();
         g.emit_input_output();
         g.emit_renderers();
@@ -318,6 +319,23 @@ impl ProtocolFsm for Fsm {
             }
             let _ = writeln!(self.code, "}}");
         }
+    }
+    /// Terminal-state helper (task 5D): emitted ONLY when the module declares
+    /// terminal states, so specs without them generate byte-identical artifacts.
+    fn emit_terminal_helper(&mut self) {
+        if self.module.terminal_states.is_empty() {
+            return;
+        }
+        let arms: Vec<String> = self
+            .module
+            .terminal_states
+            .iter()
+            .map(|v| format!("State::{}", rust_ident(v)))
+            .collect();
+        self.code.push_str(&format!(
+            "/// Terminal states (task 5D): traces may end here normally, not a deadlock.\npub fn is_terminal_state(s: &State) -> bool {{\n    matches!(s, {})\n}}\n",
+            arms.join(" | ")
+        ));
     }
     fn emit_vars(&mut self) {
         let _ = writeln!(self.code, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]");

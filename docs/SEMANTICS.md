@@ -676,21 +676,37 @@ the `unexpected terminations` statistic (with the first occurrence recorded as
 a counterexample), and the STATUS IS UNCHANGED - RFS treats unexpected events
 as a normal Result-based outcome of the production semantics, not as a model
 failure. A configuration whose inputs are ALL unexpected-or-pruned is a
-deadlock (next subsection).
+deadlock (next subsection) UNLESS it is a declared terminal state, in which
+case its unmatched inputs are normal trace ends and are NOT counted as
+unexpected terminations.
 
 ### 8.4 Deadlock - precise definition
 
-A reachable configuration c is DEADLOCKED iff it has NO SUCCESSOR at all:
-for EVERY input in the canonical input enumeration (section 9.4), either no
-transition matches and there is no `on_error` fallback, or every enabled
-successor of that input is pruned by an active assumption monitor. Notes:
+A reachable configuration c is DEADLOCKED iff it has NO SUCCESSOR at all AND
+it is NOT a declared terminal state: for EVERY input in the canonical input
+enumeration (section 9.4), either no transition matches and there is no
+`on_error` fallback, or every enabled successor of that input is pruned by an
+active assumption monitor. Notes:
 
-- `Tick` participates like any other input in the enumeration. A state that is
-  merely MISSING a transition for some input (e.g. no Tick transition) does NOT
-  deadlock: that input's path terminates as an unexpected termination
-  (section 8.3) while the other inputs still have successors. Deadlock requires
-  that NO input at all has a surviving successor - e.g. a terminal state with
-  no outgoing transitions.
+- **Declared terminal states are normal ends, not deadlocks (task 5D).** A
+  state declared `terminal <State>` is one in which traces may END normally.
+  Such a configuration has no successors BY DESIGN, so it is excluded from the
+  deadlock check: reaching it completes the search with status unchanged (a
+  normal end), its unmatched inputs are NOT counted as unexpected
+  terminations (section 8.3), and any liveness obligation (`bounded_eventually[N]`)
+  whose deadline lies past the terminal end is weak/vacuous - the path ended
+  normally before the deadline, so the obligation is unconfirmable, not a
+  violation (the same trace-death rule SMT mode applies via its `alive[]`
+  gate). A terminal state must have no outgoing transitions and must not be
+  the initial state (both are validation errors); multiple terminals are
+  allowed.
+- `Tick` participates like any other input in the enumeration. A NON-terminal
+  state that is merely MISSING a transition for some input (e.g. no Tick
+  transition) does NOT deadlock: that input's path terminates as an unexpected
+  termination (section 8.3) while the other inputs still have successors.
+  Deadlock requires that NO input at all has a surviving successor AND the
+  state is not declared terminal - e.g. a no-exit state that was never marked
+  `terminal`.
 - With an `on_error` block, unmatched inputs always have a fallback successor,
   so deadlock can still occur ONLY via assumption pruning of every fallback
   (and every real) successor.

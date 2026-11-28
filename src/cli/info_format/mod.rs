@@ -294,6 +294,11 @@ pub fn spec_json_schema() -> SchemaDoc {
                         FieldType::nullable(FieldType::str()),
                         Some("initial state name; null for a module with no states"),
                     ),
+                    Field::opt(
+                        "terminal_states",
+                        FieldType::arr(FieldType::str()),
+                        Some("states in which traces may end normally (not a deadlock); key omitted when none are declared"),
+                    ),
                     Field::req(
                         "events",
                         FieldType::arr(FieldType::r#ref("constructor_group")),

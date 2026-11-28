@@ -454,6 +454,10 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
             }
             let d = depth[cid];
             let node = nodes[cid].clone();
+            // A declared terminal state (task 5D): traces may END here normally.
+            // Its unmatched inputs are normal trace ends - not unexpected
+            // terminations and not a deadlock.
+            let is_terminal = module.terminal_states.contains(&states[node.state]);
             let mut any_successor = false;
             for (iidx, input) in inputs.iter().enumerate() {
                 // Successor strategy (mirrors the generated engines): deterministic
@@ -467,11 +471,15 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
                         .collect()
                 };
                 if effects.is_empty() {
-                    // Unexpected input: this path terminates (SEMANTICS 8.3).
-                    unexpected += 1;
-                    if first_unexpected.is_none() {
-                        first_unexpected = Some((cid, iidx));
+                    if !is_terminal {
+                        // Unexpected input: this path terminates (SEMANTICS 8.3).
+                        unexpected += 1;
+                        if first_unexpected.is_none() {
+                            first_unexpected = Some((cid, iidx));
+                        }
                     }
+                    // A terminal state's unmatched inputs are normal trace ends
+                    // (task 5D) - do not count them as unexpected terminations.
                     continue;
                 }
                 for eff in effects {
@@ -551,8 +559,9 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
                 break;
             }
             complete[cid] = true;
-            if !any_successor {
-                // Deadlock (SEMANTICS 8.4): no successor at all.
+            if !any_successor && !is_terminal {
+                // Deadlock (SEMANTICS 8.4): no successor at all. A declared
+                // terminal state is a normal end, not a deadlock (task 5D).
                 fail = Some((FailReason::Deadlock, "-".into(), d));
                 status = St::Fail;
                 fail_path = path_to(&parent, cid);
@@ -1628,6 +1637,70 @@ mod tests {
         assert_eq!(*depth, 1);
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].to_state, "T");
+    }
+
+    // Task 5D: a no-exit state DECLARED terminal is a normal end - PASS complete,
+    // not a deadlock, and its unmatched inputs are not unexpected terminations.
+    #[test]
+    fn declared_terminal_no_exit_is_pass_not_deadlock() {
+        let m = module(
+            "module m { enum State { A, T } initial A terminal T event Go \
+             transition A on Go { next T; } }",
+        );
+        let r = run(&m, &cfg()).expect("run");
+        assert_eq!(r.status, ExactStatus::PassComplete);
+        assert!(r.fail.is_none());
+        // T's single unmatched input (Go) is a normal end, not an unexpected
+        // termination - the count stays 0.
+        assert_eq!(r.unexpected_terminations, 0);
+        assert_eq!(r.first_unexpected, None);
+    }
+
+    // Task 5D contrast: the SAME machine with T NOT declared terminal deadlocks
+    // (the pre-5D behaviour) - proving the carve-out is what changes the verdict.
+    #[test]
+    fn same_machine_without_terminal_declaration_deadlocks() {
+        let m = module(
+            "module m { enum State { A, T } initial A event Go \
+             transition A on Go { next T; } }",
+        );
+        let r = run(&m, &cfg()).expect("run");
+        assert_eq!(r.status, ExactStatus::Fail);
+        assert_eq!(r.fail, Some((FailReason::Deadlock, "-".into(), 1)));
+        // T's unmatched input IS an unexpected termination here (not terminal).
+        assert_eq!(r.unexpected_terminations, 1);
+    }
+
+    // Task 5D: a bounded_eventually[N] obligation whose deadline lies past a
+    // terminal end is weak/vacuous - the path ended normally before the deadline,
+    // so it is NOT a liveness violation (the task-3A trace-death rule applied to a
+    // declared normal end).
+    #[test]
+    fn terminal_end_makes_bounded_eventually_vacuous() {
+        let m = module(
+            "module m { enum State { A, T } initial A terminal T event Go \
+             output X transition A on Go { next T; } \
+             prop x_soon : bounded_eventually[5] (output_has(X)) ; }",
+        );
+        let r = run(&m, &cfg()).expect("run");
+        assert_eq!(r.status, ExactStatus::PassComplete);
+        assert!(r.fail.is_none());
+    }
+
+    // Task 5D: multiple terminal states are allowed; each is a normal end and
+    // none of their unmatched inputs inflates the unexpected statistic.
+    #[test]
+    fn multiple_terminals_all_normal_ends() {
+        let m = module(
+            "module m { enum State { A, Done, Aborted } initial A \
+             terminal Done terminal Aborted event Ok event Bad \
+             transition A on Ok { next Done; } transition A on Bad { next Aborted; } }",
+        );
+        let r = run(&m, &cfg()).expect("run");
+        assert_eq!(r.status, ExactStatus::PassComplete);
+        // A (non-terminal) sees Ok and Bad both match -> 0 unexpected there.
+        // Done and Aborted (terminal) each see 2 unmatched inputs -> suppressed.
+        assert_eq!(r.unexpected_terminations, 0);
     }
 
     // 5. State-limit truncation: UnknownStateLimit, never a completeness claim.

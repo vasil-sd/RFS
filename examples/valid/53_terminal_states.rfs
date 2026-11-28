@@ -1,0 +1,16 @@
+# Terminal states (task 5D): a state declared `terminal` is one in which traces
+# may END normally - not a deadlock. This machine processes a request and ends
+# in one of two terminal states (Done or Failed) with NO artificial exit edge.
+# Both terminals are reachable; the model checks to PASS complete.
+module terminal_states {
+  enum State { Idle, Processing, Done, Failed }
+  initial Idle
+  terminal Done
+  terminal Failed
+  event Start
+  event Succeed
+  event Fail
+  transition Idle on Start { next Processing; }
+  transition Processing on Succeed { next Done; }
+  transition Processing on Fail { next Failed; }
+}

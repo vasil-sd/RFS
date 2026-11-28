@@ -608,9 +608,10 @@ actions, which the canonical printer never emits.
 ```ebnf
 source = module* ;
 module = "module" identifier [ "version" string_literal ] "{" module_item* "}" ;
-module_item = enum_decl | initial_decl | event_decl | output_decl | var_decl | transition | prop_decl | assume_decl | on_error_decl ;
+module_item = enum_decl | initial_decl | terminal_decl | event_decl | output_decl | var_decl | transition | prop_decl | assume_decl | on_error_decl ;
 enum_decl = "enum" identifier "{" identifier { "," identifier } ","? "}" ;
 initial_decl = "initial" identifier ;
+terminal_decl = "terminal" identifier ;
 event_decl = "event" event_head ;
 output_decl = "output" output_head ;
 event_head = identifier | identifier "(" event_variant_payload ")" ;

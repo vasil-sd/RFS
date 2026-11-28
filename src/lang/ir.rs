@@ -65,6 +65,9 @@ pub struct Module {
     pub on_error: Option<OnError>,
     pub enums: Vec<EnumDecl>,
     pub initial_state: Option<String>,
+    /// States in which traces may END normally (not a deadlock). Additive -
+    /// absent in old documents, parsed as empty (no IR_VERSION bump).
+    pub terminal_states: Vec<String>,
     pub events: Vec<ConstructorGroup>,
     pub outputs: Vec<ConstructorGroup>,
     pub vars: Vec<VarDecl>,
@@ -491,6 +494,23 @@ impl IrJson for Module {
         if let Some(on_error) = &self.on_error {
             pairs.push(("on_error".into(), on_error.to_json()?));
         }
+        // terminal_states is an additive optional key (task 5D): OMITTED when
+        // empty so specs without terminal states serialize byte-identically to
+        // before (the whole-file IR JSON hash - stamped into every artifact's
+        // line-1 header - is unchanged). Old documents without the key parse as
+        // an empty vec in from_json.
+        if !self.terminal_states.is_empty() {
+            pairs.push((
+                "terminal_states".into(),
+                Json::arr(
+                    self.terminal_states
+                        .iter()
+                        .cloned()
+                        .map(Json::Str)
+                        .collect(),
+                ),
+            ));
+        }
         pairs.extend([
             (
                 "enums".into(),
@@ -577,6 +597,26 @@ impl IrJson for Module {
             None => None,
             Some(x) => Some(OnError::from_json(x, &format!("{path}.on_error"))?),
         };
+        // terminal_states is an additive optional key: absent in old documents
+        // (parsed as empty), present as a string array otherwise.
+        let terminal_states = match v.get("terminal_states") {
+            None => Vec::new(),
+            Some(Json::Arr(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(i, x)| match x {
+                    Json::Str(s) => Ok(s.clone()),
+                    other => Err(type_err(
+                        other,
+                        &format!("{path}.terminal_states[{i}]"),
+                        "string",
+                    )),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(other) => {
+                return Err(type_err(other, &format!("{path}.terminal_states"), "array"))
+            }
+        };
         Ok(Module {
             name: str_field(v, path, "name")?,
             version,
@@ -587,6 +627,7 @@ impl IrJson for Module {
                 .map(|(i, e)| EnumDecl::from_json(e, &format!("{path}.enums[{i}]")))
                 .collect::<Result<_, _>>()?,
             initial_state: opt_str_field(v, path, "initial_state")?,
+            terminal_states,
             events: arr_field(v, path, "events")?
                 .iter()
                 .enumerate()
@@ -1813,5 +1854,82 @@ mod simplify_tests {
         // state != B && state != C is satisfiable (state could be A).
         let e = land(neq(path("state"), path("B")), neq(path("state"), path("C")));
         assert_eq!(simplify_expr(&e), e);
+    }
+}
+
+// Task 5D: the additive terminal_states field - JSON round-trip (present) and
+// absent-key tolerance (old documents parse as an empty vec, no version bump).
+#[cfg(test)]
+mod terminal_states_json_tests {
+    use super::*;
+    use crate::parse_source;
+
+    #[test]
+    fn terminal_states_round_trip_present() {
+        let ir = parse_source(
+            "module m { enum State { A, T } initial A terminal T event Go \
+             transition A on Go { next T; } }",
+        )
+        .expect("parse");
+        let json = ir.to_json().expect("to_json");
+        // The key is present and carries the declared terminals.
+        match &json {
+            Json::Obj(pairs) => {
+                let modules = pairs
+                    .iter()
+                    .find(|(k, _)| k == "modules")
+                    .map(|(_, v)| v)
+                    .expect("modules key");
+                let Json::Arr(ms) = modules else {
+                    panic!("modules array")
+                };
+                let Json::Obj(mpairs) = &ms[0] else {
+                    panic!("module object")
+                };
+                let ts = mpairs
+                    .iter()
+                    .find(|(k, _)| k == "terminal_states")
+                    .map(|(_, v)| v)
+                    .expect("terminal_states key present");
+                let Json::Arr(names) = ts else {
+                    panic!("terminal_states array")
+                };
+                assert_eq!(names.len(), 1);
+                assert!(matches!(&names[0], Json::Str(s) if s == "T"));
+            }
+            other => panic!("expected object, got {:?}", other),
+        }
+        // Round-trips back to an identical IR.
+        let back = Ir::from_json(&json).expect("from_json");
+        assert_eq!(back.modules[0].terminal_states, vec!["T".to_string()]);
+    }
+
+    #[test]
+    fn terminal_states_absent_key_parses_empty() {
+        // An old document WITHOUT the terminal_states key parses as an empty
+        // vec (the additive-field contract - no IR_VERSION bump required).
+        let ir = parse_source(
+            "module m { enum State { A, T } initial A terminal T event Go \
+             transition A on Go { next T; } }",
+        )
+        .expect("parse");
+        let mut json = ir.to_json().expect("to_json");
+        // Strip the terminal_states key from the module object.
+        let Json::Obj(pairs) = &mut json else {
+            panic!("object")
+        };
+        let modules_val = pairs
+            .iter_mut()
+            .find(|(k, _)| k == "modules")
+            .map(|(_, v)| v)
+            .expect("modules key");
+        let Json::Arr(ms) = modules_val else {
+            panic!("modules array")
+        };
+        if let Some(Json::Obj(mpairs)) = ms.first_mut() {
+            mpairs.retain(|(k, _)| k != "terminal_states");
+        }
+        let back = Ir::from_json(&json).expect("from_json without key");
+        assert!(back.modules[0].terminal_states.is_empty());
     }
 }

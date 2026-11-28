@@ -41,6 +41,7 @@ pub const KEYWORDS: &[&str] = &[
     "priority",
     "prop",
     "set",
+    "terminal",
     "transition",
     "true",
     "until",
@@ -53,6 +54,7 @@ pub const KEYWORDS: &[&str] = &[
 enum ModuleItem {
     Enum(EnumDecl),
     Initial(String),
+    Terminal(String),
     Event(ConstructorGroup),
     Output(ConstructorGroup),
     Var(VarDecl),
@@ -378,6 +380,7 @@ fn module_item(i: &str) -> IResult<&str, ModuleItem> {
     alt((
         enum_decl,
         initial_decl,
+        terminal_decl,
         event_decl,
         output_decl,
         var_decl,
@@ -429,6 +432,15 @@ fn initial_decl(i: &str) -> IResult<&str, ModuleItem> {
     let (i, name) = identifier(i)?;
     let (i, _) = opt_semi(i)?;
     Ok((i, ModuleItem::Initial(name)))
+}
+
+fn terminal_decl(i: &str) -> IResult<&str, ModuleItem> {
+    let (i, _) = p_space0(i)?;
+    let (i, _) = keyword(i, "terminal")?;
+    let (i, _) = p_space1(i)?;
+    let (i, name) = identifier(i)?;
+    let (i, _) = opt_semi(i)?;
+    Ok((i, ModuleItem::Terminal(name)))
 }
 
 fn event_decl(i: &str) -> IResult<&str, ModuleItem> {
@@ -766,6 +778,11 @@ fn build_module(name: String, items: Vec<ModuleItem>, i: &str) -> IResult<&str, 
                     return Err(semantic_err(i));
                 }
                 module.initial_state = Some(s);
+            }
+            ModuleItem::Terminal(s) => {
+                if !module.terminal_states.contains(&s) {
+                    module.terminal_states.push(s);
+                }
             }
             ModuleItem::Event(g) => merge_group(&mut module.events, g, i)?,
             ModuleItem::Output(g) => merge_group(&mut module.outputs, g, i)?,
@@ -1687,6 +1704,29 @@ mod tests {
         assert_eq!(ir.modules[0].transitions.len(), 1);
         assert_eq!(ir.modules[0].transitions[0].next_state, "A");
         // Round-trips: rfs -> json -> rfs and json -> rfs -> json.
+        printer::roundtrip_rfs(source).expect("rfs round-trip");
+    }
+
+    // Task 5D: a single `terminal <State>` declaration parses into the additive
+    // terminal_states field and round-trips.
+    #[test]
+    fn parses_terminal_declaration() {
+        let source =
+            "module m { enum State { A, T } initial A terminal T event Go transition A on Go { next T; } }";
+        let ir = parse_source(source).expect("parse terminal decl");
+        assert_eq!(ir.modules[0].terminal_states, vec!["T".to_string()]);
+        printer::roundtrip_rfs(source).expect("rfs round-trip");
+    }
+
+    // Task 5D: multiple `terminal` declarations are allowed and preserve order.
+    #[test]
+    fn parses_multiple_terminals() {
+        let source = "module m { enum State { A, Done, Aborted } initial A terminal Done terminal Aborted event Ok event Bad transition A on Ok { next Done; } transition A on Bad { next Aborted; } }";
+        let ir = parse_source(source).expect("parse multiple terminals");
+        assert_eq!(
+            ir.modules[0].terminal_states,
+            vec!["Done".to_string(), "Aborted".to_string()]
+        );
         printer::roundtrip_rfs(source).expect("rfs round-trip");
     }
 

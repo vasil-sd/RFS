@@ -181,10 +181,15 @@ the monitors at d+1 (assumptions first - a pruned successor is never reported as
 a property violation), first-violation-wins stop AFTER the per-level loop
 (SEMANTICS 9.5); visited checked at ENQUEUE time with the max_states cap; adj
 edges recorded for every success including to already-visited configs; complete
-flag; deadlock = no successor at all (SEMANTICS 8.4) with deadlock_mons
-captured - the persistent monitor projection of the deadlocked configuration,
-which an external verifier needs to re-derive the "no surviving successor"
-judgment (it depends on assumption-pruning state not printed in the report).
+flag; deadlock = no successor at all AND NOT a declared terminal state
+(SEMANTICS 8.4, task 5D) with deadlock_mons captured - the persistent monitor
+projection of the deadlocked configuration, which an external verifier needs to
+re-derive the "no surviving successor" judgment (it depends on
+assumption-pruning state not printed in the report). A declared terminal state
+is a NORMAL end: its unmatched inputs are not counted as unexpected
+terminations, and a `bounded_eventually[N]` deadline past it is weak/vacuous
+(the path ended before the deadline - no new liveness algorithm, the existing
+trace-death semantics apply).
 `src/mc/ref_mc_exact.rs::CfgKey` is a STRUCTURED key (state + typed var encodings - enums
 as variant index, bools 0/1, bits raw - + per-monitor mon_key projections), no
 bit-packing: deliberate, behavior must not depend on the container. Liveness

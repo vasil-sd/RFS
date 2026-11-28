@@ -372,6 +372,13 @@ fn ceil_log2(n: usize) -> u32 {
 /// shared error string for unsupported constructs (identical in both
 /// backends, so codegen behavior is parity-safe).
 pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String> {
+    // Terminal states (task 5D): a declared terminal end is classified exactly
+    // like any other trace death by the `alive[]` gate - no transition fires at
+    // a terminal state, so `alive[i+1]` goes false and liveness obligations past
+    // it are weak/vacuous. No formula-size change and no new SMT handling; this
+    // note records that a terminal end is a DECLARED normal end, not an
+    // accidental path death (the verdicts are identical either way).
+    let _ = &module.terminal_states;
     // States: the module's `State` enum, declaration order.
     let state_enum = module
         .enums

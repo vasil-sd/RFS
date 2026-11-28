@@ -241,6 +241,20 @@ fn shared_printers(module: &Module) -> String {
         out.push_str("static const char* state_name_c(state_t s) { (void)s; return \"?\"; }\n");
     }
 
+    // Terminal-state helper (task 5D): emitted ONLY when the module declares
+    // terminal states, so specs without them generate byte-identical artifacts.
+    if !module.terminal_states.is_empty() {
+        let arms: Vec<String> = module
+            .terminal_states
+            .iter()
+            .map(|v| format!("s == STATE_{}", c_ident(v).to_uppercase()))
+            .collect();
+        out.push_str(&format!(
+            "static int is_terminal_state(state_t s) {{ return {}; }}\n",
+            arms.join(" || ")
+        ));
+    }
+
     // `Vars { f: v, ... }` - Rust derived Debug, no trailing newline.
     if module.vars.is_empty() {
         out.push_str(
@@ -820,7 +834,26 @@ fn exact_codegen_c(
         ));
     }
 
-    s.push_str(EXACT_RUN_C);
+    // Terminal-state handling (task 5D): fill the EXACT_RUN_C placeholders. With
+    // NO terminal states both are the original forms - the generated engine is
+    // byte-identical to before. With terminal states, the deadlock check excludes
+    // terminal configs and their unmatched inputs do not inflate `unexpected`
+    // (a normal end, mirroring exact mode).
+    let has_terminal = !module.terminal_states.is_empty();
+    let unexpected_increment = if has_terminal {
+        "if (!is_terminal_state(nodes[cid].state)) {\n                        unexpected++;\n                        if (first_unexp_cid < 0) { first_unexp_cid = cid; first_unexp_idx = o->v[k].iidx; }\n                    }"
+    } else {
+        "unexpected++;\n                    if (first_unexp_cid < 0) { first_unexp_cid = cid; first_unexp_idx = o->v[k].iidx; }"
+    };
+    let deadlock_guard = if has_terminal {
+        " && !is_terminal_state(nodes[cid].state)"
+    } else {
+        ""
+    };
+    let engine = EXACT_RUN_C
+        .replace("__UNEXPECTED_INCREMENT_C__", unexpected_increment)
+        .replace("__DEADLOCK_TERM_GUARD_C__", deadlock_guard);
+    s.push_str(&engine);
     Ok((s, warnings))
 }
 
@@ -2195,8 +2228,7 @@ int run_exact(int argc, char** argv) {
                     // this path terminates (D-P4-5); the configuration itself
                     // may still have other successors. (No transition was
                     // evaluated, so `transitions` is untouched - as before.)
-                    unexpected++;
-                    if (first_unexp_cid < 0) { first_unexp_cid = cid; first_unexp_idx = o->v[k].iidx; }
+                    __UNEXPECTED_INCREMENT_C__
                     continue;
                 }
                 transitions++;
@@ -2249,7 +2281,7 @@ int run_exact(int argc, char** argv) {
                 adj_n++;
             }
             complete[cid] = 1;
-            if (!any_successor) {
+            if (!any_successor__DEADLOCK_TERM_GUARD_C__) {
                 // Deadlock (D-P4-5): no successor at all - every input was
                 // unexpected or pruned by an active assumption.
                 status = 4;

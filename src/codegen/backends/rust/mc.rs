@@ -405,7 +405,26 @@ fn exact_codegen(
         prop_names.join(", ")
     ));
 
-    s.push_str(EXACT_RUN);
+    // Terminal-state handling (task 5D): fill the EXACT_RUN placeholders. With
+    // NO terminal states both are the original forms - the generated engine is
+    // byte-identical to before. With terminal states, the deadlock check excludes
+    // terminal configs and their unmatched inputs do not inflate `unexpected`
+    // (a normal end, mirroring exact mode).
+    let has_terminal = !module.terminal_states.is_empty();
+    let unexpected_increment = if has_terminal {
+        "if !is_terminal_state(&nodes[cid].state) {\n                            unexpected += 1;\n                            if first_unexpected.is_none() { first_unexpected = Some((cid, *iidx)); }\n                        }"
+    } else {
+        "unexpected += 1;\n                        if first_unexpected.is_none() { first_unexpected = Some((cid, *iidx)); }"
+    };
+    let deadlock_guard = if has_terminal {
+        " && !is_terminal_state(&nodes[cid].state)"
+    } else {
+        ""
+    };
+    let engine = EXACT_RUN
+        .replace("__UNEXPECTED_INCREMENT__", unexpected_increment)
+        .replace("__DEADLOCK_TERM_GUARD__", deadlock_guard);
+    s.push_str(&engine);
     Ok((s, warnings))
 }
 
@@ -1455,8 +1474,7 @@ fn run_exact() -> ! {
                         // this path terminates (D-P4-5); the configuration itself
                         // may still have other successors. (No transition was
                         // evaluated, so `transitions` is untouched - as before.)
-                        unexpected += 1;
-                        if first_unexpected.is_none() { first_unexpected = Some((cid, *iidx)); }
+                        __UNEXPECTED_INCREMENT__
                     }
                     LevelOutcome::Pruned => {
                         transitions += 1;
@@ -1496,7 +1514,7 @@ fn run_exact() -> ! {
             }
             if status == 4 || status == 2 { break 'outer; }
             complete[cid] = true;
-            if !any_successor {
+            if !any_successor__DEADLOCK_TERM_GUARD__ {
                 // Deadlock (D-P4-5): no successor at all - every input was
                 // unexpected or pruned by an active assumption.
                 status = 4; fail_wire = "deadlock"; fail_label = "-".into(); fail_step = d;

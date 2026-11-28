@@ -208,8 +208,8 @@ fn spec_rfs_md_pins_all_rules_and_keywords() {
         );
     }
 
-    // Byte-level guard: the current model has exactly 61 rules.
-    assert_eq!(rfs::cli::info_format::ebnf_grammar::GRAMMAR_RULES.len(), 61);
+    // Byte-level guard: the current model has exactly 62 rules.
+    assert_eq!(rfs::cli::info_format::ebnf_grammar::GRAMMAR_RULES.len(), 62);
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,7 +1642,7 @@ fn validate_json_walk_invalid_examples_both_kinds() {
     let doc = rfs::cli::info_format::validate_json_schema();
     let files = rfs::collect_rfs_files(root().join("examples/invalid"))
         .expect("invalid examples directory should exist");
-    assert_eq!(files.len(), 15, "corpus changed: update the pin");
+    assert_eq!(files.len(), 17, "corpus changed: update the pin");
 
     let mut kinds: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for path in &files {
@@ -1726,12 +1726,12 @@ fn validate_json_walk_directory_mode() {
         &invalid_dir,
     )
     .expect("directory validation should run");
-    assert_eq!(failed.len(), 15, "every invalid example must fail");
+    assert_eq!(failed.len(), 17, "every invalid example must fail");
     let text = rfs::cli::commands::validate::render_validate_json(&invalid_dir, true, &failed);
     let json = rfs::json::json_rw::parse(&text).expect("directory document must be valid JSON");
     walk_validate_json(&doc, &json, "directory mode examples/invalid");
     let arr = json.as_arr().cloned().unwrap();
-    assert_eq!(arr.len(), 15);
+    assert_eq!(arr.len(), 17);
     for entry in &arr {
         assert_eq!(entry.get("ok").and_then(|v| v.as_bool()), Some(false));
         assert!(

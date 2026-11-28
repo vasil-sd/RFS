@@ -297,6 +297,32 @@ flowchart TD
     Q3 -->|no| P[PASS complete, exit 0 - proven on every path]
 ```
 
+### Terminal states (task 5D)
+
+A state declared `terminal <State>` is one in which traces may END normally - a
+finished machine, not a deadlock. Every MC mode treats reaching it as a NORMAL
+completion:
+
+- **Exact / generated exact:** the deadlock check excludes terminal
+  configurations (`no successor AND not terminal`). A terminal end completes the
+  search with status unchanged (typically `pass-complete`); its unmatched inputs
+  are NOT counted in `unexpected terminations`; and a `bounded_eventually[N]`
+  obligation whose deadline lies past the terminal end is weak/vacuous (the path
+  ended before the deadline, so it is unconfirmable, not a violation).
+- **Fuzz:** a run that reaches a terminal state reports a COMPLETED run - the
+  `unexpected=` statistic is not inflated by the terminal state's unmatched
+  inputs (today every such input would be an unexpected termination).
+- **SMT-bounded:** a terminal end is classified exactly like any trace death by
+  the `alive[]` gate - no transition fires there, so `alive[i+1]` goes false and
+  liveness obligations past it are weak/vacuous. No formula-size change; the
+  verdicts are identical to an accidental dead end.
+
+The generated MC binaries (Rust + C) mirror exact mode byte-for-byte on all of
+the above (parity-pinned). See [SEMANTICS.md section
+8.4](../SEMANTICS.md#84-deadlock---precise-definition) for the normative
+definition and [LANGUAGE.md section
+4](LANGUAGE.md#terminal-states) for the declaration.
+
 ## 6. Counterexamples
 
 ### Text report anatomy (real output, spec 13 property violation)

@@ -52,6 +52,9 @@ pub fn print_module(module: &Module) -> String {
     if let Some(init) = &module.initial_state {
         let _ = writeln!(s, "  initial {}", init);
     }
+    for t in &module.terminal_states {
+        let _ = writeln!(s, "  terminal {}", t);
+    }
     for line in print_constructor_lines("event", &module.events) {
         let _ = writeln!(s, "  {}", line);
     }

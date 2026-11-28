@@ -58,6 +58,7 @@ const MODULE: RuleNode = RuleNode::Sequence(&[
 const MODULE_ITEM: RuleNode = RuleNode::Choice(&[
     RuleNode::NonTerminal("enum_decl"),
     RuleNode::NonTerminal("initial_decl"),
+    RuleNode::NonTerminal("terminal_decl"),
     RuleNode::NonTerminal("event_decl"),
     RuleNode::NonTerminal("output_decl"),
     RuleNode::NonTerminal("var_decl"),
@@ -82,6 +83,11 @@ const ENUM_DECL: RuleNode = RuleNode::Sequence(&[
 
 const INITIAL_DECL: RuleNode = RuleNode::Sequence(&[
     RuleNode::Terminal("initial"),
+    RuleNode::NonTerminal("identifier"),
+]);
+
+const TERMINAL_DECL: RuleNode = RuleNode::Sequence(&[
+    RuleNode::Terminal("terminal"),
     RuleNode::NonTerminal("identifier"),
 ]);
 
@@ -590,6 +596,7 @@ pub static GRAMMAR_RULES: &[(&str, RuleNode)] = &[
     ("module_item", MODULE_ITEM),
     ("enum_decl", ENUM_DECL),
     ("initial_decl", INITIAL_DECL),
+    ("terminal_decl", TERMINAL_DECL),
     ("event_decl", EVENT_DECL),
     ("output_decl", OUTPUT_DECL),
     ("event_head", EVENT_HEAD),
@@ -656,6 +663,7 @@ pub static RULE_NOTES: &[(&str, &str)] = &[
     ("module_item", "Any item inside a module body"),
     ("enum_decl", "Enum type with named variants (trailing comma allowed)"),
     ("initial_decl", "Initial state declaration"),
+    ("terminal_decl", "Terminal state declaration (traces may end here normally)"),
     ("event_decl", "Event group, optionally with one variant payload"),
     ("output_decl", "Output group, optionally with one variant payload"),
     ("event_head", "Bare group name or group(variant)"),

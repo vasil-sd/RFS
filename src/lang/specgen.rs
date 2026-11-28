@@ -831,6 +831,7 @@ impl SpecGen {
             on_error: None,
             enums,
             initial_state: Some(states[0].clone()),
+            terminal_states: Vec::new(),
             events,
             outputs,
             vars,

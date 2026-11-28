@@ -133,6 +133,35 @@ pub fn validate_module(module: &Module) -> Vec<ValidationError> {
         )));
     }
 
+    // Terminal states (task 5D): a state declared `terminal` is one in which
+    // traces may END normally - not a deadlock. Rules per the task-5C decision
+    // table: each must name a State variant; a terminal state with any outgoing
+    // transition is an error ("terminal" and "has successors" contradict); the
+    // initial state declared terminal is an error (degenerate - every trace has
+    // length 0). Multiple terminals are allowed.
+    for t in &module.terminal_states {
+        if !state_variants.contains(t) {
+            errors.push(ValidationError::new(format!(
+                "module '{}' terminal state '{}' is not a State variant",
+                module.name, t
+            )));
+        }
+        if module.transitions.iter().any(|tr| &tr.state == t) {
+            errors.push(ValidationError::new(format!(
+                "module '{}' terminal state '{}' has an outgoing transition - a terminal state must have no successors",
+                module.name, t
+            )));
+        }
+    }
+    if let Some(init) = &module.initial_state {
+        if module.terminal_states.contains(init) {
+            errors.push(ValidationError::new(format!(
+                "module '{}' initial state '{}' is declared terminal - a machine that is done before it starts is degenerate",
+                module.name, init
+            )));
+        }
+    }
+
     // Phase 6 v1.0 (D-P6-1): formalized syntax version header - when present
     // it must match X.Y or X.Y.Z. The parser accepts any quoted string (old
     // files still PARSE); this is a semantic error, consistent with the other
@@ -1004,10 +1033,19 @@ pub fn module_warnings(module: &Module) -> Vec<String> {
         if let Some(se) = module.enums.iter().find(|e| e.name == "State") {
             for v in &se.variants {
                 if !reachable.contains(v.as_str()) {
-                    w.push(format!(
-                        "module '{}': state '{}' is unreachable from the initial state",
-                        module.name, v
-                    ));
+                    if module.terminal_states.iter().any(|t| t == v) {
+                        // Unreachable declared terminal (task 5D): harmless but
+                        // pointless - likely a typo or a forgotten path.
+                        w.push(format!(
+                            "module '{}': terminal state '{}' is unreachable from the initial state",
+                            module.name, v
+                        ));
+                    } else {
+                        w.push(format!(
+                            "module '{}': state '{}' is unreachable from the initial state",
+                            module.name, v
+                        ));
+                    }
                 }
             }
         }
@@ -1242,6 +1280,60 @@ mod tests {
         assert!(module_warnings(&m)
             .iter()
             .any(|w| w.contains("'Isolated' is unreachable")));
+    }
+
+    // Task 5D: a terminal state with any outgoing transition is an error.
+    #[test]
+    fn terminal_with_outgoing_transition_is_error() {
+        let m = module_from(
+            "module m { enum State { A, T } initial A terminal T event E              transition A on E { next T; } transition T on E { next A; } }",
+        );
+        assert!(validate_module(&m).iter().any(|e| e
+            .message
+            .contains("terminal state 'T' has an outgoing transition")));
+    }
+
+    // Task 5D: the initial state declared terminal is an error (degenerate).
+    #[test]
+    fn initial_state_terminal_is_error() {
+        let m = module_from(
+            "module m { enum State { A, B } initial A terminal A event E              transition A on E { next B; } }",
+        );
+        assert!(validate_module(&m)
+            .iter()
+            .any(|e| e.message.contains("initial state 'A' is declared terminal")));
+    }
+
+    // Task 5D: multiple terminal states are allowed and validate clean.
+    #[test]
+    fn multiple_terminals_are_allowed() {
+        let m = module_from(
+            "module m { enum State { A, Done, Aborted } initial A terminal Done terminal Aborted event Ok event Bad              transition A on Ok { next Done; } transition A on Bad { next Aborted; } }",
+        );
+        assert!(validate_module(&m).is_empty());
+    }
+
+    // Task 5D: an unreachable declared terminal gets the specific terminal warning.
+    #[test]
+    fn unreachable_terminal_is_specific_warning() {
+        let m = module_from(
+            "module m { enum State { A, B, Ghost } initial A terminal Ghost event E              transition A on E { next B; } }",
+        );
+        assert!(validate_module(&m).is_empty());
+        assert!(module_warnings(&m)
+            .iter()
+            .any(|w| w.contains("terminal state 'Ghost' is unreachable")));
+    }
+
+    // Task 5D: a legal terminal spec (reachable terminals, no outgoing edges)
+    // validates clean with no warnings.
+    #[test]
+    fn legal_terminal_spec_validates_clean() {
+        let m = module_from(
+            "module m { enum State { A, T } initial A terminal T event E              transition A on E { next T; } }",
+        );
+        assert!(validate_module(&m).is_empty());
+        assert!(!module_warnings(&m).iter().any(|w| w.contains("terminal")));
     }
 
     #[test]

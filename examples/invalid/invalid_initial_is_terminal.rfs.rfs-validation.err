@@ -1,0 +1,3 @@
+RFS validation errors for examples/invalid/invalid_initial_is_terminal.rfs
+- module 'initial_is_terminal' terminal state 'Run' has an outgoing transition - a terminal state must have no successors
+- module 'initial_is_terminal' initial state 'Run' is declared terminal - a machine that is done before it starts is degenerate

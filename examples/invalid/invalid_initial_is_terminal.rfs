@@ -1,0 +1,9 @@
+# The initial state must not be declared terminal (task 5D) - a machine that is
+# done before it starts is degenerate. Here Run is both initial and terminal.
+module initial_is_terminal {
+  enum State { Run, Done }
+  initial Run
+  terminal Run
+  event Go
+  transition Run on Go { next Done; }
+}

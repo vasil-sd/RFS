@@ -1,0 +1,2 @@
+RFS validation errors for examples/invalid/invalid_terminal_with_transition.rfs
+- module 'terminal_with_transition' terminal state 'Done' has an outgoing transition - a terminal state must have no successors

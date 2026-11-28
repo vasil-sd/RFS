@@ -49,6 +49,13 @@
           ],
           "description": "initial state name; null for a module with no states"
         },
+        "terminal_states": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "states in which traces may end normally (not a deadlock); key omitted when none are declared"
+        },
         "events": {
           "type": "array",
           "items": {

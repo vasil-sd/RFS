@@ -69,17 +69,22 @@ and per-transition messages with `transition #<index>`):
 2. **Initial state** - if present it must be a State variant; if ABSENT but
    transitions exist, that is an error (a machine with transitions needs a
    start state). A module with neither is left to the warnings pass.
-3. **Version header format** (`src/lang/validator.rs::is_valid_version_format`,
+3. **Terminal states** (task 5D) - each `terminal <State>` must name a State
+   variant; a terminal state with ANY outgoing transition is an error ("terminal"
+   and "has successors" contradict); the initial state declared terminal is an
+   error (degenerate). Multiple terminals are allowed. An unreachable declared
+   terminal is a WARNING in the warnings pass (reusing its reachability set).
+4. **Version header format** (`src/lang/validator.rs::is_valid_version_format`,
    D-P6-1) - `X.Y` or `X.Y.Z` with non-empty all-digit components, checked
    without a regex dependency. The parser accepts ANY quoted string (old
    files still parse); this check is the semantic gate. Specs without a
    header are legacy v0.x and remain valid.
-4. **Variable initializers** - each `var` init expression must type-check
+5. **Variable initializers** - each `var` init expression must type-check
    against the module environment (`src/lang/validator.rs::type_expr`). The
    literal-to-type adaptation is checked loosely here: an integer literal
    may adapt to the variable's bit width (the strict rules live in typing,
    see below).
-5. **Per transition** (in declaration order):
+6. **Per transition** (in declaration order):
    - `state` and `next_state` are State variants;
    - the event pattern conforms to its declared constructor
      (`src/lang/validator.rs::validate_event_pattern`) - this also POPULATES the
@@ -89,7 +94,7 @@ and per-transition messages with `transition #<index>`):
    - each `set` target exists as a module variable and its value type-checks;
    - each emit conforms to its output constructor
      (`src/lang/validator.rs::validate_output_expr`).
-6. **Priority/ambiguity ladder** (per state, pairwise over transitions):
+7. **Priority/ambiguity ladder** (per state, pairwise over transitions):
    - duplicate priorities are an error ONLY when the two transitions share
      the identical event pattern - priority numbers may be reused across
      different patterns; and

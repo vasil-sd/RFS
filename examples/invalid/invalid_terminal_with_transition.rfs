@@ -1,0 +1,11 @@
+# A terminal state must have NO outgoing transitions (task 5D). Here Done is
+# declared terminal but also has a transition out of it - a validator error.
+module terminal_with_transition {
+  enum State { Run, Done }
+  initial Run
+  terminal Done
+  event Go
+  event Again
+  transition Run on Go { next Done; }
+  transition Done on Again { next Run; }
+}

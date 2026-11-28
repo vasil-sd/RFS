@@ -73,6 +73,9 @@ enum StepErr {
         step: usize,
     },
     UnexpectedEvent,
+    /// The current state is a declared terminal (task 5D): the input ends the
+    /// trace as a NORMAL completion - not an unexpected termination.
+    TerminalEnd,
 }
 
 /// Convert a flattened input to its wire record for the renderers.
@@ -180,7 +183,18 @@ fn step_fsm(
     prop_specs: &[(String, Mon)],
     assume_specs: &[(String, Mon)],
 ) -> Result<(), StepErr> {
-    let eff = match_effect(module, fsm.state, &fsm.vars, input).ok_or(StepErr::UnexpectedEvent)?;
+    let eff = match_effect(module, fsm.state, &fsm.vars, input).ok_or_else(|| {
+        // A declared terminal state (task 5D): an unmatched input ends the trace
+        // normally - not an unexpected termination.
+        if module
+            .terminal_states
+            .contains(&state_variants(module)[fsm.state])
+        {
+            StepErr::TerminalEnd
+        } else {
+            StepErr::UnexpectedEvent
+        }
+    })?;
     let sample = Sample {
         input: Some(input.clone()),
         outputs: eff.outputs.clone(),
@@ -428,6 +442,10 @@ pub(crate) fn run(module: &Module, cfg: &FuzzConfig) -> Result<FuzzReport, Strin
                             unexpected_count += 1;
                             break;
                         }
+                        // A terminal end is a normal completion (task 5D): the run
+                        // completes, and the terminal state's unmatched inputs do not
+                        // inflate the `unexpected=` statistic.
+                        Err(StepErr::TerminalEnd) => break,
                         Err(StepErr::PropertyViolation {
                             label,
                             trigger,
@@ -466,6 +484,14 @@ pub(crate) fn run(module: &Module, cfg: &FuzzConfig) -> Result<FuzzReport, Strin
                 }
             }
             if allowed.is_empty() {
+                if module
+                    .terminal_states
+                    .contains(&state_variants(module)[fsm.state])
+                {
+                    // A declared terminal state (task 5D): no further inputs are
+                    // possible, so the run ends as a NORMAL completion - not "stuck".
+                    break;
+                }
                 status_completed = false;
                 break; // stuck
             }
@@ -487,6 +513,8 @@ pub(crate) fn run(module: &Module, cfg: &FuzzConfig) -> Result<FuzzReport, Strin
                         unexpected_count += 1;
                         break;
                     }
+                    // A terminal end is a normal completion (task 5D).
+                    Err(StepErr::TerminalEnd) => break,
                     Err(StepErr::AssumptionViolation(_)) => {
                         status_completed = false;
                         assumption_stops += 1;
@@ -642,6 +670,53 @@ mod tests {
             FuzzReport::Completed { summary } => assert_eq!(
                 summary,
                 "model-check summary: runs=4 bound=3 completed=0 unexpected=0 assumption_stops=0 property_violations=0"
+            ),
+            other => panic!("expected Completed, got {:?}", other),
+        }
+    }
+
+    // Task 5D: a run that reaches a declared terminal state COMPLETES normally -
+    // the terminal's unmatched inputs do NOT inflate the `unexpected=` statistic.
+    // (The only input Go leads A -> T; at T, Go is unmatched but T is terminal,
+    // so the run ends as a normal completion.)
+    #[test]
+    fn terminal_end_completes_run_not_unexpected() {
+        let m = module(
+            "module m { enum State { A, T } initial A terminal T event Go \
+             transition A on Go { next T; } }",
+        );
+        let c = FuzzConfig {
+            runs: 5,
+            bound: 3,
+            ..cfg()
+        };
+        match run(&m, &c).expect("run") {
+            FuzzReport::Completed { summary } => assert_eq!(
+                summary,
+                "model-check summary: runs=5 bound=3 completed=5 unexpected=0 assumption_stops=0 property_violations=0"
+            ),
+            other => panic!("expected Completed, got {:?}", other),
+        }
+    }
+
+    // Task 5D contrast: the SAME machine with T NOT declared terminal gets STUCK
+    // at T (no allowed input) - completed=0. Proves the terminal declaration is
+    // what turns the no-exit end into a normal completion, not an unexpected one.
+    #[test]
+    fn same_machine_without_terminal_declaration_is_stuck() {
+        let m = module(
+            "module m { enum State { A, T } initial A event Go \
+             transition A on Go { next T; } }",
+        );
+        let c = FuzzConfig {
+            runs: 5,
+            bound: 3,
+            ..cfg()
+        };
+        match run(&m, &c).expect("run") {
+            FuzzReport::Completed { summary } => assert_eq!(
+                summary,
+                "model-check summary: runs=5 bound=3 completed=0 unexpected=0 assumption_stops=0 property_violations=0"
             ),
             other => panic!("expected Completed, got {:?}", other),
         }

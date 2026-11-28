@@ -1135,6 +1135,57 @@ fn mc_liveness_inline_variants_parity() {
     }
 }
 
+// Task 5D terminal-state specs for the both-backend parity leg.
+const TERM_PASS_SPEC: &str =
+    "module m { enum State { A, T } initial A terminal T event Go transition A on Go { next T; } }";
+const TERM_DEAD_SPEC: &str =
+    "module m { enum State { A, T } initial A event Go transition A on Go { next T; } }";
+const TERM_LIV_VACUOUS_SPEC: &str = "module m { enum State { A, T } initial A terminal T event Go output X transition A on Go { next T; } prop x_soon : bounded_eventually[5] (output_has(X)) ; }";
+
+#[test]
+fn mc_terminal_inline_variants_parity() {
+    // Task 5D: both generated MC backends must agree with each other (exit code
+    // + byte-identical stdout) AND with the pinned terminal-state semantics:
+    // a no-exit state DECLARED terminal is PASS complete (not a deadlock); the
+    // same machine WITHOUT the declaration deadlocks; and a bounded_eventually
+    // obligation past a terminal end is weak/vacuous (PASS, not a violation).
+    let variants: &[(&str, &str, i32, &str)] = &[
+        ("term_pass", TERM_PASS_SPEC, 0, "pass-complete"),
+        ("term_dead", TERM_DEAD_SPEC, 1, "deadlock"),
+        (
+            "term_liv_vacuous",
+            TERM_LIV_VACUOUS_SPEC,
+            0,
+            "pass-complete",
+        ),
+    ];
+    for (tag, src, want_exit, want_status) in variants {
+        let rust = run_bin(&liv_mc_binary(tag, "rust", src), &[]);
+        let c = run_bin(&liv_mc_binary(tag, "c", src), &[]);
+        assert_eq!(
+            rust.0, c.0,
+            "[term {tag}] exit codes must match\n[rust]\n{}\n[c]\n{}",
+            rust.1, c.1
+        );
+        assert_eq!(
+            rust.1, c.1,
+            "[term {tag}] stdout must be byte-identical across backends"
+        );
+        assert_eq!(rust.0, *want_exit, "[term {tag}] exit code\n{}", rust.1);
+        let e = parse_exact(&rust.1, rust.0);
+        if *want_exit == 0 {
+            assert_eq!(e.status, *want_status, "[term {tag}] status\n{}", rust.1);
+        } else {
+            assert_eq!(
+                e.reason.as_deref(),
+                Some(*want_status),
+                "[term {tag}] reason\n{}",
+                rust.1
+            );
+        }
+    }
+}
+
 #[test]
 fn mc_liveness_counterexample_fields_pinned() {
     // Pinned lasso counterexample fields on the eventually-fail variant

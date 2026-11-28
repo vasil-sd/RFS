@@ -481,6 +481,24 @@ fn ref_smt_vs_generated_pass_spec() {
     }
 }
 
+// Task 5D: a terminal-state spec under smt-bounded. The no-exit state is a
+// declared normal end - the alive[] gate classifies it exactly like any trace
+// death, so all three SMT engines report PASS WITHIN BOUND (exit 0), matching
+// exact mode's PASS complete (no spurious deadlock/failure). (The vacuous-
+// liveness-at-terminal-end semantics are pinned separately by the exact-mode
+// and both-backend legs; this spec stays output-free so the generated C emit
+// table is non-empty and warning-free.)
+const SMT_TERMINAL_SRC: &str =
+    "module m { enum State { A, T } initial A terminal T event Go transition A on Go { next T; } }";
+
+#[test]
+fn task5d_terminal_state_pass_within_bound_all_engines() {
+    // Every bound: ref + both generated backends agree on exit 0 and identical
+    // stdout (PASS WITHIN BOUND) - the terminal end is not a failure and the
+    // pending liveness obligation is vacuous, parity-pinned across all three.
+    parity_task1a(SMT_TERMINAL_SRC, "term5d", false, |_| 0);
+}
+
 #[test]
 fn ref_smt_accepts_assumption_and_on_error_specs() {
     // Task 3C: the old shared rejections are gone - specs with assumptions or

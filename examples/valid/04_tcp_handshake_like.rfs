@@ -2,6 +2,7 @@
 module tcp_handshake_like {
   enum State { Idle, SynSent, Established }
   initial Idle
+  terminal Established
   event Recv(Syn)
   event Recv(Ack(ack_seq: bit<4>))
   event Tick

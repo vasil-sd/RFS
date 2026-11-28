@@ -310,22 +310,19 @@ prop start_finish : always (input_is(Start) -> bounded_eventually[3] (output_has
 
 "Whenever Start is consumed, Finished is emitted within 3 samples." The
 `always` makes this the REACTIVE form: every Start re-arms the obligation.
-The property itself holds in this spec - but exact MC still FAILs it, because
-the terminal state `Complete` has no outgoing transitions and is therefore a
-DEADLOCK (a configuration with no surviving successor for ANY input):
+The property holds, and exact MC PASSES - because `Complete` is declared a
+terminal state (task 5D), so reaching it is a normal end, not a deadlock:
 
 ```text
-FAIL
-model-check summary: status=fail states=3 transitions=2 max_depth=2 reason=deadlock label=- step=2
-  unexpected terminations: 4
-  monitor size: 3 bits
-  memory estimate: 99 bytes
-deadlock: configuration at depth 2 has no enabled transition
+PASS (complete)
+model-check summary: status=pass-complete states=3 transitions=2 max_depth=2
+  unexpected terminations: 2
 ```
 
-This is the most common "my spec works but MC fails" case - see
-[FAQ.md](FAQ.md#why-does-my-working-spec-fail-mc-with-deadlock). The benchmark
-specs (43/47/48/49) absorb inputs in terminal states for exactly this reason.
+Before task 5D this spec deadlocked at `Complete` (a no-exit state), the most
+common "my spec works but MC fails" case - see
+[FAQ.md](FAQ.md#why-does-my-working-spec-fail-mc-with-deadlock). Declaring the
+sink `terminal` is now the preferred fix over adding absorbing self-loops.
 
 ### 16 - next
 [16_next_property.rfs](../../examples/valid/16_next_property.rfs):
@@ -335,15 +332,14 @@ prop goes_to_b : always (input_is(Go) -> next (state == B)) ;
 ```
 
 One-sample delay: after every Go, the next sample is in B. Holds here; exact
-MC again reports the deadlock at state B (no outgoing transitions):
+MC PASSES because `B` is declared a terminal state (task 5D) - reaching it is a
+normal end, not a deadlock:
 
 ```text
-FAIL
-model-check summary: status=fail states=2 transitions=1 max_depth=1 reason=deadlock label=- step=1
-  unexpected terminations: 1
+PASS (complete)
+model-check summary: status=pass-complete states=2 transitions=1 max_depth=1
+  unexpected terminations: 0
   monitor size: 1 bits
-  memory estimate: 66 bytes
-deadlock: configuration at depth 1 has no enabled transition
 ```
 
 ### 42 - concurrent bounded obligations + assumption
@@ -366,19 +362,16 @@ prop retry_responds : always (state == Sending && output_has(Sent) -> bounded_ev
   timer, so both obligations can be pending concurrently without spurious
   violations.
 
-Exact MC on the unmodified spec:
+Exact MC on the spec:
 
 ```text
-FAIL
-model-check summary: status=fail states=6 transitions=5 max_depth=3 reason=deadlock label=- step=2
-  unexpected terminations: 7
-  monitor size: 13 bits
-  memory estimate: 216 bytes
-deadlock: configuration at depth 2 has no enabled transition
+PASS (complete)
+model-check summary: status=pass-complete states=2051 transitions=2051 max_depth=1026
+  unexpected terminations: 1027
 ```
 
-Again the terminal `Done` state (no self-loops) is the failure, not the
-properties - the monitors themselves (13 bits of packed monitor state in the
-configuration encoding) are exercised by the generated test/mc artifacts and
-the differential suites. Add self-loop arms to `Done` and this spec passes
-complete.
+`Done` is declared a terminal state (task 5D), so reaching it is a normal end,
+not a deadlock - no self-loop arms are needed. The monitors themselves (packed
+monitor state in the configuration encoding) are exercised by the generated
+test/mc artifacts and the differential suites. Before task 5D this spec
+deadlocked at `Done`; declaring it `terminal` is what makes it pass complete.

@@ -34,8 +34,8 @@ all it takes to join the file-driven test suite - no test-code change.
 |---|---|---|
 | 01 | minimal two-state machine | PASS, 2 states |
 | 03 | guards on a timer variable, Tick timeouts | PASS, 8 states |
-| 04 | payload events, properties + assumption | FAIL: deadlock at terminal `Established` (teaching case) |
-| 43 | sliding-window ARQ, liveness, input abstraction | PASS, 94 states |
+| 04 | payload events, properties + assumption, terminal state | PASS, `Established` is a declared terminal |
+| 43 | sliding-window ARQ, liveness, input abstraction, terminal state | PASS, 90 states |
 | 44 | token ring, concrete wide field stress | PASS, 26113 states |
 | 45 | priorities everywhere, bounded vs unbounded liveness sizing | PASS, 8082 states |
 | 47 | HTTP/2-like stream FSM, wrap-detection guards | PASS, 434 states |
@@ -119,12 +119,13 @@ stateDiagram-v2
     SynSent --> Idle : Tick, timer == 0 (emits Drop)
 ```
 
-**Teaching case:** exact MC reports `FAIL ... reason=deadlock` at depth 2 -
-`Established` has no outgoing transitions, so a configuration parked there has
-no surviving successor for ANY input. The properties themselves hold; the model
-is simply missing absorbing arms (or an `on_error`). This is the single most
+**Terminal state:** `Established` is declared `terminal` (task 5D) - a finished
+handshake is a genuine DONE state, so traces may end there normally. Exact MC
+reports `PASS (complete)`: before task 5D this spec deadlocked at `Established`
+(a no-exit state with no surviving successor for ANY input), the single most
 common "my spec works but MC fails" situation - see
-[FAQ.md](FAQ.md#why-does-my-working-spec-fail-mc-with-deadlock).
+[FAQ.md](FAQ.md#why-does-my-working-spec-fail-mc-with-deadlock). Declaring the
+sink `terminal` is now the preferred fix over adding absorbing self-loop arms.
 
 ## 5. 43 - sliding-window ARQ (deep dive)
 
@@ -173,10 +174,11 @@ Key ideas to notice:
   Done)` plus `assume env_tick` - completion is PROVEN only because the
   environment keeps ticking. Relax it (`--assumes none`) and the proof no
   longer applies.
-- **Terminal state convention:** `Done` absorbs every input - without those
-  self-loop arms exact MC would report a deadlock (see spec 04 above).
+- **Terminal state:** `Done` is declared `terminal` (task 5D) - the protocol has
+  finished, so traces end there normally instead of needing absorbing self-loop
+  arms to avoid a reported deadlock (see spec 04 above for the same pattern).
 
-Result: `PASS (complete)`, 94 states / 188 transitions / max depth 22. Run the
+Result: `PASS (complete)`, 90 states / 178 transitions / max depth 21. Run the
 real session (both exit 0 and print byte-identical data lines - 19 ticks,
 frames/acks [0..8], 5 dropped out-of-band acks, max window 4):
 
@@ -258,7 +260,8 @@ endpoint abstraction of one HTTP/2 stream. `send_window` (`bit<5>`, initial 16)
 is the peer's flow-control grant; `SEND_DATA(w)` consumes w; `WINDOW_UPDATE(w)`
 adds w, CAPPED at the representable maximum - the cap arm fires exactly when
 the bit<5> sum would wrap (`send_window + w < send_window`, wrapping arithmetic
-as a wrap detector). Closed is terminal and absorbs every input.
+as a wrap detector). `Closed` absorbs every input via self-loop arms (it is not
+declared `terminal` - the stream model keeps it as an absorbing sink).
 
 ```mermaid
 stateDiagram-v2

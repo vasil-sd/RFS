@@ -1,6 +1,7 @@
 module bounded_eventually {
   enum State { Idle, Waiting, Complete }
   initial Idle
+  terminal Complete
   event Start
   event Tick
   output Finished

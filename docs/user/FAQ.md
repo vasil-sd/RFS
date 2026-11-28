@@ -104,10 +104,11 @@ its benchmark spec on purpose.
 
 ## 4. Why does my working spec fail MC with deadlock?
 
-A reachable configuration c is DEADLOCKED iff it has NO SUCCESSOR at all: for
-EVERY input in the canonical enumeration, either no transition matches and there
-is no `on_error` fallback, or every enabled successor is pruned by an active
-assumption. Deadlock is a FAILURE (`reason=deadlock`, exit 1).
+A reachable configuration c is DEADLOCKED iff it has NO SUCCESSOR at all AND it
+is NOT a declared terminal state: for EVERY input in the canonical enumeration,
+either no transition matches and there is no `on_error` fallback, or every
+enabled successor is pruned by an active assumption. Deadlock is a FAILURE
+(`reason=deadlock`, exit 1).
 
 Key distinctions:
 
@@ -117,16 +118,21 @@ Key distinctions:
   production semantics, not as a model failure.
 - A state MERELY MISSING one input (e.g. no Tick arm) does not deadlock: that
   input's path terminates while the other inputs still have successors.
-  Deadlock requires that NO input at all has a surviving successor - e.g. a
-  terminal state with no outgoing transitions.
+  Deadlock requires that NO input at all has a surviving successor AND the state
+  is not declared terminal.
+- A DECLARED TERMINAL STATE is a normal end, not a deadlock (task 5D). If your
+  machine is genuinely DONE - a finished handshake, a completed workflow, an
+  end-of-transaction - declare that state `terminal <State>` and traces may end
+  there normally. No artificial exit edge is needed.
 
-This is why the benchmark specs absorb inputs in terminal states (43's `Done`,
-47's `Closed`, 48's `Error`) and why educational specs like 04 (`Established`),
-15 (`Complete`), 16 (`B`) and 42 (`Done`) FAIL exact MC with deadlock even
-though their properties hold. Fixes, in order of preference: add absorbing
-self-loop arms to the terminal state (the protocol convention - "inputs after
-termination are ignored"), add an `on_error` fallback, or model the terminal
-state's expected inputs explicitly.
+This is why the educational specs that model a finished machine now declare their
+sink terminal and PASS exact MC: 04 (`Established`), 15 (`Complete`), 16 (`B`),
+42 (`Done`) and 43 (`Done`). Before task 5D these deadlocked, and the workaround
+was to add absorbing self-loop arms ("inputs after termination are ignored") -
+43's `Done` still shows that pattern's removal. Fixes, in order of preference:
+(1) declare the state `terminal <State>` if it is a genuine DONE state; (2) add
+an `on_error` fallback; (3) model the state's expected inputs explicitly (e.g.
+an absorbing self-loop) if the machine is meant to keep running.
 
 ## 5. When is a PASS trustworthy?
 

@@ -397,15 +397,17 @@ fn pinned(name: &str) -> Pinned {
     // 13_properties_safety (no_bad) and 41_property_monitors
     // (fin_acked_bounded, forced trigger=1/violation=5).
     match name {
+        // Task 5E: Established is now a declared terminal state, so this spec
+        // passes complete (it deadlocked before the terminal declaration).
         "04_tcp_handshake_like.rfs" => Pinned {
-            exit_code: 1,
-            status: "fail",
-            states: 4,
-            transitions: 3,
-            max_depth: 2,
-            reason: Some("deadlock"),
-            label: Some("-"),
-            step: Some(2),
+            exit_code: 0,
+            status: "pass-complete",
+            states: 20,
+            transitions: 20,
+            max_depth: 11,
+            reason: None,
+            label: None,
+            step: None,
             trigger_step: None,
             violation_step: None,
         },
@@ -437,27 +439,29 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
+        // Task 5E: Complete is now a declared terminal state (passes complete).
         "15_bounded_eventually.rfs" => Pinned {
-            exit_code: 1,
-            status: "fail",
+            exit_code: 0,
+            status: "pass-complete",
             states: 3,
             transitions: 2,
             max_depth: 2,
-            reason: Some("deadlock"),
-            label: Some("-"),
-            step: Some(2),
+            reason: None,
+            label: None,
+            step: None,
             trigger_step: None,
             violation_step: None,
         },
+        // Task 5E: B is now a declared terminal state (passes complete).
         "16_next_property.rfs" => Pinned {
-            exit_code: 1,
-            status: "fail",
+            exit_code: 0,
+            status: "pass-complete",
             states: 2,
             transitions: 1,
             max_depth: 1,
-            reason: Some("deadlock"),
-            label: Some("-"),
-            step: Some(1),
+            reason: None,
+            label: None,
+            step: None,
             trigger_step: None,
             violation_step: None,
         },
@@ -497,15 +501,16 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
+        // Task 5E: Done is now a declared terminal state (passes complete).
         "42_bounded_liveness_protocol.rfs" => Pinned {
-            exit_code: 1,
-            status: "fail",
-            states: 6,
-            transitions: 5,
-            max_depth: 3,
-            reason: Some("deadlock"),
-            label: Some("-"),
-            step: Some(2),
+            exit_code: 0,
+            status: "pass-complete",
+            states: 2051,
+            transitions: 2051,
+            max_depth: 1026,
+            reason: None,
+            label: None,
+            step: None,
             trigger_step: None,
             violation_step: None,
         },
@@ -513,12 +518,14 @@ fn pinned(name: &str) -> Pinned {
         // eventually/until properties on the completed graph; C (until task 7)
         // skips them as out-of-subset. Both backends agree on status and the
         // deterministic BFS metrics because liveness adds no monitor state.
+        // Task 5E: Done is now a declared terminal state - the two absorbing
+        // self-loop arms were removed, dropping the BFS metrics.
         "43_sliding_window.rfs" => Pinned {
             exit_code: 0,
             status: "pass-complete",
-            states: 94,
-            transitions: 188,
-            max_depth: 22,
+            states: 90,
+            transitions: 178,
+            max_depth: 21,
             reason: None,
             label: None,
             step: None,
@@ -770,14 +777,16 @@ fn mc_exact_results_match_re_pinned_values() {
             n_fail += 1;
         }
     }
-    // Pinned current state: 16 pass-complete, 9 fail (1 property violation on
-    // 13_properties_safety, 8 deadlocks at terminal states). Example 43 is the
-    // first liveness-bearing spec (task 6): pass-complete in both backends;
-    // examples 44/45 are the Phase 4 benchmark specs (task 8): pass-complete;
-    // examples 47/48/49 are the Phase 6 task 6 benchmark specs: pass-complete;
-    // example 51 is the Phase 18 task 3I lifted-syntax spec: pass-complete;
-    // example 52 is the Phase 18 task 3L explicit-casts spec: pass-complete.
-    assert_eq!((n_pass, n_fail), (16, 9), "pass/fail split drifted");
+    // Pinned current state: 20 pass-complete, 5 fail (1 property violation on
+    // 13_properties_safety, 4 deadlocks at non-terminal sinks). Task 5E declared
+    // the sinks of examples 04/15/16/42 terminal, moving them from deadlock-fail
+    // to pass-complete (the split was 16/9 before). Example 43 is the first
+    // liveness-bearing spec (task 6): pass-complete in both backends; examples
+    // 44/45 are the Phase 4 benchmark specs (task 8): pass-complete; examples
+    // 47/48/49 are the Phase 6 task 6 benchmark specs: pass-complete; example 51
+    // is the Phase 18 task 3I lifted-syntax spec: pass-complete; example 52 is
+    // the Phase 18 task 3L explicit-casts spec: pass-complete.
+    assert_eq!((n_pass, n_fail), (20, 5), "pass/fail split drifted");
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,12 +1570,15 @@ fn mc_json_five_status_reason_cases() {
     //   pass-complete          - example 43 (liveness-bearing, passes)
     //   fail/property-violation- example 13 (no_bad at step 1)
     //   fail/liveness-violation - inline eventually-fail spec (lasso)
-    //   fail/deadlock           - example 04 (terminal state, depth 2)
+    //   fail/deadlock           - example 41 (non-terminal Closed sink, depth 3)
     //   unknown-state-limit     - example 43 truncated to 1 state
     let root = root();
     let ex43 = root.join("examples/valid/43_sliding_window.rfs");
     let ex13 = root.join("examples/valid/13_properties_safety.rfs");
-    let ex04 = root.join("examples/valid/04_tcp_handshake_like.rfs");
+    // Task 5E: example 04's Established is now a declared terminal state (it
+    // passes), so the deadlock case moves to example 41, whose Closed sink is
+    // NOT declared terminal and still deadlocks.
+    let ex04 = root.join("examples/valid/41_property_monitors.rfs");
 
     // One status/reason combination to verify.
     struct JsonCase {
@@ -1599,6 +1611,7 @@ fn mc_json_five_status_reason_cases() {
             want_status: "fail",
             want_reason: Some("deadlock"),
         },
+        // (ex04 is example 41 - a genuine deadlock at its non-terminal Closed sink)
         JsonCase {
             tag: "unknown",
             spec: ex43,

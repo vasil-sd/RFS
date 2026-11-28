@@ -86,11 +86,12 @@ int main(void) {
         return 1;
     }
 
-    // Quiescence: in Done, further ticks produce no output.
+    // Quiescence: Done is a terminal state (task 5E) - a further tick is an
+    // unexpected event that ends the trace normally, not an absorbed self-loop.
     r = fsm_step(&f, tick_input(), cont_handler, 0);
     ticks++;
-    if (r.status != RFS_OK || r.n_outputs != 0) {
-        fprintf(stderr, "quiescence tick failed\n");
+    if (r.status != RFS_UNEXPECTED_EVENT) {
+        fprintf(stderr, "quiescence tick: expected terminal end, got status %d\n", (int)r.status);
         return 1;
     }
 

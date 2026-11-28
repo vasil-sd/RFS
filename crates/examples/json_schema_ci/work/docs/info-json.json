@@ -9,7 +9,8 @@
           "name": "State",
           "variants": [
             "Idle",
-            "Sending"
+            "Sending",
+            "Done"
           ]
         }
       ],

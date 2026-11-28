@@ -10,7 +10,7 @@ module quic_loss_recovery
     RetransmitPkt: RetransmitPkt
   variables:
     backoff: bit<3> = 1
-  transitions: 8
+  transitions: 6
   properties:
     terminates: eventually ((state == Done)) - skipped: liveness operators (eventually/until) are outside the monitor subset
   assumptions: (none)

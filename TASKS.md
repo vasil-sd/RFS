@@ -3177,3 +3177,20 @@ PHASE 8 IS NOW COMPLETE.
 - Bookkeeping: corpus-count pins updated (test_plan.rs 52->53 x2, codegen_test.rs 52->53, info_format_test.rs invalid 15->17 + grammar 61->62); inventory rows added (SRC +2 fns, TEST +15 fns) via rfs-dev; llm-budget headers bumped (SRC 1845->1847, TEST 1518->1533).
 - Verification: `cargo build` OK; `cargo test` root all suites green (314 lib); `cargo test --workspace --features smt` 13/13 suites OK under the full env (PUPPETEER_CACHE_DIR + z3 5.3.1); `cargo test-generated-code` **1741 passed / 0 failed** (byte-identity preserved - spec 01's line-1 hash restored to 0929208e6691b540; the +count is the new valid example auto-included from examples/valid, not a regression); `cargo clippy --all-targets` no new warnings; `cargo fmt --check` clean; `rfs-dev inventory audit` EXACT (SRC 1046 fns / 217 types, TEST 1185 fns / 35 types); `rfs-dev sync-check` clean; dev_docs_test 9/9; docs_md_test 5/5. Live: exact terminal->PASS complete (unexpected=0) vs non-terminal->deadlock; fuzz terminal->completed=20 vs stuck=0; both generated backends compile warning-free (C gcc -Wall clean) and match exact byte-for-byte.
 - Status: docs/roadmap/phase_18/tasks/PHASE_18_TASK_5D_STATUS.md. Task corrections recorded: to_json omits terminal_states when empty (byte-identity), fuzz pin added as inline tests, corpus/grammar pins updated.
+
+## 2026-11-28 11:05 - Phase 18 task 5E: adopt terminal states across examples, docs, schema fixtures
+
+### Interpretation & plan
+
+- Execute the planned task 5E (review gate passed): close the three gaps found in the audit - (1) json_schema_ci fixtures never exercised terminal_states/cast; (2) six examples with genuine terminal sinks still used the old deadlock/self-loop pattern; (3) FAQ/PROPERTIES/EXAMPLES/USAGE carried pre-5D "terminal state = deadlock, add self-loops" narrative.
+
+### Report
+
+- Schema fixture: pass.rfs gains a Done terminal + a bit<3>(3) cast; validate.sh all five formats VALID, document carries both new fields.
+- True-sink rewrites (deadlock -> pass-complete): 04 (Established), 15 (Complete), 16 (B), 42 (Done).
+- Self-loop rewrites: 43_sliding_window + quic_loss_recovery/{pass,fixed,fail} - terminal Done declared, 2 self-loops each deleted; quic fail variant still fails (defect preserved); 12 captures regenerated.
+- Docs: FAQ section 4 rewritten (terminal = first-preference fix), PROPERTIES 15/16/42 re-framed, EXAMPLES 04/43/47 updated, USAGE mc_deadlock_fail clarified.
+- Task correction: async_handler/sync_handler/c_sync_handler (all generate from spec 43) had quiescence-tick phases expecting an absorbed self-loop - updated to expect the terminal-end outcome.
+- Pins re-pinned: test_plan 43 (8->6 transitions), backend_parity Pinned table + pass/fail split (16/9 -> 20/5) + mc_json deadlock case (04->41), benchmark_mc 43, example_projects quic (16->8) + fuzz_c hash.
+- Verification: cargo test --workspace --features smt ALL GREEN; generated-code 1739/0; training 4/4 (no change - snippets derive from unchanged JSONL); fmt clean; clippy no new warnings; dev_docs_test 9/9; docs_md_test 5/5.
+- Non-goals honoured: no new examples, borderline sinks + mc_deadlock_fail negative control untouched, training JSONL untouched (task 9 scope).

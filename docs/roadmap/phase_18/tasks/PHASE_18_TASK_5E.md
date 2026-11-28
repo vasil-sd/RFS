@@ -139,7 +139,8 @@ which becomes obsolete once those specs adopt `terminal` and the FAQ recommends 
 
 | Correction | Description + rationale |
 |------------|-------------------------|
-| (none yet) | - |
+| Three spec-43-driven example crates needed quiescence updates | The plan's action 6 said "update any test pins" but did not name the example CRATES that generate their FSM from spec 43 and drive it to Done: `async_handler` (futures Stream), `sync_handler` (channel), and `c_sync_handler` (C). Each had a "quiescence tick" phase that stepped a Tick at Done expecting it absorbed (the old self-loop). With Done terminal, that tick is now an unexpected event (a normal end), so each driver was updated to expect the terminal-end outcome (`AsyncOutcome::Error` / `ChannelOutcome::Error` / `RFS_UNEXPECTED_EVENT`) instead of an absorbed no-output step. |
+| benchmark_mc_test + backend_parity pins re-pinned | 43's BFS metrics dropped (94/188/22 -> 90/178/21) when its two Done self-loops were removed, so `benchmark_mc_test::pin_for` and the `backend_parity_test` Pinned table + pass/fail split (16/9 -> 20/5) were re-pinned. The `mc_json_five_status_reason_cases` deadlock case moved from example 04 (now passes) to example 41 (still a non-terminal Closed sink). |
 
 ## Other information
 - The audit commands that produced the findings: a python scan of every `examples/valid/*.rfs` and

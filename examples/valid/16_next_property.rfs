@@ -1,6 +1,7 @@
 module next_property {
   enum State { A, B }
   initial A
+  terminal B
   event Go
   transition A on Go {
     next B;

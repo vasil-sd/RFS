@@ -87,9 +87,13 @@ pub fn run() -> Result<ArqReport, String> {
     tick(&fsm, &mut report.ticks)?;
     expect_no_outputs(recv(&fsm)?, "completion tick")?;
 
-    // Quiescence: in Done, further ticks produce no output.
+    // Quiescence: Done is a terminal state (task 5E) - a further tick ends the
+    // trace normally (unexpected event), not an absorbed self-loop.
     tick(&fsm, &mut report.ticks)?;
-    expect_no_outputs(recv(&fsm)?, "quiescence tick")?;
+    match recv(&fsm)? {
+        ChannelOutcome::Error(_) => {}
+        o => return Err(format!("quiescence: expected terminal end, got {:?}", o)),
+    }
 
     // Verify the observable protocol invariants.
     let expected: Vec<u8> = (0..8).collect();

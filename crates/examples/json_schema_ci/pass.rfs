@@ -1,6 +1,7 @@
 module timeout_retry {
-  enum State { Idle, Sending }
+  enum State { Idle, Sending, Done }
   initial Idle
+  terminal Done
   event Send
   event Ack
   event Tick
@@ -9,10 +10,10 @@ module timeout_retry {
   var timer: bit<3> init 3
   transition Idle on Send {
     next Sending;
-    set timer = 3;
+    set timer = bit<3>(3);
   }
   transition Sending on Ack {
-    next Idle;
+    next Done;
   }
   transition Sending on Tick where timer > 0 {
     next Sending;
@@ -20,7 +21,7 @@ module timeout_retry {
     emit Retry;
   }
   transition Sending on Tick where timer == 0 {
-    next Idle;
+    next Done;
     emit Drop;
   }
 }

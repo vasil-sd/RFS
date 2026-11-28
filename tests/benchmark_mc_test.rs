@@ -76,10 +76,12 @@ fn pin_for(name: &str) -> Pin {
     // while pending - ref_mc's mon_key_node semantics): these obligation-
     // bearing specs now count exactly ref_mc's configurations.
     match name {
+        // Task 5E: Done is now a declared terminal state - the two absorbing
+        // self-loop arms were removed, dropping the BFS metrics.
         "43_sliding_window.rfs" => Pin {
-            states: 94,
-            transitions: 188,
-            max_depth: 22,
+            states: 90,
+            transitions: 178,
+            max_depth: 21,
             monitors_bits: 4,
         },
         "44_token_ring.rfs" => Pin {

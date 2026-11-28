@@ -95,9 +95,10 @@ pub fn run() -> Result<ArqReport, String> {
         report.ticks += 1;
         expect_no_outputs(step(&mut fsm, Input::Tick).await?, "completion tick")?;
 
-        // Quiescence: in Done, further ticks produce no output.
+        // Quiescence: Done is a terminal state (task 5E) - a further input is an
+        // unexpected event that ends the trace normally, not an absorbed self-loop.
         report.ticks += 1;
-        expect_no_outputs(step(&mut fsm, Input::Tick).await?, "quiescence tick")?;
+        expect_terminal_end(&mut fsm, Input::Tick).await?;
 
         // Verify the observable protocol invariants.
         let expected: Vec<u8> = (0..8).collect();
@@ -146,6 +147,23 @@ fn expect_no_outputs(outputs: Vec<Output>, what: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{what}: unexpected outputs {outputs:?}"))
+    }
+}
+
+/// Submit one input to a terminal state and expect it to end the trace as an
+/// unexpected event (task 5E: a declared terminal state has no outgoing
+/// transitions, so any input is a normal trace end - not an absorbed self-loop).
+async fn expect_terminal_end(fsm: &mut AsyncFsm<Fsm>, input: Input) -> Result<(), String> {
+    fsm.submit(input);
+    let outcome = fsm
+        .next()
+        .await
+        .ok_or_else(|| "stream ended unexpectedly".to_string())?;
+    match outcome {
+        AsyncOutcome::Error(_) => Ok(()),
+        AsyncOutcome::Outputs(o) => Err(format!(
+            "terminal state should end the trace, but produced outputs {o:?}"
+        )),
     }
 }
 

@@ -4,6 +4,7 @@
 module bounded_liveness_protocol {
   enum State { Idle, Sending, Done }
   initial Idle
+  terminal Done
 
   event Start
   event Tick

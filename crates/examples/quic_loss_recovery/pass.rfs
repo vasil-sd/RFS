@@ -7,6 +7,7 @@
 module quic_loss_recovery {
   enum State { InFlight, Retransmit, Done }
   initial InFlight
+  terminal Done
 
   event RecvAck
   event Tick
@@ -42,6 +43,6 @@ module quic_loss_recovery {
     priority 2;
     next Done;
   }
-  transition Done on RecvAck { next Done; }
-  transition Done on Tick { next Done; }
+  # Done is a terminal state (task 5E): the recovery process has finished, so
+  # traces end here normally instead of requiring absorbing self-loops.
 }

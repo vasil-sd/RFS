@@ -9,6 +9,7 @@
 module sliding_window {
   enum State { Idle, Active, Done }
   initial Idle
+  terminal Done
 
   event Tick
   event Ack(Seq(seq: bit<4>, checksum: bit<32>))
@@ -61,10 +62,7 @@ module sliding_window {
     next Active;
   }
 
-  transition Done on Tick {
-    next Done;
-  }
-  transition Done on Ack(Seq(seq, checksum)) {
-    next Done;
-  }
+  # Done is a terminal state (task 5E): the protocol has finished, so no
+  # further inputs are needed - traces end here normally instead of requiring
+  # artificial absorbing self-loops.
 }

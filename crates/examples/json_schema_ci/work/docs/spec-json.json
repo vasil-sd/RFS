@@ -3,12 +3,16 @@
   "modules": [
     {
       "name": "timeout_retry",
+      "terminal_states": [
+        "Done"
+      ],
       "enums": [
         {
           "name": "State",
           "variants": [
             "Idle",
-            "Sending"
+            "Sending",
+            "Done"
           ]
         }
       ],
@@ -90,8 +94,12 @@
             {
               "var": "timer",
               "value": {
-                "kind": "int",
-                "value": 3
+                "kind": "cast",
+                "width": 3,
+                "expr": {
+                  "kind": "int",
+                  "value": 3
+                }
               }
             }
           ],
@@ -105,7 +113,7 @@
             "variant": null
           },
           "guard": null,
-          "next_state": "Idle",
+          "next_state": "Done",
           "emits": [],
           "assignments": [],
           "priority": null
@@ -181,7 +189,7 @@
               "value": 0
             }
           },
-          "next_state": "Idle",
+          "next_state": "Done",
           "emits": [
             {
               "group": "Drop",

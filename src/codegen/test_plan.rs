@@ -1785,11 +1785,12 @@ mod tests {
         let m = module_file("examples/valid/43_sliding_window.rfs");
         let v = build_variants(&m);
         let plan = build_test_plan(&v, &m, 8);
-        // All 8 transitions appear (taken or not-taken).
+        // All 6 transitions appear (taken or not-taken). The two Done self-loop
+        // arms were removed when Done became a terminal state (task 5E).
         let mut ids: Vec<usize> = plan.transitions.iter().map(|c| c.transition_id).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids, vec![0usize, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(ids, vec![0usize, 1, 2, 3, 4, 5]);
         // Guarded transitions #2/#3/#4 each have a not-taken case; #2 has NO
         // taken case (x == 8 unreachable by candidates) with the note.
         assert!(plan.transitions.iter().any(|c| c.transition_id == 2
@@ -1809,7 +1810,7 @@ mod tests {
             );
         }
         // Unguarded transitions have exactly one (taken) case.
-        for id in [0usize, 1, 5, 6, 7] {
+        for id in [0usize, 1, 5] {
             let cases: Vec<&TransitionTestCase> = plan
                 .transitions
                 .iter()

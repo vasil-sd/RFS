@@ -458,7 +458,7 @@ rather than a flag description.
 | c_sync_handler | The plain-C mirror: generated C FSM + scripted peer, Makefile-driven, with a documented gcc/clang choice (`make CC=clang`) | [README](../../crates/examples/c_sync_handler/README.md) |
 | fuzz_rust | The emitted libfuzzer_sys skeleton wired into a detached cargo-fuzz workspace - fuzzing the generated Rust FSM | [README](../../crates/examples/fuzz_rust/README.md) |
 | fuzz_c | The C side of the fuzz matrix: the emitted `fuzz_target.c` skeleton built with a libFuzzer-enabled clang | [README](../../crates/examples/fuzz_c/README.md) |
-| mc_deadlock_fail (negative) | A valid spec that deadlocks at a terminal state - the counterexample trace, what to look for, and the one-transition fix with re-run proof | [README](../../crates/examples/mc_deadlock_fail/README.md) |
+| mc_deadlock_fail (negative) | A valid spec whose no-exit `Established` state is NOT declared terminal, so it deadlocks - the counterexample trace, what to look for, and the fix (declare it `terminal`) with re-run proof | [README](../../crates/examples/mc_deadlock_fail/README.md) |
 | mc_property_violation_fail (negative) | A valid spec with an unsatisfiable property - step-by-step violation-trace walkthrough + the fix | [README](../../crates/examples/mc_property_violation_fail/README.md) |
 | invalid_spec_diagnosis (negative) | An invalid spec: `rfs validate` text + `--json` diagnostics explained field by field, and the corrected spec that validates | [README](../../crates/examples/invalid_spec_diagnosis/README.md) |
 | no_std_fsm | Production codegen with `--no-std` compiled in a genuinely `#![no_std]` crate - identical public API to the std build | [README](../../crates/examples/no_std_fsm/README.md) |

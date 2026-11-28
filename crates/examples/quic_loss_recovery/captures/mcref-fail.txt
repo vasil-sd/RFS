@@ -1,5 +1,5 @@
 FAIL
-model-check summary: status=fail states=3 transitions=6 max_depth=1 reason=liveness-violation label=terminates step=1
+model-check summary: status=fail states=3 transitions=4 max_depth=1 reason=liveness-violation label=terminates step=1
   unexpected terminations: 0
   monitor size: 0 bits
   memory estimate: 99 bytes

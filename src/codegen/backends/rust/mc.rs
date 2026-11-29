@@ -122,6 +122,22 @@ pub fn generate_model_checker(
     // emitted runtime stays in one RNG family with utils::rng by construction.
     // The __FUZZ_SUMMARY_FORMAT__ placeholder is filled from the shared
     // mc_concepts constant (D-P16-5) so the wire format has one source.
+    // Terminal-state handling (task 5D, mirroring ref_mc_fuzz): with NO
+    // terminal states both placeholders keep their original forms - the
+    // emitted runtime is byte-identical to before. With terminal states, an
+    // unmatched input in a terminal state ends the run as a NORMAL completion
+    // (not unexpected-event) and an empty allowed-set there is not "stuck".
+    let has_terminal = !module.terminal_states.is_empty();
+    let fuzz_inject_unexpected = if has_terminal {
+        "match fsm.step_with_handler(input, &mut handler) {\n                        // A declared terminal state (task 5D): an unmatched input ends the trace normally.\n                        Err(StepError::UnexpectedEvent) if is_terminal_state(&fsm.state) => break,\n                        Err(StepError::UnexpectedEvent) => { status = String::from(\"unexpected-event\"); unexpected_count += 1; break; }\n                        _ => {}\n                    }"
+    } else {
+        "if matches!(fsm.step_with_handler(input, &mut handler), Err(StepError::UnexpectedEvent)) {\n                        status = String::from(\"unexpected-event\");\n                        unexpected_count += 1;\n                        break;\n                    }"
+    };
+    let fuzz_stuck_check = if has_terminal {
+        "if allowed.is_empty() {\n                // A declared terminal state (task 5D): no further inputs are possible, so the run ends as a NORMAL completion - not \"stuck\".\n                if !is_terminal_state(&fsm.state) { status = String::from(\"stuck\"); }\n                break;\n            }"
+    } else {
+        "if allowed.is_empty() { status = String::from(\"stuck\"); break; }"
+    };
     out.push_str(
         &FUZZ_RUNTIME
             .replace("__LCG_MULT__", &crate::utils::rng::LCG_MULT.to_string())
@@ -129,7 +145,9 @@ pub fn generate_model_checker(
             .replace(
                 "__FUZZ_SUMMARY_FORMAT__",
                 crate::codegen::mc_concepts::FUZZ_SUMMARY_FORMAT,
-            ),
+            )
+            .replace("__FUZZ_INJECT_UNEXPECTED__", fuzz_inject_unexpected)
+            .replace("__FUZZ_STUCK_CHECK__", fuzz_stuck_check),
     );
     out.push_str(MAIN_DISPATCH);
     // The referenced fsm file is BARE (line-1 header + core items, NO inner
@@ -1787,11 +1805,7 @@ fn run_fuzz() {
                 if let Some(idx) = rng.pick_index(ALL_INPUTS.len()) {
                     let input = ALL_INPUTS[idx];
                     let mut handler = ContinueAssumptionHandler;
-                    if matches!(fsm.step_with_handler(input, &mut handler), Err(StepError::UnexpectedEvent)) {
-                        status = String::from("unexpected-event");
-                        unexpected_count += 1;
-                        break;
-                    }
+                    __FUZZ_INJECT_UNEXPECTED__
                 }
                 if fsm.property_violation.is_some() { report_property_violation(&fsm, run); }
                 continue;
@@ -1810,7 +1824,7 @@ fn run_fuzz() {
                     _ => {}
                 }
             }
-            if allowed.is_empty() { status = String::from("stuck"); break; }
+            __FUZZ_STUCK_CHECK__
             if let Some(idx) = rng.pick_index(allowed.len()) {
                 let input = allowed[idx];
                 let mut handler = StopAssumptionHandler;
@@ -1912,9 +1926,9 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
         (
             "{OH_ROW_PUSH}",
             if has_on_error {
-                Some("                let mut oh_val = build_output_atom(a, i, &fires);\n                oh_val = b_or(&oh_val, &b_and(&on_error_fire, &build_on_error_emit_match(a, i)));\n                oh_row.push(oh_val);")
+                Some("                let mut oh_val = build_output_atom(a, i, &fires, &fld_vars);\n                oh_val = b_or(&oh_val, &b_and(&on_error_fire, &build_on_error_emit_match(a, i, &fld_vars)));\n                oh_row.push(oh_val);")
             } else {
-                Some("                oh_row.push(build_output_atom(a, i, &fires));")
+                Some("                oh_row.push(build_output_atom(a, i, &fires, &fld_vars));")
             },
         ),
         (

@@ -1,0 +1,20 @@
+# Formula-pattern bindings (Phase 18 task 5B): a named field in an input_is
+# pattern BINDS its payload value, referenceable in the formula body at the same
+# sample (evaluation-order dominance). This echo machine demonstrates:
+#   - the flagship same-step correlation (input payload == output payload), and
+#   - an And-chain under negation (bind && use, valid because the use is reached
+#     only when the bind matched).
+module formula_bindings {
+  enum State { Idle, Busy } initial Idle
+  event Req(Payload(x: bit<8>))
+  output Resp(Value(x: bit<8>))
+  transition Idle on Req(Payload(x)) { next Busy; emit Resp(Value(x)); }
+  transition Busy on Req(Payload(x)) { next Idle; emit Resp(Value(x)); }
+  # The echoed output always carries the SAME payload as the request (the bind x
+  # is captured by input_is and constrained by output_has at the same step).
+  prop echo : always (input_is(Req(Payload(x))) -> output_has(Resp(Value(x)))) ;
+  # And-chain under negation: no request ever carries a negative payload. The use
+  # `x < 0` is reached only when the bind matched; x is unsigned so it is false,
+  # the conjunction is false, and the negation holds at every sample.
+  prop nonneg : always (!(input_is(Req(Payload(x))) && x < 0)) ;
+}

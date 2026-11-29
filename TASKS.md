@@ -3194,3 +3194,21 @@ PHASE 8 IS NOW COMPLETE.
 - Pins re-pinned: test_plan 43 (8->6 transitions), backend_parity Pinned table + pass/fail split (16/9 -> 20/5) + mc_json deadlock case (04->41), benchmark_mc 43, example_projects quic (16->8) + fuzz_c hash.
 - Verification: cargo test --workspace --features smt ALL GREEN; generated-code 1739/0; training 4/4 (no change - snippets derive from unchanged JSONL); fmt clean; clippy no new warnings; dev_docs_test 9/9; docs_md_test 5/5.
 - Non-goals honoured: no new examples, borderline sinks + mc_deadlock_fail negative control untouched, training JSONL untouched (task 9 scope).
+
+## 2026-11-29 08:28 — Phase 18 task 5B: bind named fields in formula input_is/output_has like transitions do (V1 same-sample dominance)
+
+### Interpretation & plan
+
+- Execute the redefined task 5B (V1 only, per the decision record): a named field in an `input_is` pattern BINDS its payload value into the formula body's scope under evaluation-order dominance; a named `output_has` field CONSTRAINS an already-bound name (type identity by name); cross-sample use + output capture move to new task 8B. Fused rendering in both generated exact test monitors; same-step SMT aliasing.
+
+### Report
+
+- Validator: dominance walk (`type_formula_dom`), bind/constraint pattern checks, V1 co-evaluation gate (temporal uses rejected naming 8B), type identity by name, degenerate same-name-different-group warning. 9 new task5b_* unit tests.
+- Codegen: fused renderers in both backends (`render_signal_fused` / `render_fused_check_c` + node/output_has helpers); bound names resolve to captured locals at EVERY expression position (rust gen_fused_expr injects into the typing Env - fixes a nested-use bug found via the parity suite); C monitor-plan nodes route bind-bearing signals through fused check functions (`fused_sig_expr_c`, per-signal tag); all-binds-unused signals render on the plain path (byte-identical to pre-5B, no dead-store warnings).
+- MC engines: binding-threaded signal evaluation in exact (`eval_sig_b`/`input_matches_b`/`output_matches_b`); SMT same-step aliasing (`record_input_is_binds`, `SmtOutConstraint::InputFieldEq`).
+- Soundness fix (found while verifying): a formula bind whose name is used in an expression or constrained by output_has now makes its field CONCRETE in input abstraction (rule c in both referenced_fields) - without it, e.g. `!(input_is(E(Pair(x,5))) && x == 7)` vacuously passed (E(7,5) never enumerated). 2 new ref_mc unit tests pin it.
+- Pre-existing breakage fixed (failed at HEAD, surfaced by the full suite): info_format_test's four ex04_deadlock cases re-pointed to 41_property_monitors (task 5E made 04 pass-complete; 5E had already designated 41 as the replacement in one spot); generated FUZZ runtimes (rust + c) now treat a terminal-state end as a NORMAL completion instead of "stuck"/unexpected-event, mirroring ref_mc_fuzz (task 5D gap) - fuzz byte-parity restored.
+- Examples: valid 54_formula_bindings.rfs (same-step correlation + And-chain under negation); 5 invalid examples (use-before-bind, bind-or-use, temporal use naming 8B, output_has capture naming 8B, type identity). Corpus pins flipped 53->54 (test_plan x2, codegen_test) and 17->22 invalid (info_format x3); backend_parity gains the 54 pin + split 20/5 -> 21/5.
+- Docs: PROPERTIES/SEMANTICS/MODEL_CHECKING/FAQ binding-semantics sync; dev fragments DEPENDENCIES/validator/ALGORITHMS no-op narrative retired; inventories updated (33 new rows, 2 renames, 3 description updates) - audit EXACT.
+- Verification: cargo test ALL GREEN (every suite, incl. the 57-leg example sweep + psl_translation + ref_mc_fuzz); fmt clean; clippy no new warnings (same count as HEAD); rfs-dev inventory audit EXACT.
+- Non-goals honoured: no temporal persistence, no output_has capture, no transition-binding change, no production-codegen change, no rename syntax.

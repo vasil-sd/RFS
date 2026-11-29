@@ -1007,40 +1007,41 @@ fn ce_trace_walk_trace_and_lasso_both_backends() {
 
 #[test]
 fn ce_trace_walk_deadlock_config_both_backends() {
-    // Example 04: a terminal state with no enabled transition -> deadlock at
-    // depth 2 (the same case backend_parity_test pins for the five
-    // status/reason combinations).
-    let src = common::fail_variants::spec_source("04_tcp_handshake_like.rfs");
+    // Example 41: a non-terminal sink with no enabled transition -> deadlock
+    // at depth 3 (the same case backend_parity_test pins for the five
+    // status/reason combinations). Task 5E declared example 04's Established
+    // terminal, so it now passes complete and can no longer supply a deadlock.
+    let src = common::fail_variants::spec_source("41_property_monitors.rfs");
     let mut docs: [Option<rfs::json::json_rw::Json>; 2] = [None, None];
     for (i, backend) in ["rust", "c"].iter().enumerate() {
-        let bin = ce_mc_binary(&format!("ce|ex04_deadlock|{backend}"), backend, &src);
-        let ce = ce_object(&bin, "ex04_deadlock");
+        let bin = ce_mc_binary(&format!("ce|ex41_deadlock|{backend}"), backend, &src);
+        let ce = ce_object(&bin, "ex41_deadlock");
         assert_eq!(
             ce.get("kind").and_then(rfs::json::json_rw::Json::as_str),
             Some(rfs::codegen::mc_concepts::JSON_CE_KIND_DEADLOCK_CONFIG),
             "{backend}"
         );
-        walk_ce(&ce, &format!("ex04_deadlock/{backend}"));
+        walk_ce(&ce, &format!("ex41_deadlock/{backend}"));
         docs[i] = Some(ce);
     }
     assert_eq!(
         docs[0].as_ref().unwrap().to_string_compact(),
         docs[1].as_ref().unwrap().to_string_compact(),
-        "ex04_deadlock: counterexample must be identical across backends"
+        "ex41_deadlock: counterexample must be identical across backends"
     );
 
-    // Pin: depth 2 (deterministic; matches the text run's `deadlock:
-    // configuration at depth 2`), ce_steps = depth for a deadlock config.
+    // Pin: depth 3 (deterministic; matches the text run's `deadlock:
+    // configuration at depth 3`), ce_steps = depth for a deadlock config.
     let ce = docs[0].as_ref().unwrap();
     assert_eq!(
         ce.get(rfs::codegen::mc_concepts::JSON_KEY_DEPTH)
             .and_then(rfs::json::json_rw::Json::as_int),
-        Some(2)
+        Some(3)
     );
     assert_eq!(
         ce.get(rfs::codegen::mc_concepts::JSON_KEY_CE_STEPS)
             .and_then(rfs::json::json_rw::Json::as_int),
-        Some(2)
+        Some(3)
     );
 }
 
@@ -1060,8 +1061,8 @@ fn ce_trace_walk_ref_mc_in_process() {
             rfs::codegen::mc_concepts::JSON_CE_KIND_LASSO,
         ),
         (
-            "ex04_deadlock",
-            common::fail_variants::spec_source("04_tcp_handshake_like.rfs"),
+            "ex41_deadlock",
+            common::fail_variants::spec_source("41_property_monitors.rfs"),
             rfs::codegen::mc_concepts::JSON_CE_KIND_DEADLOCK_CONFIG,
         ),
     ];
@@ -1370,12 +1371,12 @@ fn mc_report_walk_benchmarks_both_backends() {
             6,
         ),
         (
-            "ex04_deadlock",
-            common::fail_variants::spec_source("04_tcp_handshake_like.rfs"),
+            "ex41_deadlock",
+            common::fail_variants::spec_source("41_property_monitors.rfs"),
             &[],
             "deadlock",
             "-",
-            2,
+            3,
         ),
     ];
     for (key, src, args, want_reason, want_label, want_step) in cases {
@@ -1463,15 +1464,15 @@ fn mc_report_walk_ref_mc_in_process() {
         "ref_mc/ring_no_grant",
     );
 
-    let dl_src = common::fail_variants::spec_source("04_tcp_handshake_like.rfs");
-    let ir = rfs::parse_source(&dl_src).expect("04 must parse");
+    let dl_src = common::fail_variants::spec_source("41_property_monitors.rfs");
+    let ir = rfs::parse_source(&dl_src).expect("41 must parse");
     let module = &ir.modules[0];
     let res =
-        rfs::mc::ref_mc::run(module, &rfs::mc::ref_mc::RefConfig::default()).expect("ref_mc 04");
+        rfs::mc::ref_mc::run(module, &rfs::mc::ref_mc::RefConfig::default()).expect("ref_mc 41");
     assert_eq!(res.status, rfs::codegen::mc_concepts::ExactStatus::Fail);
     walk_mc_report(
         &rfs::mc::ref_mc::to_json_report(&res, module).to_json(),
-        "ref_mc/ex04_deadlock",
+        "ref_mc/ex41_deadlock",
     );
 
     let ir = rfs::parse_source(&pass_src).expect("43 must parse");
@@ -1642,7 +1643,7 @@ fn validate_json_walk_invalid_examples_both_kinds() {
     let doc = rfs::cli::info_format::validate_json_schema();
     let files = rfs::collect_rfs_files(root().join("examples/invalid"))
         .expect("invalid examples directory should exist");
-    assert_eq!(files.len(), 17, "corpus changed: update the pin");
+    assert_eq!(files.len(), 22, "corpus changed: update the pin");
 
     let mut kinds: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for path in &files {
@@ -1726,12 +1727,12 @@ fn validate_json_walk_directory_mode() {
         &invalid_dir,
     )
     .expect("directory validation should run");
-    assert_eq!(failed.len(), 17, "every invalid example must fail");
+    assert_eq!(failed.len(), 22, "every invalid example must fail");
     let text = rfs::cli::commands::validate::render_validate_json(&invalid_dir, true, &failed);
     let json = rfs::json::json_rw::parse(&text).expect("directory document must be valid JSON");
     walk_validate_json(&doc, &json, "directory mode examples/invalid");
     let arr = json.as_arr().cloned().unwrap();
-    assert_eq!(arr.len(), 17);
+    assert_eq!(arr.len(), 22);
     for entry in &arr {
         assert_eq!(entry.get("ok").and_then(|v| v.as_bool()), Some(false));
         assert!(

@@ -94,6 +94,20 @@ pub enum Sb {
     LogicAnd,
 }
 
+/// One output_has field constraint (task 5B extended the literal-only form).
+/// `pos` is the position in the matched output declaration's fields.
+#[derive(Debug, Clone)]
+pub enum SmtOutConstraint {
+    /// The emitted argument at `pos` equals the literal `v` (`is_bool` for
+    /// witness display only: true/false vs 0/1).
+    Lit { pos: usize, v: u64, is_bool: bool },
+    /// The emitted argument at `pos` equals the establishing input_is's
+    /// same-step field var (global index `g_est`) - a bound-name constraint
+    /// (task 5B). Same-step only: the V1 co-evaluation gate guarantees the use
+    /// and its establishing atom are at the same unrolled step.
+    InputFieldEq { pos: usize, g_est: usize },
+}
+
 /// Property formula (boolean layer) over configuration expressions.
 #[derive(Debug, Clone)]
 pub enum Sf {
@@ -116,15 +130,16 @@ pub enum Sf {
     },
     /// output_has(Pattern): at least one output emitted by the transition
     /// firing at this step matches. `constraints` are positionally aligned with
-    /// the matched output declaration's fields: (field position, value,
-    /// is_bool); wildcard and bind pattern fields constrain nothing. Evaluated
-    /// over the step's fire predicates (false at the final unrolled step).
-    /// `id` indexes [`SmtSpec::output_atoms`].
+    /// the matched output declaration's fields; a wildcard field constrains
+    /// nothing, and a NAMED field either constrains to a literal or (task 5B)
+    /// to the establishing input_is's same-step field var (a bound-name
+    /// constraint). Evaluated over the step's fire predicates (false at the
+    /// final unrolled step). `id` indexes [`SmtSpec::output_atoms`].
     OutputHas {
         id: usize,
         group: String,
         variant: Option<String>,
-        constraints: Vec<(usize, u64, bool)>,
+        constraints: Vec<SmtOutConstraint>,
     },
     /// next(f): f holds one step later. The engine evaluates the body at step
     /// i+1; properties containing `next` are checked only at steps where the
@@ -328,7 +343,7 @@ pub struct SmtSpec {
     /// literal field constraints as (GLOBAL field index, value, is_bool)).
     pub input_atoms: Vec<Vec<(usize, Vec<(usize, u64, bool)>)>>,
     /// output_has atom definitions, indexed by `Sf::OutputHas.id`.
-    pub output_atoms: Vec<(String, Option<String>, Vec<(usize, u64, bool)>)>,
+    pub output_atoms: Vec<(String, Option<String>, Vec<SmtOutConstraint>)>,
 }
 
 /// Context for converting one expression: name resolution follows the
@@ -354,6 +369,10 @@ struct ExprCtx {
     /// declared-field representative value as u64 or None). Empty outside
     /// property conversion.
     input_classes: Vec<(usize, String, String, Vec<Option<usize>>, Vec<Option<u64>>)>,
+    /// Task 5B: each concrete field's GLOBAL index -> (bit width, is_bool), so a
+    /// formula bind can be aliased to a same-step field var with the right sort.
+    /// Empty in transition contexts (formula binds are property/assumption-only).
+    field_widths: std::collections::HashMap<usize, (u32, bool)>,
 }
 
 /// ceil(log2(n)), minimum 1 (bit width of an index space of size n).
@@ -578,6 +597,10 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
     // and its representative value (bools as 0/1).
     let mut input_classes: Vec<(usize, String, String, Vec<Option<usize>>, Vec<Option<u64>>)> =
         Vec::new();
+    // Task 5B: each concrete field's GLOBAL index -> (bit width, is_bool), so a
+    // formula bind can be aliased to a same-step field var with the right sort.
+    let mut field_widths: std::collections::HashMap<usize, (u32, bool)> =
+        std::collections::HashMap::new();
     {
         let mut base = 0usize;
         for (ci, vi) in plan.abstraction.variants.iter().enumerate() {
@@ -586,6 +609,19 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             for f in &vi.fields {
                 if f.concrete {
                     concrete.push(Some(base));
+                    // Width/is_bool mirror the class field built above (the same
+                    // domain -> width derivation), keyed by the GLOBAL index.
+                    let (w, is_b) = match &f.domain {
+                        Some(crate::mc::plan::ValueDomain::Bool) => (1u32, true),
+                        Some(crate::mc::plan::ValueDomain::Int { max }) => {
+                            (ceil_log2((*max as usize) + 1), false)
+                        }
+                        Some(crate::mc::plan::ValueDomain::Enum { variants, .. }) => {
+                            (ceil_log2(variants.len()), false)
+                        }
+                        _ => unreachable!("concrete field domain"),
+                    };
+                    field_widths.insert(base, (w, is_b));
                     base += 1;
                 } else {
                     concrete.push(None);
@@ -711,10 +747,18 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             bind_alias,
             input_classes: Vec::new(),
             enums: enums.clone(),
+            field_widths: std::collections::HashMap::new(),
         };
 
+        // Transition context: no formula binds (those are property/assumption-only).
+        let empty_binds = std::collections::HashMap::new();
         let guard = match &t.guard {
-            Some(g) => Some(convert_expr(g, &ctx, &plan.abstraction.variants[class])?),
+            Some(g) => Some(convert_expr(
+                g,
+                &ctx,
+                &plan.abstraction.variants[class],
+                &empty_binds,
+            )?),
             None => None,
         };
         let mut assignments: Vec<(usize, Se)> = Vec::new();
@@ -725,7 +769,12 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
                 .ok_or_else(|| format!("transition {} assigns unknown var '{}'", t.id, a.var))?;
             assignments.push((
                 vi,
-                convert_expr(&a.value, &ctx, &plan.abstraction.variants[class])?,
+                convert_expr(
+                    &a.value,
+                    &ctx,
+                    &plan.abstraction.variants[class],
+                    &empty_binds,
+                )?,
             ));
         }
         // Emitted outputs: argument expressions converted in this transition's
@@ -736,7 +785,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             let args = o
                 .args
                 .iter()
-                .map(|a| convert_expr(a, &ctx, &plan.abstraction.variants[class]))
+                .map(|a| convert_expr(a, &ctx, &plan.abstraction.variants[class], &empty_binds))
                 .collect::<Result<Vec<_>, _>>()?;
             emits.push(SmtEmit {
                 group: o.group.clone(),
@@ -779,6 +828,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
                 bind_alias: std::collections::HashMap::new(),
                 input_classes: Vec::new(),
                 enums: enums.clone(),
+                field_widths: std::collections::HashMap::new(),
             };
             let emits = oe
                 .emits
@@ -787,7 +837,9 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
                     let args = o
                         .args
                         .iter()
-                        .map(|a| convert_expr(a, &ctx, &empty_variant))
+                        .map(|a| {
+                            convert_expr(a, &ctx, &empty_variant, &std::collections::HashMap::new())
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(SmtEmit {
                         group: o.group.clone(),
@@ -847,16 +899,30 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             bind_alias: std::collections::HashMap::new(),
             input_classes: input_classes.clone(),
             enums: enums.clone(),
+            field_widths: field_widths.clone(),
         };
         let formula = match &top {
             Formula::Always { inner }
             | Formula::BoundedAlways { inner, .. }
             | Formula::Eventually { inner }
-            | Formula::BoundedEventually { inner, .. } => convert_formula(inner, &ctx)?,
-            Formula::Until { left, right } => Sf::Until {
-                left: Box::new(convert_formula(left, &ctx)?),
-                right: Box::new(convert_formula(right, &ctx)?),
-            },
+            | Formula::BoundedEventually { inner, .. } => {
+                // Task 5B: a fresh bind-alias table per property (evaluation order).
+                let mut binds: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                convert_formula(inner, &ctx, &mut binds)?
+            }
+            Formula::Until { left, right } => {
+                let mut lb: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                let l = convert_formula(left, &ctx, &mut lb)?;
+                let mut rb: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                let r = convert_formula(right, &ctx, &mut rb)?;
+                Sf::Until {
+                    left: Box::new(l),
+                    right: Box::new(r),
+                }
+            }
             _ => unreachable!("top form matched above"),
         };
         properties.push(SmtProp {
@@ -884,6 +950,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
         bind_alias: std::collections::HashMap::new(),
         input_classes: input_classes.clone(),
         enums: enums.clone(),
+        field_widths: field_widths.clone(),
     };
     let mut assumptions: Vec<SmtAssumption> = module
         .assumptions
@@ -895,7 +962,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
     // in pre-order and number the input_is/output_has occurrences; collect
     // their definitions for the engines' per-step precomputation.
     let mut input_atoms: Vec<Vec<(usize, Vec<(usize, u64, bool)>)>> = Vec::new();
-    let mut output_atoms: Vec<(String, Option<String>, Vec<(usize, u64, bool)>)> = Vec::new();
+    let mut output_atoms: Vec<(String, Option<String>, Vec<SmtOutConstraint>)> = Vec::new();
     for prop in &mut properties {
         assign_atom_ids(&mut prop.formula, &mut input_atoms, &mut output_atoms);
     }
@@ -954,44 +1021,58 @@ fn convert_assumption(
     a: &crate::lang::ir::Property,
     ctx: &ExprCtx,
 ) -> Result<SmtAssumption, String> {
+    // Task 5B: a fresh bind-alias table per assumption (evaluation order).
+    let mut binds: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let (formula, bound, full) = match &a.formula {
         Formula::Always { inner } => (
-            convert_formula(inner, ctx)?,
+            convert_formula(inner, ctx, &mut binds)?,
             None,
             nested_temporal(&a.formula),
         ),
         Formula::BoundedAlways { bound: n, inner } => (
-            convert_formula(inner, ctx)?,
+            convert_formula(inner, ctx, &mut binds)?,
             Some(*n as usize),
             nested_temporal(&a.formula),
         ),
-        Formula::Eventually { inner } => (
-            Sf::Eventually(Box::new(convert_formula(inner, ctx)?)),
-            None,
-            true,
-        ),
-        Formula::BoundedEventually { bound: n, inner } => (
-            Sf::BoundedEventually {
-                bound: *n as usize,
-                inner: Box::new(convert_formula(inner, ctx)?),
-            },
-            None,
-            true,
-        ),
-        Formula::Until { left, right } => (
-            Sf::Until {
-                left: Box::new(convert_formula(left, ctx)?),
-                right: Box::new(convert_formula(right, ctx)?),
-            },
-            None,
-            true,
-        ),
+        Formula::Eventually { inner } => {
+            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            (
+                Sf::Eventually(Box::new(convert_formula(inner, ctx, &mut ib)?)),
+                None,
+                true,
+            )
+        }
+        Formula::BoundedEventually { bound: n, inner } => {
+            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            (
+                Sf::BoundedEventually {
+                    bound: *n as usize,
+                    inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+                },
+                None,
+                true,
+            )
+        }
+        Formula::Until { left, right } => {
+            let mut lb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let l = convert_formula(left, ctx, &mut lb)?;
+            let mut rb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let r = convert_formula(right, ctx, &mut rb)?;
+            (
+                Sf::Until {
+                    left: Box::new(l),
+                    right: Box::new(r),
+                },
+                None,
+                true,
+            )
+        }
         // Task 3G: any other top form is asserted per-sample as its converted
         // Sf node - the Always arm's shape verbatim, with nested_temporal on
         // the ORIGINAL (unwrapped) formula so classification is not fooled by
         // a wrapper.
         other => (
-            convert_formula(other, ctx)?,
+            convert_formula(other, ctx, &mut binds)?,
             None,
             nested_temporal(&a.formula),
         ),
@@ -1026,6 +1107,7 @@ fn convert_expr(
     e: &Expr,
     ctx: &ExprCtx,
     variant: &crate::mc::plan::VariantInputSpec,
+    binds: &std::collections::HashMap<String, usize>,
 ) -> Result<Se, String> {
     // Task 3L: fold a maximal constant subexpression to a SINGLE literal (full
     // precision; the emitter masks it to the context width). A bare Int is
@@ -1042,7 +1124,7 @@ fn convert_expr(
         // `width` bits - the emitter masks the operand.
         Expr::Cast { width, expr } => Ok(Se::Cast {
             width: *width,
-            inner: Box::new(convert_expr(expr, ctx, variant)?),
+            inner: Box::new(convert_expr(expr, ctx, variant, binds)?),
         }),
         Expr::Int { value } => Ok(Se::Lit {
             value: *value as u128,
@@ -1075,6 +1157,21 @@ fn convert_expr(
             let name = &path[0];
             if name == "state" {
                 return Ok(Se::State);
+            }
+            // Task 5B: a formula bind aliases to the establishing input_is's
+            // same-step field var (global index) - resolved before any other
+            // lookup. Same-step only (the V1 gate guarantees it), so this is a
+            // plain per-step field reference with no carried state.
+            if let Some(&g_est) = binds.get(name) {
+                let (width, is_bool) = ctx
+                    .field_widths
+                    .get(&g_est)
+                    .ok_or_else(|| format!("bound name '{name}' has no concrete field"))?;
+                return Ok(Se::Field {
+                    idx: g_est,
+                    width: *width,
+                    is_bool: *is_bool,
+                });
             }
             // Renamed event parameter: the pattern bound this name to a
             // declared payload field positionally - resolve the alias first so
@@ -1140,7 +1237,7 @@ fn convert_expr(
             Err(format!("unknown identifier '{name}' in expression"))
         }
         Expr::Unary { op, expr } => {
-            let inner = convert_expr(expr, ctx, variant)?;
+            let inner = convert_expr(expr, ctx, variant, binds)?;
             Ok(match op {
                 crate::lang::ir::UnaryOp::Not => Se::Not(Box::new(inner)),
                 crate::lang::ir::UnaryOp::BitNot => Se::BitNot(Box::new(inner)),
@@ -1148,8 +1245,8 @@ fn convert_expr(
             })
         }
         Expr::Binary { op, left, right } => {
-            let l = convert_expr(left, ctx, variant)?;
-            let r = convert_expr(right, ctx, variant)?;
+            let l = convert_expr(left, ctx, variant, binds)?;
+            let r = convert_expr(right, ctx, variant, binds)?;
             let sb = match op {
                 crate::lang::ir::BinOp::Plus => Sb::Plus,
                 crate::lang::ir::BinOp::Minus => Sb::Minus,
@@ -1173,56 +1270,123 @@ fn convert_expr(
     }
 }
 
-fn convert_formula(f: &Formula, ctx: &ExprCtx) -> Result<Sf, String> {
+/// Task 5B: record the FRESH binds of an input_is pattern (a named field whose
+/// name is not yet bound aliases to that field's same-step GLOBAL var). In-scope
+/// names are constraints - a no-op in the SMT encoding (same-class tautology or
+/// an always-false different-class conjunction, one input per step).
+fn record_input_is_binds(
+    pattern: &crate::lang::ir::EventPattern,
+    ctx: &ExprCtx,
+    binds: &mut std::collections::HashMap<String, usize>,
+) -> Result<(), String> {
+    let Some(crate::lang::ir::PatternVariant::Struct { fields, .. }) = &pattern.variant else {
+        return Ok(());
+    };
+    let vname = variant_name(&pattern.variant).expect("struct pattern");
+    for (_ci, group, variant, concrete, _reps) in &ctx.input_classes {
+        if group != &pattern.group || variant != &vname {
+            continue;
+        }
+        for (pos, pf) in fields.iter().enumerate() {
+            if let crate::lang::ir::PatternExpr::Bind { name } = &pf.pattern {
+                if !binds.contains_key(name) {
+                    // Only concrete fields have a same-step z3 var to alias to;
+                    // an abstracted field is fixed to its representative (no bind).
+                    if let Some(g) = concrete[pos] {
+                        binds.insert(name.clone(), g);
+                    }
+                }
+            }
+        }
+        break; // a struct pattern names exactly one class
+    }
+    Ok(())
+}
+
+/// Convert a formula to an [`Sf`], threading the task-5B bind-alias table in
+/// evaluation order (the same dominance walk as the validator): And/Implies
+/// extend the table left-to-right, Or/Not/temporal reset it (a capture never
+/// crosses those boundaries).
+fn convert_formula(
+    f: &Formula,
+    ctx: &ExprCtx,
+    binds: &mut std::collections::HashMap<String, usize>,
+) -> Result<Sf, String> {
     match f {
         Formula::Expr { expr } => {
-            // No payload context in properties: use an empty variant view.
+            // No payload context in properties: use an empty variant view; bound
+            // names resolve through `binds` (task 5B).
             let variant = crate::mc::plan::VariantInputSpec {
                 group: String::new(),
                 variant: String::new(),
                 unique_name: String::new(),
                 fields: Vec::new(),
             };
-            Ok(Sf::Se(convert_expr(expr, ctx, &variant)?))
+            Ok(Sf::Se(convert_expr(expr, ctx, &variant, binds)?))
         }
-        Formula::Not { inner } => Ok(Sf::Not(Box::new(convert_formula(inner, ctx)?))),
+        Formula::Not { inner } => {
+            let mut nb = binds.clone();
+            Ok(Sf::Not(Box::new(convert_formula(inner, ctx, &mut nb)?)))
+        }
         Formula::And { left, right } => Ok(Sf::And(
-            Box::new(convert_formula(left, ctx)?),
-            Box::new(convert_formula(right, ctx)?),
+            Box::new(convert_formula(left, ctx, binds)?),
+            Box::new(convert_formula(right, ctx, binds)?),
         )),
-        Formula::Or { left, right } => Ok(Sf::Or(
-            Box::new(convert_formula(left, ctx)?),
-            Box::new(convert_formula(right, ctx)?),
-        )),
+        Formula::Or { left, right } => {
+            let mut lb = binds.clone();
+            let l = convert_formula(left, ctx, &mut lb)?;
+            let mut rb = binds.clone();
+            let r = convert_formula(right, ctx, &mut rb)?;
+            Ok(Sf::Or(Box::new(l), Box::new(r)))
+        }
         Formula::Implies { left, right } => Ok(Sf::Implies(
-            Box::new(convert_formula(left, ctx)?),
-            Box::new(convert_formula(right, ctx)?),
+            Box::new(convert_formula(left, ctx, binds)?),
+            Box::new(convert_formula(right, ctx, binds)?),
         )),
         Formula::InputIs { pattern } => {
-            // Resolved against the abstraction table: one arm per matching
+            // Record fresh binds (this atom dominates the positions to its right),
+            // then resolve against the abstraction table: one arm per matching
             // input class with its literal field constraints in GLOBAL field
             // indices. Abstracted fields fold against their representative at
             // conversion time (the abstraction fixes them to that value).
+            record_input_is_binds(pattern, ctx, binds)?;
             let arms = resolve_input_is(pattern, ctx)?;
             Ok(Sf::InputIs { id: 0, arms })
         }
         Formula::OutputHas { pattern } => {
-            let mut constraints: Vec<(usize, u64, bool)> = Vec::new();
+            let mut constraints: Vec<SmtOutConstraint> = Vec::new();
             if let Some(crate::lang::ir::PatternVariant::Struct { fields, .. }) = &pattern.variant {
                 for (pos, pf) in fields.iter().enumerate() {
                     match &pf.pattern {
-                        crate::lang::ir::PatternExpr::Wildcard
-                        | crate::lang::ir::PatternExpr::Bind { .. } => {}
+                        crate::lang::ir::PatternExpr::Wildcard => {}
+                        // Task 5B: a named field constrains the already-bound name -
+                        // the emitted argument must equal the establishing input_is's
+                        // same-step field var.
+                        crate::lang::ir::PatternExpr::Bind { name } => {
+                            let g_est = binds.get(name).ok_or_else(|| {
+                                format!(
+                                    "output_has field '{name}' is not bound by an input_is in this formula (Phase 18 task 8B)"
+                                )
+                            })?;
+                            constraints.push(SmtOutConstraint::InputFieldEq { pos, g_est: *g_est });
+                        }
                         crate::lang::ir::PatternExpr::Int { value } => {
-                            constraints.push((pos, *value, false))
+                            constraints.push(SmtOutConstraint::Lit {
+                                pos,
+                                v: *value,
+                                is_bool: false,
+                            })
                         }
                         crate::lang::ir::PatternExpr::Bool { value } => {
-                            constraints.push((pos, u64::from(*value), true))
+                            constraints.push(SmtOutConstraint::Lit {
+                                pos,
+                                v: u64::from(*value),
+                                is_bool: true,
+                            })
                         }
                         // Enum-variant output pattern (task 3D): the emitted
                         // enum argument encodes as its variant's index, so the
-                        // constraint is an index equality - the same (pos,
-                        // value, is_bool) triple, value = the index.
+                        // constraint is an index equality.
                         crate::lang::ir::PatternExpr::EnumVariant { path } => {
                             let variants = ctx.enums.get(&path[0]).ok_or_else(|| {
                                 format!("unknown enum type '{}' in output pattern", path[0])
@@ -1231,7 +1395,11 @@ fn convert_formula(f: &Formula, ctx: &ExprCtx) -> Result<Sf, String> {
                                 variants.iter().position(|s| s == &path[1]).ok_or_else(|| {
                                     format!("unknown variant '{}' in enum '{}'", path[1], path[0])
                                 })?;
-                            constraints.push((pos, idx as u64, false))
+                            constraints.push(SmtOutConstraint::Lit {
+                                pos,
+                                v: idx as u64,
+                                is_bool: false,
+                            })
                         }
                     }
                 }
@@ -1243,26 +1411,52 @@ fn convert_formula(f: &Formula, ctx: &ExprCtx) -> Result<Sf, String> {
                 constraints,
             })
         }
-        Formula::Next { inner } => Ok(Sf::Next(Box::new(convert_formula(inner, ctx)?))),
-        Formula::BoundedEventually { bound, inner } => Ok(Sf::BoundedEventually {
-            bound: *bound as usize,
-            inner: Box::new(convert_formula(inner, ctx)?),
-        }),
-        Formula::Until { left, right } => Ok(Sf::Until {
-            left: Box::new(convert_formula(left, ctx)?),
-            right: Box::new(convert_formula(right, ctx)?),
-        }),
+        // Temporal nodes (task 5B): the V1 gate guarantees no outer-bind use
+        // inside, so the body walks a FRESH alias table - outer binds are not
+        // co-evaluated (unavailable inside) and inner binds never escape.
+        Formula::Next { inner } => {
+            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            Ok(Sf::Next(Box::new(convert_formula(inner, ctx, &mut ib)?)))
+        }
+        Formula::BoundedEventually { bound, inner } => {
+            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            Ok(Sf::BoundedEventually {
+                bound: *bound as usize,
+                inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+            })
+        }
+        Formula::Until { left, right } => {
+            let mut lb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let l = convert_formula(left, ctx, &mut lb)?;
+            let mut rb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let r = convert_formula(right, ctx, &mut rb)?;
+            Ok(Sf::Until {
+                left: Box::new(l),
+                right: Box::new(r),
+            })
+        }
         // Nested under another temporal operator (top-level forms are handled
         // by the caller) - FULL class.
-        Formula::Always { inner } => Ok(Sf::BoundedAlways {
-            bound: usize::MAX,
-            inner: Box::new(convert_formula(inner, ctx)?),
-        }),
-        Formula::BoundedAlways { bound, inner } => Ok(Sf::BoundedAlways {
-            bound: *bound as usize,
-            inner: Box::new(convert_formula(inner, ctx)?),
-        }),
-        Formula::Eventually { inner } => Ok(Sf::Eventually(Box::new(convert_formula(inner, ctx)?))),
+        Formula::Always { inner } => {
+            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            Ok(Sf::BoundedAlways {
+                bound: usize::MAX,
+                inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+            })
+        }
+        Formula::BoundedAlways { bound, inner } => {
+            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            Ok(Sf::BoundedAlways {
+                bound: *bound as usize,
+                inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+            })
+        }
+        Formula::Eventually { inner } => {
+            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            Ok(Sf::Eventually(Box::new(convert_formula(
+                inner, ctx, &mut ib,
+            )?)))
+        }
     }
 }
 
@@ -1417,7 +1611,7 @@ fn next_depth(f: &Formula) -> usize {
 fn assign_atom_ids(
     sf: &mut Sf,
     input_atoms: &mut Vec<Vec<(usize, Vec<(usize, u64, bool)>)>>,
-    output_atoms: &mut Vec<(String, Option<String>, Vec<(usize, u64, bool)>)>,
+    output_atoms: &mut Vec<(String, Option<String>, Vec<SmtOutConstraint>)>,
 ) {
     match sf {
         Sf::InputIs { id, arms } => {

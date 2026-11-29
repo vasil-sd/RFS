@@ -728,6 +728,20 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
+        // Task 5B: the bound payload field is CONCRETE (used in `x < 0`), so
+        // each state enumerates all 256 bit<8> payloads - 2 x 256 transitions.
+        "54_formula_bindings.rfs" => Pinned {
+            exit_code: 0,
+            status: "pass-complete",
+            states: 2,
+            transitions: 512,
+            max_depth: 1,
+            reason: None,
+            label: None,
+            step: None,
+            trigger_step: None,
+            violation_step: None,
+        },
         other => panic!(
             "no pinned exact-mode expectation for {other} - add one (re-pin from actual output)"
         ),
@@ -777,7 +791,7 @@ fn mc_exact_results_match_re_pinned_values() {
             n_fail += 1;
         }
     }
-    // Pinned current state: 20 pass-complete, 5 fail (1 property violation on
+    // Pinned current state: 21 pass-complete, 5 fail (1 property violation on
     // 13_properties_safety, 4 deadlocks at non-terminal sinks). Task 5E declared
     // the sinks of examples 04/15/16/42 terminal, moving them from deadlock-fail
     // to pass-complete (the split was 16/9 before). Example 43 is the first
@@ -785,8 +799,9 @@ fn mc_exact_results_match_re_pinned_values() {
     // 44/45 are the Phase 4 benchmark specs (task 8): pass-complete; examples
     // 47/48/49 are the Phase 6 task 6 benchmark specs: pass-complete; example 51
     // is the Phase 18 task 3I lifted-syntax spec: pass-complete; example 52 is
-    // the Phase 18 task 3L explicit-casts spec: pass-complete.
-    assert_eq!((n_pass, n_fail), (20, 5), "pass/fail split drifted");
+    // the Phase 18 task 3L explicit-casts spec: pass-complete; example 54 is the
+    // Phase 18 task 5B formula-bindings spec: pass-complete.
+    assert_eq!((n_pass, n_fail), (21, 5), "pass/fail split drifted");
 }
 
 // ---------------------------------------------------------------------------

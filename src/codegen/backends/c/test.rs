@@ -354,6 +354,50 @@ fn render_invariant_test_c(
 ) -> Result<String, Vec<String>> {
     let label = snake(&inv.label);
     let prefix = format!("rfs_inv_{label}");
+    // Task 5B: a bind-bearing signal renders as ONE fused check function (the
+    // captured locals are shared across the boolean structure); a bind-free
+    // signal takes the per-pattern-helper path below.
+    {
+        if crate::codegen::monitor::needs_fused_rendering(&inv.signal) {
+            let fused = crate::codegen::backends::c::fsm::render_fused_check_c(
+                module,
+                variants,
+                &inv.signal,
+                &prefix,
+            )
+            .map_err(|e| vec![format!("invariant '{}': {e}", inv.label)])?;
+            let bound = match inv.bound {
+                None => "-1",
+                Some(n) => &n.to_string(),
+            };
+            return Ok(format!(
+                "{fused}\n\
+                 static void invariant_{label}(void) {{\n\
+                 \x20   fsm_t f; fsm_new(&f);\n\
+                 \x20   const long long BOUND = {bound}; /* -1 = unbounded */\n\
+                 \x20   rfs_sample_t s0 = {{ 0, 0, 0, f.state, f.state, f.vars }};\n\
+                 \x20   if (!{prefix}_check(&s0)) {{ printf(\"invariant '{label}' violated at sample 0\\n\"); CHECK(0, \"invariant {label} violated at sample 0\"); }}\n\
+                 \x20   for (int i = 0; i < {k}; i++) {{\n\
+                 \x20       int progressed = 0;\n\
+                 \x20       for (int c = 0; c < N_ALL_INPUTS; c++) {{\n\
+                 \x20           fsm_t t = clone_fsm(&f);\n\
+                 \x20           step_result_t r = fsm_step(&t, ALL_INPUTS[c], stop_handler, 0);\n\
+                 \x20           if (r.status == RFS_OK) {{ f = t; progressed = 1; break; }}\n\
+                 \x20       }}\n\
+                 \x20       if (!progressed) break;\n\
+                 \x20   }}\n\
+                 \x20   for (int i = 0; i < f.trace.len; i++) {{\n\
+                 \x20       long long idx = (long long)i + 1;\n\
+                 \x20       if (BOUND < 0 || idx < BOUND) {{\n\
+                 \x20           const trace_step_t* st = &f.trace.steps[i];\n\
+                 \x20           rfs_sample_t s = {{ &st->input, st->outputs, st->n_outputs, st->from, st->to, st->vars }};\n\
+                 \x20           if (!{prefix}_check(&s)) {{ printf(\"invariant '{label}' violated at sample %lld\\n\", idx); CHECK(0, \"invariant {label} violated\"); }}\n\
+                 \x20       }}\n\
+                 \x20   }}\n\
+                 }}\n",
+            ));
+        }
+    }
     let (input_pats, output_pats) =
         crate::codegen::backends::c::fsm::collect_liv_signal_patterns(&inv.signal);
     let mut out = String::new();

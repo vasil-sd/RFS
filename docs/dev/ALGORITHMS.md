@@ -203,8 +203,10 @@ Code: `src/lang/parser.rs::rfs_source`, `src/lang/parser.rs::module_item`,
    `validate_event_pattern` walks the pattern fields left-to-right and
    inserts each named field into `env.bindings`, so the guard (checked
    afterwards) can reference bindings; duplicate binding names are
-   rejected. Formula patterns (`input_is` / `output_has`) do NOT bind in
-   Phase 1 - `check_pattern_group` rejects named fields there.
+   rejected. Formula patterns (`input_is` / `output_has`) bind too (task 5B):
+   a named `input_is` field introduces its payload value into the formula
+   body's scope under evaluation-order dominance; `output_has` fields
+   constrain already-bound names.
 4. **Priority/ambiguity ladder** (per state, pairwise over transitions):
    identical pattern + equal explicit priorities -> error; identical
    pattern + both without priority + structurally equal guards -> error

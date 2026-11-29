@@ -333,6 +333,104 @@ fn compile_signal(f: &Formula) -> Option<SignalExpr> {
     }
 }
 
+/// Task 5B: collect the establishing `input_is` atoms (named bind fields) of a
+/// signal in tree order. Each entry is (group, variant name, [(bind name, field
+/// position)]). Shared by both backends' fused renderers; the traversal order
+/// MUST match each backend's fused node renderer so per-atom matched flags align.
+pub fn collect_establishing(
+    sig: &SignalExpr,
+    out: &mut Vec<(String, String, Vec<(String, usize)>)>,
+) {
+    use crate::lang::ir::{PatternExpr, PatternVariant};
+    match sig {
+        SignalExpr::Atom(SignalAtom::InputIs(p)) => {
+            if let Some(PatternVariant::Struct { name, fields }) = &p.variant {
+                let binds: Vec<(String, usize)> = fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, pf)| match &pf.pattern {
+                        PatternExpr::Bind { name } => Some((name.clone(), i)),
+                        _ => None,
+                    })
+                    .collect();
+                if !binds.is_empty() {
+                    out.push((p.group.clone(), name.clone(), binds));
+                }
+            }
+        }
+        SignalExpr::Atom(_) => {}
+        SignalExpr::Not(i) => collect_establishing(i, out),
+        SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
+            collect_establishing(l, out);
+            collect_establishing(r, out);
+        }
+    }
+}
+
+/// Task 5B: true iff `sig` needs fused rendering - it carries an establishing
+/// `input_is` bind AND at least one bound name is actually referenced. A signal
+/// whose binds are all unused renders on the plain path (byte-identical to the
+/// pre-5B labeled-wildcard output) instead of fusing into a degenerate empty
+/// capture preamble.
+pub fn needs_fused_rendering(sig: &SignalExpr) -> bool {
+    let mut establishing = Vec::new();
+    collect_establishing(sig, &mut establishing);
+    if establishing.is_empty() {
+        return false;
+    }
+    let established: std::collections::HashSet<String> = establishing
+        .iter()
+        .flat_map(|(_, _, binds)| binds.iter().map(|(n, _)| n.clone()))
+        .collect();
+    let mut used = std::collections::HashSet::new();
+    collect_used_bind_names(sig, &mut used);
+    used.retain(|n| established.contains(n));
+    !used.is_empty()
+}
+
+/// Task 5B: the bound names a fused renderer must actually CAPTURE as locals -
+/// those referenced in an expression, constrained by an `output_has` pattern,
+/// or given a named literal constraint in an `input_is` pattern. A pure bind
+/// nothing references needs no local: capturing it would be a dead store
+/// (gcc `-Wunused-but-set-variable` / rustc `unused_variables` on the
+/// generated artifact). The atom's matched flag is independent of its locals.
+pub fn collect_used_bind_names(sig: &SignalExpr, out: &mut std::collections::HashSet<String>) {
+    use crate::lang::ir::{PatternExpr, PatternVariant};
+    match sig {
+        SignalExpr::Atom(SignalAtom::VarExpr(expr)) => {
+            crate::lang::validator::collect_names(expr, out)
+        }
+        SignalExpr::Atom(SignalAtom::InputIs(p)) => {
+            if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                for pf in fields {
+                    // A named literal/enum constraint renders against the local;
+                    // a bare Bind only establishes (used-ness decided elsewhere).
+                    if !matches!(pf.pattern, PatternExpr::Bind { .. } | PatternExpr::Wildcard) {
+                        if let Some(name) = &pf.name {
+                            out.insert(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        SignalExpr::Atom(SignalAtom::OutputHas(p)) => {
+            if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                for pf in fields {
+                    if let PatternExpr::Bind { name } = &pf.pattern {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+        }
+        SignalExpr::Atom(SignalAtom::True) => {}
+        SignalExpr::Not(i) => collect_used_bind_names(i, out),
+        SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
+            collect_used_bind_names(l, out);
+            collect_used_bind_names(r, out);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reference interpreter (tests only)
 // ---------------------------------------------------------------------------

@@ -354,8 +354,8 @@ given in section 6.
 | Atom | True at sample s iff |
 |---|---|
 | `<boolean expression>` | the expression evaluates to true on sample s's post-step values (`state` = target state, `vars` = new valuation; at s=0 the initial configuration) |
-| `input_is(EventPattern)` | the input consumed at sample s matches the pattern (false at s=0). Pattern matching is as in 3.1; wildcards and bindings constrain nothing |
-| `output_has(OutputPattern)` | AT LEAST ONE of the outputs emitted at sample s matches the pattern (false at s=0) |
+| `input_is(EventPattern)` | the input consumed at sample s matches the pattern (false at s=0). Pattern matching is as in 3.1, but a named field BINDS its payload value into the formula body's scope - evaluation-order dominance: a use is legal only where every left-to-right short-circuit path reaching it has already matched the binding atom; `_` binds nothing |
+| `output_has(OutputPattern)` | AT LEAST ONE of the outputs emitted at sample s matches the pattern (false at s=0). A named field CONSTRAINS an already-bound name (type identity by name); a not-yet-bound name is a validation error naming Phase 18 task 8B (output capture) |
 
 ### 5.2 Boolean connectives
 
@@ -761,7 +761,11 @@ is either CONCRETE or ABSTRACTED:
   (b) an `input_is` pattern with CONSTRAINING field patterns (integer/boolean
       literals or enum-variant matches) anywhere in any property OR assumption
       formula, including under temporal operators and inside liveness bodies.
-      Wildcards and binds in `input_is` constrain nothing and do not count.
+      Wildcards, fresh binds, and bound-name constraints in `input_is` fix no
+      payload value and do not count as constraining; only literal/enum-variant
+      field patterns do. A bind whose name is USED in an expression or
+      constrained by an `output_has` pattern DOES make its field concrete - the
+      property depends on the captured value (task 5B).
 - An **abstracted** field is collapsed to a single REPRESENTATIVE value:
   `bool` -> `false`, `bit<N>` -> `0`, enum -> the FIRST declared variant.
 
@@ -939,9 +943,12 @@ no sample in 0..N; if the path dies earlier (an unhandled input freezes the
 configuration before the deadline), the deadline sample does not exist and
 the obligation is unconfirmable - no violation claim (task 3A, matching
 section 5.5). `input_is`/`output_has` match exactly as in section 5.3
-(pattern matching per 3.1; wildcards and bindings constrain nothing, literal
-field arguments compare against the consumed input's / emitted output's
-payload); they are false at sample 0 (no transition just taken). `next (p)`
+(pattern matching per 3.1; a named `input_is` field binds its payload into the
+formula body - same-step aliasing to the establishing field's var, sound because
+every use is dominance-guarded - and a named `output_has` field constrains an
+already-bound name; wildcards constrain nothing, literal field arguments compare
+against the consumed input's / emitted output's payload - task 5B); they are false
+at sample 0 (no transition just taken). `next (p)`
 holds at anchor i iff p holds at step i+1; anchors within one step of the
 horizon (i + depth >= k for the property's maximum `next` nesting depth)
 are DROPPED - sound (a dropped anchor can only miss a violation, never create

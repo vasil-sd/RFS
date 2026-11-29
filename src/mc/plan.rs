@@ -356,8 +356,15 @@ fn referenced_fields(module: &Module, inputs: &[VariantInfo]) -> Vec<HashSet<usi
     // nothing, so they do not count as references.
     let mut formulas: Vec<&Formula> = module.properties.iter().map(|p| &p.formula).collect();
     formulas.extend(module.assumptions.iter().map(|a| &a.formula));
-    for f in formulas {
+    for f in &formulas {
         collect_input_is_refs(f, inputs, &mut refd);
+    }
+
+    // (c) Task 5B: `input_is` binds whose bound name is used in an expression
+    // or constrained by `output_has` - the property depends on the captured
+    // payload value, so the field must stay concrete.
+    for f in &formulas {
+        collect_formula_bind_refs(f, inputs, &mut refd);
     }
 
     refd
@@ -437,6 +444,69 @@ fn collect_input_is_refs(f: &Formula, inputs: &[VariantInfo], refd: &mut [HashSe
         Formula::Until { left, right } => {
             collect_input_is_refs(left, inputs, refd);
             collect_input_is_refs(right, inputs, refd);
+        }
+        _ => {}
+    }
+}
+
+/// Task 5B: a field bound by an `input_is` pattern is referenced (concrete) iff
+/// its bound name is used in an expression or constrained by an `output_has`
+/// pattern anywhere in the formula - the property's truth then depends on the
+/// captured payload value, so abstracting the field to a representative would
+/// be unsound. Conservative by design: uses are collected over the whole
+/// formula (not per dominating position); over-approximating concreteness only
+/// costs enumeration.
+pub(crate) fn collect_formula_bind_refs(
+    f: &Formula,
+    inputs: &[VariantInfo],
+    refd: &mut [HashSet<usize>],
+) {
+    let mut used = HashSet::new();
+    crate::lang::validator::collect_formula_used_names(f, &mut used);
+    if used.is_empty() {
+        return;
+    }
+    mark_formula_bind_refs(f, inputs, &used, refd);
+}
+
+/// Mark the fields of `input_is` binds whose bound name is in `used`.
+fn mark_formula_bind_refs(
+    f: &Formula,
+    inputs: &[VariantInfo],
+    used: &HashSet<String>,
+    refd: &mut [HashSet<usize>],
+) {
+    match f {
+        Formula::InputIs { pattern } => {
+            if let Some(PatternVariant::Struct { name, fields }) = &pattern.variant {
+                if let Some(vi) = inputs
+                    .iter()
+                    .position(|v| v.group == pattern.group && v.variant == *name)
+                {
+                    for (i, pf) in fields.iter().enumerate() {
+                        if let PatternExpr::Bind { name: bname } = &pf.pattern {
+                            if used.contains(bname) && i < inputs[vi].fields.len() {
+                                refd[vi].insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Formula::Not { inner }
+        | Formula::Next { inner }
+        | Formula::Always { inner }
+        | Formula::BoundedAlways { inner, .. }
+        | Formula::Eventually { inner }
+        | Formula::BoundedEventually { inner, .. } => {
+            mark_formula_bind_refs(inner, inputs, used, refd)
+        }
+        Formula::And { left, right }
+        | Formula::Or { left, right }
+        | Formula::Implies { left, right }
+        | Formula::Until { left, right } => {
+            mark_formula_bind_refs(left, inputs, used, refd);
+            mark_formula_bind_refs(right, inputs, used, refd);
         }
         _ => {}
     }

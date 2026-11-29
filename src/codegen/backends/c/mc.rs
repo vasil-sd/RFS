@@ -2455,6 +2455,22 @@ fn fuzz_runtime(module: &Module) -> String {
     } else {
         format!("{{ {} }}", candidates.join(", "))
     };
+    // Terminal-state handling (task 5D, mirroring ref_mc_fuzz): with NO
+    // terminal states both snippets keep their original forms - the emitted
+    // runtime is byte-identical to before. With terminal states, an unmatched
+    // input in a terminal state ends the run as a NORMAL completion (not
+    // unexpected-event) and an empty allowed-set there is not "stuck".
+    let has_terminal = !module.terminal_states.is_empty();
+    let fuzz_inject_unexpected = if has_terminal {
+        "step_result_t r = fsm_step(&fsm, ALL_INPUTS[idx], cont_handler, 0);\n                    // A declared terminal state (task 5D): an unmatched input ends the trace normally.\n                    if (r.status == RFS_UNEXPECTED_EVENT && is_terminal_state(fsm.state)) break;\n                    if (r.status == RFS_UNEXPECTED_EVENT) { status = \"unexpected-event\"; unexpected_count++; break; }"
+    } else {
+        "step_result_t r = fsm_step(&fsm, ALL_INPUTS[idx], cont_handler, 0);\n                    if (r.status == RFS_UNEXPECTED_EVENT) { status = \"unexpected-event\"; unexpected_count++; break; }"
+    };
+    let fuzz_stuck_check = if has_terminal {
+        "if (n_allowed == 0) {\n                // A declared terminal state (task 5D): no further inputs are possible, so the run ends as a NORMAL completion - not \"stuck\".\n                if (!is_terminal_state(fsm.state)) status = \"stuck\";\n                break;\n            }"
+    } else {
+        "if (n_allowed == 0) { status = \"stuck\"; break; }"
+    };
     format!(
         r#"
 // ---- generated bounded model checker (same wire format as the Rust MC) ----
@@ -2606,8 +2622,7 @@ int run_fuzz(int argc, char** argv) {{
             if (mc_chance(unexpected_prob)) {{
                 int idx = mc_pick_index(N_ALL_INPUTS);
                 if (idx >= 0) {{
-                    step_result_t r = fsm_step(&fsm, ALL_INPUTS[idx], cont_handler, 0);
-                    if (r.status == RFS_UNEXPECTED_EVENT) {{ status = "unexpected-event"; unexpected_count++; break; }}
+                    {fuzz_inject_unexpected}
                 }}
                 if (fsm.prop_label[0] != 0) report_property_violation(&fsm, run);
                 continue;
@@ -2622,7 +2637,7 @@ int run_fuzz(int argc, char** argv) {{
                 // purpose: the model checker wants to find violations.
                 if (r.status == RFS_OK || r.status == RFS_PROPERTY_VIOLATION) allowed[n_allowed++] = c;
             }}
-            if (n_allowed == 0) {{ status = "stuck"; break; }}
+            {fuzz_stuck_check}
             int idx = mc_pick_index(n_allowed);
             step_result_t r = fsm_step(&fsm, ALL_INPUTS[allowed[idx]], stop_handler, 0);
             if (r.status == RFS_UNEXPECTED_EVENT) {{ status = "unexpected-event"; unexpected_count++; break; }}
@@ -2643,7 +2658,9 @@ int run_fuzz(int argc, char** argv) {{
         cand_list = cand_list,
         lcg_mult = crate::utils::rng::LCG_MULT,
         lcg_add = crate::utils::rng::LCG_ADD,
-        fuzz_summary_format = crate::codegen::mc_concepts::FUZZ_SUMMARY_FORMAT.replace("{}", "%d")
+        fuzz_summary_format = crate::codegen::mc_concepts::FUZZ_SUMMARY_FORMAT.replace("{}", "%d"),
+        fuzz_inject_unexpected = fuzz_inject_unexpected,
+        fuzz_stuck_check = fuzz_stuck_check
     )
 }
 

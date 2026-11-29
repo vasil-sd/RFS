@@ -11,7 +11,10 @@
 
 use crate::codegen::backends::c::{c_binding_ident, c_ident, c_type, int_c_literal, mask_c_expr};
 use crate::codegen::fsm::{self, FsmVariants, VariantInfo};
-use crate::codegen::monitor::{self, AnchorRange, MonNode, MonitorPlan, SignalAtom, SignalExpr};
+use crate::codegen::monitor::{
+    self, collect_establishing, collect_used_bind_names, AnchorRange, MonNode, MonitorPlan,
+    SignalAtom, SignalExpr,
+};
 use crate::codegen::{self, BackendOptions, PropertyMonitorMode};
 use crate::lang::fold::{fold_const, is_const_expr};
 use crate::lang::ir::*;
@@ -183,6 +186,401 @@ pub(crate) fn render_signal_expr_c(
             render_signal_expr_c(module, r, prefix, input_pats, output_pats)?
         )),
     }
+}
+
+/// Task 5B: render a bind-bearing signal as ONE self-contained C check function.
+/// A sample carries exactly one input, so the preamble switches on `inp->kind`,
+/// captures every bound field into a local (defaults elsewhere), and sets a
+/// per-atom matched flag; the boolean structure is then evaluated inline with
+/// those locals in scope. Returns the full `static bool {prefix}_check(...)` body.
+pub(crate) fn render_fused_check_c(
+    module: &Module,
+    variants: &FsmVariants,
+    sig: &SignalExpr,
+    prefix: &str,
+) -> Result<String, String> {
+    let mut establishing = Vec::new();
+    collect_establishing(sig, &mut establishing);
+    if establishing.is_empty() {
+        return Err("no binds to fuse".into());
+    }
+    // Distinct bind names in collection order -> one local each.
+    let mut locals_order: Vec<String> = Vec::new();
+    for (_g, _v, binds) in &establishing {
+        for (name, _pos) in binds {
+            if !locals_order.contains(name) {
+                locals_order.push(name.clone());
+            }
+        }
+    }
+    // Capture only the bound names the body actually references - a pure bind
+    // nothing uses would be a dead store (-Wunused-but-set-variable).
+    let mut used = std::collections::HashSet::new();
+    collect_used_bind_names(sig, &mut used);
+    let locals_order: Vec<String> = locals_order
+        .into_iter()
+        .filter(|n| used.contains(n))
+        .collect();
+    let local_names: Vec<String> = locals_order
+        .iter()
+        .map(|n| format!("__b_{}", c_ident(n)))
+        .collect();
+    let flag_names: Vec<String> = (0..establishing.len()).map(|i| format!("__m{i}")).collect();
+    // For each local, which variant provides it and at what field position.
+    let mut provider: std::collections::HashMap<String, (String, String, usize)> =
+        std::collections::HashMap::new();
+    for (g, v, binds) in &establishing {
+        for (name, pos) in binds {
+            provider
+                .entry(name.clone())
+                .or_insert_with(|| (g.clone(), v.clone(), *pos));
+        }
+    }
+    // Distinct establishing variants in collection order.
+    let mut distinct: Vec<(String, String)> = Vec::new();
+    for (g, v, _b) in &establishing {
+        if !distinct.iter().any(|(dg, dv)| dg == g && dv == v) {
+            distinct.push((g.clone(), v.clone()));
+        }
+    }
+    // Local declarations with type-correct defaults.
+    let decls: Vec<String> = locals_order
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let (pg, pv, pos) = &provider[name];
+            let vi = variants.input_variant(pg, pv).expect("provider resolves");
+            let ty = c_type(&vi.fields[*pos].1).unwrap_or_else(|_| "uint8_t".into());
+            format!(
+                "{ty} {} = {};",
+                local_names[i],
+                default_c_val(module, &vi.fields[*pos].1)
+            )
+        })
+        .collect();
+    let flag_decls: Vec<String> = flag_names.iter().map(|f| format!("int {f} = 0;")).collect();
+    // Capture switch arms: one per distinct variant.
+    let mut arms = Vec::new();
+    for (g, v) in &distinct {
+        let vi = variants
+            .input_variant(g, v)
+            .ok_or_else(|| format!("unresolvable input variant {g}.{v}"))?;
+        let pl = format!("inp->payload.input_{}", vi.unique_name.to_lowercase());
+        // Capture each local this variant provides from its real field.
+        let mut assigns = Vec::new();
+        for (i, name) in locals_order.iter().enumerate() {
+            let (pg, pv, pos) = &provider[name];
+            if pg == g && pv == v {
+                let fname = c_ident(&vi.fields[*pos].0);
+                assigns.push(format!("{} = {}.{};", local_names[i], pl, fname));
+            }
+        }
+        let flags: Vec<String> = establishing
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (ag, av, _))| {
+                if ag == g && av == v {
+                    Some(format!("{} = 1;", flag_names[i]))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        arms.push(format!(
+            "case INPUT_{}: {} {} break;",
+            vi.unique_name.to_uppercase(),
+            assigns.join(" "),
+            flags.join(" ")
+        ));
+    }
+    let capture = format!(
+        "if (s->input) {{ const input_t* inp = s->input; switch (inp->kind) {{ {} default: break; }} }}",
+        arms.join(" ")
+    );
+    // Precompute every output_has atom into a local (C has no statement-
+    // expressions, so the per-output loop cannot live inside the return).
+    let mut out_pats: Vec<&OutputPattern> = Vec::new();
+    collect_output_atoms(sig, &mut out_pats);
+    let oh_decls: Vec<String> = (0..out_pats.len())
+        .map(|i| format!("bool __oh_{i} = false;"))
+        .collect();
+    let mut oh_bodies = Vec::new();
+    for (i, p) in out_pats.iter().enumerate() {
+        // A constraint bind compares against the captured locals; a bind-less
+        // pattern uses the plain match condition. Both loop over s->outputs.
+        let inner = if matches!(p.variant.as_ref(), Some(PatternVariant::Struct { fields, .. }) if fields.iter().any(|f| matches!(f.pattern, PatternExpr::Bind { .. })))
+        {
+            render_output_has_fused_c(variants, p, &ctx_for_locals(&locals_order, &local_names))?
+        } else {
+            output_match_cond_c(variants, p).ok_or("unresolvable output pattern")?
+        };
+        oh_bodies.push(format!(
+            "for (int __i = 0; __i < s->n_outputs; __i++) {{ const output_t* o = &s->outputs[__i]; if ({inner}) {{ __oh_{i} = true; break; }} }}"
+        ));
+    }
+    // Render the boolean structure inline with bound names mapped to locals.
+    let mut env = Env::for_module(module);
+    for name in &locals_order {
+        env.bindings
+            .insert(name.clone(), expr_type_of(module, name, &provider));
+    }
+    let mut ctx = Ctx::default();
+    for v in &module.vars {
+        ctx.names
+            .insert(v.name.clone(), format!("s->vars.{}", c_ident(&v.name)));
+    }
+    ctx.state_variants = module
+        .enums
+        .iter()
+        .find(|e| e.name == "State")
+        .map(|e| e.variants.iter().cloned().collect())
+        .unwrap_or_default();
+    ctx.names.insert("state".into(), "s->to_state".into());
+    for (name, local) in locals_order.iter().zip(local_names.iter()) {
+        ctx.names.insert(name.clone(), local.clone());
+    }
+    let mut fctx = FusedCCtx {
+        atom_idx: 0,
+        out_idx: 0,
+        flag_names: flag_names.clone(),
+    };
+    let body = render_fused_node_c(module, variants, sig, &env, &ctx, &mut fctx)?;
+    Ok(format!(
+        "static bool {prefix}_check(const rfs_sample_t* s) {{\n    {}{}{}\n    {}\n    {}\n    return {body};\n}}\n",
+        decls.join(" "),
+        flag_decls.join(" "),
+        oh_decls.join(" "),
+        capture,
+        oh_bodies.join(" ")
+    ))
+}
+
+/// A Ctx carrying only the bound-name -> local mappings (for output_has
+/// constraint rendering before the main ctx is built).
+fn ctx_for_locals(locals_order: &[String], local_names: &[String]) -> Ctx {
+    let mut ctx = Ctx::default();
+    for (name, local) in locals_order.iter().zip(local_names.iter()) {
+        ctx.names.insert(name.clone(), local.clone());
+    }
+    ctx
+}
+
+/// Collect the output_has atoms of a signal in tree order (matching
+/// render_fused_node_c's traversal so the __oh_<i> indices align).
+fn collect_output_atoms<'a>(sig: &'a SignalExpr, out: &mut Vec<&'a OutputPattern>) {
+    match sig {
+        SignalExpr::Atom(SignalAtom::OutputHas(p)) => out.push(p),
+        SignalExpr::Atom(_) => {}
+        SignalExpr::Not(i) => collect_output_atoms(i, out),
+        SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
+            collect_output_atoms(l, out);
+            collect_output_atoms(r, out);
+        }
+    }
+}
+
+/// The RFS type of a bound name (from its providing field), for Env typing.
+fn expr_type_of(
+    module: &Module,
+    name: &str,
+    provider: &std::collections::HashMap<String, (String, String, usize)>,
+) -> crate::lang::validator::ExprType {
+    let (g, v, pos) = &provider[name];
+    // Re-locate the declared field type through the module's events.
+    if let Some(group) = module.events.iter().find(|gr| gr.name == *g) {
+        for cv in &group.variants {
+            if let ConstructorVariant::Struct { name: vn, fields } = cv {
+                if vn == v && *pos < fields.len() {
+                    return crate::lang::validator::type_to_expr_type(&fields[*pos].ty);
+                }
+            }
+        }
+    }
+    // Fallback: bit<8> (the common case); the validator already type-checked.
+    crate::lang::validator::ExprType::Bit(8)
+}
+
+/// A field's neutral C default for a fused-capture preamble (never read when the
+/// providing variant did not match - it only types the declaration).
+fn default_c_val(module: &Module, ty: &Type) -> String {
+    match ty {
+        Type::Bool => "false".to_string(),
+        Type::Bit { .. } => "0".to_string(),
+        Type::Enum { name } => module
+            .enums
+            .iter()
+            .find(|e| e.name.as_str() == name.as_str())
+            .and_then(|e| e.variants.first())
+            .map(|v| {
+                format!(
+                    "{}_{}",
+                    c_ident(name).to_uppercase(),
+                    c_ident(v).to_uppercase()
+                )
+            })
+            .unwrap_or_else(|| "0".to_string()),
+    }
+}
+
+/// The fused-C rendering context: a running atom index so each establishing
+/// `input_is` renders its own matched flag (tree order matches collect_establishing).
+struct FusedCCtx {
+    atom_idx: usize,
+    out_idx: usize,
+    flag_names: Vec<String>,
+}
+
+/// Render one node of a bind-bearing signal inline in C, with bound names mapped
+/// to their captured locals via `ctx.names`.
+fn render_fused_node_c(
+    module: &Module,
+    variants: &FsmVariants,
+    sig: &SignalExpr,
+    env: &Env,
+    ctx: &Ctx,
+    fctx: &mut FusedCCtx,
+) -> Result<String, String> {
+    match sig {
+        SignalExpr::Atom(SignalAtom::True) => Ok("(true)".into()),
+        SignalExpr::Atom(SignalAtom::VarExpr(expr)) => {
+            gen_expr_c(expr, env, ctx, module).map(|e| format!("({e})"))
+        }
+        SignalExpr::Atom(SignalAtom::InputIs(p)) => {
+            let has_binds = matches!(&p.variant, Some(PatternVariant::Struct { fields, .. }) if fields.iter().any(|f| matches!(f.pattern, PatternExpr::Bind { .. })));
+            if !has_binds {
+                // Bind-less atom: inline the plain match condition over inp.
+                let cond = input_match_cond_c(variants, p).ok_or("unresolvable input pattern")?;
+                return Ok(format!("(s->input && ({cond}))"));
+            }
+            let flag = fctx.flag_names[fctx.atom_idx].clone();
+            fctx.atom_idx += 1;
+            // The establishing atom is its matched flag AND its literal constraints
+            // on the captured locals.
+            let mut conjs = vec![format!("({flag})")];
+            if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                for pf in fields {
+                    match &pf.pattern {
+                        PatternExpr::Int { value } => {
+                            if let Some(name) = &pf.name {
+                                let local = ctx.names.get(name).cloned().ok_or("missing local")?;
+                                conjs.push(format!("({local} == {})", int_c_literal(*value, None)));
+                            }
+                        }
+                        PatternExpr::Bool { value } => {
+                            if let Some(name) = &pf.name {
+                                let local = ctx.names.get(name).cloned().ok_or("missing local")?;
+                                conjs.push(format!(
+                                    "({local} == {})",
+                                    if *value { "true" } else { "false" }
+                                ));
+                            }
+                        }
+                        PatternExpr::EnumVariant { path } => {
+                            if let Some(name) = &pf.name {
+                                let local = ctx.names.get(name).cloned().ok_or("missing local")?;
+                                let base = c_ident(&path[0]);
+                                let rest = path[1..]
+                                    .iter()
+                                    .map(|x| c_ident(x).to_uppercase())
+                                    .collect::<Vec<_>>()
+                                    .join("_");
+                                conjs.push(format!(
+                                    "({local} == {}_{})",
+                                    base.to_uppercase(),
+                                    rest
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(conjs.join(" && "))
+        }
+        SignalExpr::Atom(SignalAtom::OutputHas(_p)) => {
+            // The atom was precomputed into __oh_<out_idx> by the caller (C has
+            // no statement-expressions); just reference the local.
+            let i = fctx.out_idx;
+            fctx.out_idx += 1;
+            Ok(format!("(__oh_{i})"))
+        }
+        SignalExpr::Not(i) => Ok(format!(
+            "(!({}))",
+            render_fused_node_c(module, variants, i, env, ctx, fctx)?
+        )),
+        SignalExpr::And(l, r) => Ok(format!(
+            "({}) && ({})",
+            render_fused_node_c(module, variants, l, env, ctx, fctx)?,
+            render_fused_node_c(module, variants, r, env, ctx, fctx)?
+        )),
+        SignalExpr::Or(l, r) => Ok(format!(
+            "({}) || ({})",
+            render_fused_node_c(module, variants, l, env, ctx, fctx)?,
+            render_fused_node_c(module, variants, r, env, ctx, fctx)?
+        )),
+    }
+}
+
+/// Render an output_has pattern's body inline in C with bound-name constraints as
+/// field equalities against the captured locals (task 5B).
+fn render_output_has_fused_c(
+    variants: &FsmVariants,
+    pattern: &OutputPattern,
+    ctx: &Ctx,
+) -> Result<String, String> {
+    let Some(PatternVariant::Struct { name, fields }) = &pattern.variant else {
+        return Err("fused output_has requires a struct pattern".into());
+    };
+    let v = variants
+        .output_variant(&pattern.group, name)
+        .ok_or("unresolvable output variant")?;
+    if v.fields.len() != fields.len() {
+        return Err("output pattern arity mismatch".into());
+    }
+    let pl = format!("o->payload.output_{}", v.unique_name.to_lowercase());
+    let mut guards = vec![format!(
+        "o->kind == OUTPUT_{}",
+        v.unique_name.to_uppercase()
+    )];
+    for (i, pf) in fields.iter().enumerate() {
+        let fname = c_ident(&v.fields[i].0);
+        match &pf.pattern {
+            PatternExpr::Int { value } => guards.push(format!(
+                "{}.{} == {}",
+                pl,
+                fname,
+                int_c_literal(*value, None)
+            )),
+            PatternExpr::Bool { value } => guards.push(format!(
+                "{}.{} == {}",
+                pl,
+                fname,
+                if *value { "true" } else { "false" }
+            )),
+            PatternExpr::EnumVariant { path } => {
+                let base = c_ident(&path[0]);
+                let rest = path[1..]
+                    .iter()
+                    .map(|x| c_ident(x).to_uppercase())
+                    .collect::<Vec<_>>()
+                    .join("_");
+                guards.push(format!(
+                    "{}.{} == {}_{}",
+                    pl,
+                    fname,
+                    base.to_uppercase(),
+                    rest
+                ));
+            }
+            // Task 5B: a bound-name constraint - the field equals the captured local.
+            PatternExpr::Bind { name } => {
+                let local = ctx.names.get(name).cloned().ok_or("missing local")?;
+                guards.push(format!("{}.{} == {}", pl, fname, local));
+            }
+            _ => {}
+        }
+    }
+    Ok(guards.join(" && "))
 }
 
 /// Helper: does the sample input match this pattern? (`NULL` input - sample 0
@@ -1177,6 +1575,9 @@ impl<'a> Gen<'a> {
         let mut inits: Vec<String> = Vec::new();
         let mut sigs: Vec<String> = Vec::new();
         let mut blocks: Vec<String> = Vec::new();
+        // Task 5B: fused check functions for bind-bearing node signals (C has
+        // no statement expressions, so the capture preamble cannot be inlined).
+        let mut fused_fns: Vec<String> = Vec::new();
         let mut next_id = 0usize;
         self.render_node(
             &plan.root,
@@ -1188,6 +1589,7 @@ impl<'a> Gen<'a> {
             &m,
             &input_pats,
             &output_pats,
+            &mut fused_fns,
         )?;
 
         let kind = if plan.is_assumption {
@@ -1198,6 +1600,9 @@ impl<'a> Gen<'a> {
         // Static sample helpers (source). Accumulated first, exactly as in the
         // legacy single file.
         let mut helpers = String::new();
+        for f in &fused_fns {
+            helpers.push_str(f);
+        }
         for (i, p) in input_pats.iter().enumerate() {
             match self.input_is_sample_helper_c(&m, i, p) {
                 Some(h) => helpers.push_str(&h),
@@ -1251,6 +1656,31 @@ impl<'a> Gen<'a> {
         Ok((code, struct_part, fns))
     }
 
+    /// Task 5B: if `sig` carries an establishing `input_is` bind, emit its
+    /// fused check function as `mon_{m}_n{id}{tag}_check` and return the call
+    /// expression; otherwise None (the plain gen_signal_c path applies). The
+    /// tag disambiguates a node's two signals (trigger/body, antecedent/
+    /// consequent) when BOTH carry binds.
+    fn fused_sig_expr_c(
+        &self,
+        sig: &SignalExpr,
+        m: &str,
+        id: usize,
+        tag: &str,
+        fused_fns: &mut Vec<String>,
+    ) -> Option<Result<String, String>> {
+        if !crate::codegen::monitor::needs_fused_rendering(sig) {
+            return None;
+        }
+        let prefix = format!("mon_{m}_n{id}{tag}");
+        Some(
+            render_fused_check_c(self.module, &self.variants, sig, &prefix).map(|f| {
+                fused_fns.push(f);
+                format!("{prefix}_check(s)")
+            }),
+        )
+    }
+
     fn render_node(
         &self,
         node: &MonNode,
@@ -1262,12 +1692,16 @@ impl<'a> Gen<'a> {
         m: &str,
         input_pats: &[&EventPattern],
         output_pats: &[&OutputPattern],
+        fused_fns: &mut Vec<String>,
     ) -> Result<(), String> {
         let id = *next_id;
         *next_id += 1;
         match node {
             MonNode::RangeCheck { expr, range } => {
-                let sig_expr = self.gen_signal_c(expr, m, input_pats, output_pats)?;
+                let sig_expr = match self.fused_sig_expr_c(expr, m, id, "", fused_fns) {
+                    Some(r) => r?,
+                    None => self.gen_signal_c(expr, m, input_pats, output_pats)?,
+                };
                 sigs.push(sig_expr.clone());
                 fields.push(format!("    bool n{id}_failed;"));
                 fields.push(format!("    int n{id}_trigger_step;"));
@@ -1288,9 +1722,15 @@ impl<'a> Gen<'a> {
                 body,
                 range,
             } => {
-                let tsig_expr = self.gen_signal_c(trigger, m, input_pats, output_pats)?;
+                let tsig_expr = match self.fused_sig_expr_c(trigger, m, id, "t", fused_fns) {
+                    Some(r) => r?,
+                    None => self.gen_signal_c(trigger, m, input_pats, output_pats)?,
+                };
                 sigs.push(tsig_expr.clone());
-                let bsig_expr = self.gen_signal_c(body, m, input_pats, output_pats)?;
+                let bsig_expr = match self.fused_sig_expr_c(body, m, id, "b", fused_fns) {
+                    Some(r) => r?,
+                    None => self.gen_signal_c(body, m, input_pats, output_pats)?,
+                };
                 sigs.push(bsig_expr.clone());
                 fields.push(format!("    bool n{id}_failed;"));
                 fields.push(format!("    int n{id}_trigger_step;"));
@@ -1322,9 +1762,15 @@ impl<'a> Gen<'a> {
                 consequent,
                 range,
             } => {
-                let asig_expr = self.gen_signal_c(antecedent, m, input_pats, output_pats)?;
+                let asig_expr = match self.fused_sig_expr_c(antecedent, m, id, "a", fused_fns) {
+                    Some(r) => r?,
+                    None => self.gen_signal_c(antecedent, m, input_pats, output_pats)?,
+                };
                 sigs.push(asig_expr.clone());
-                let csig_expr = self.gen_signal_c(consequent, m, input_pats, output_pats)?;
+                let csig_expr = match self.fused_sig_expr_c(consequent, m, id, "c", fused_fns) {
+                    Some(r) => r?,
+                    None => self.gen_signal_c(consequent, m, input_pats, output_pats)?,
+                };
                 sigs.push(csig_expr.clone());
                 fields.push(format!("    bool n{id}_failed;"));
                 fields.push(format!("    int n{id}_trigger_step;"));
@@ -1355,6 +1801,7 @@ impl<'a> Gen<'a> {
                         m,
                         input_pats,
                         output_pats,
+                        fused_fns,
                     )?;
                 }
                 fields.push(format!("    bool n{id}_failed;"));
@@ -2153,6 +2600,18 @@ pub(crate) fn render_liv_sample_evaluator_c(
     let mut warnings = Vec::new();
     let gen = Gen::new(module, &options, PropertyMonitorMode::Off, &mut warnings)
         .map_err(|e| e.join("; "))?;
+    // Task 5B: a bind-bearing signal renders as ONE fused check function (the
+    // captured locals are shared across the boolean structure); the per-pattern
+    // helper path below cannot see the captures. A thin int wrapper keeps the
+    // caller's `{name}(s)` contract.
+    {
+        if crate::codegen::monitor::needs_fused_rendering(&signal) {
+            let fused = render_fused_check_c(module, &gen.variants, &signal, name)?;
+            return Ok(format!(
+                "{fused}\nstatic int {name}(const rfs_sample_t* s) {{ return {name}_check(s); }}\n"
+            ));
+        }
+    }
     let (input_pats, output_pats) = collect_liv_signal_patterns(&signal);
     let mut out = String::new();
     for (i, p) in input_pats.iter().enumerate() {

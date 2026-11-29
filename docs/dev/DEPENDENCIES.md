@@ -513,10 +513,12 @@ variables, impossible guards) via `contradictory_equalities`,
 Typing resolves paths against the `src/lang/validator.rs::Env` environment
 (`resolve_path`), combines operand types in `binary_type` (which dispatches
 to `bit_op_type` for the bit-level operators), and converts IR types via
-`type_to_expr_type`. `type_formula` delegates pattern-group checks to
-`check_pattern_group` / `check_output_pattern_group` - both are documented
-no-ops (task 3F): formula patterns introduce no usable bindings, a named field
-is a labeled wildcard that constrains nothing. `src/lang/validator.rs::is_safety_formula`
+`type_to_expr_type`. `type_formula` delegates to the evaluation-order-dominance walk
+(`type_formula_dom`, task 5B), which in turn delegates pattern-group checks to
+`check_pattern_group` / `check_output_pattern_group`: a named `input_is` field
+binds (name not yet in scope) or constrains (already bound - type identity by
+name); a named `output_has` field constrains an already-bound name (an unbound
+one is an error naming task 8B). `src/lang/validator.rs::is_safety_formula`
 is a public utility with no internal callers (used by tests and external
 tooling).
 

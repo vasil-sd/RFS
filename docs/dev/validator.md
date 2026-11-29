@@ -202,17 +202,22 @@ conversion rules (task 3L):
   otherwise arith_bit_type; bitwise xor: arith_bit_type only.
 
 **Formula typing.** `src/lang/validator.rs::type_formula` requires every formula
-to be boolean: a bare expression must type-check as bool; `input_is` /
-`output_has` delegate to `src/lang/validator.rs::check_pattern_group` /
-`src/lang/validator.rs::check_output_pattern_group` - both are documented no-ops
-(task 3F, audit row V17): formula patterns introduce no usable bindings - a
-named struct field is a LABELED WILDCARD that constrains nothing (both MC
-backends render a `Bind` pattern field as a no-constraint match), unlike
-transition-pattern binds which DO feed guards; only group/variant plausibility
-is checked; every temporal
-operator (not/next/always/bounded_always/bounded_eventually/eventually and
-the binary and/or/implies/until) recurses into its operands. The public
-utility `src/lang/validator.rs::is_safety_formula` classifies formulas for model-
+to be boolean and runs the evaluation-order-dominance walk (task 5B): a bare
+expression must type-check as bool with currently-bound names populated;
+`input_is` / `output_has` delegate to
+`src/lang/validator.rs::check_pattern_group` /
+`src/lang/validator.rs::check_output_pattern_group` - a named `input_is` field
+BINDS its payload value when the name is not yet in scope and CONSTRAINS it
+(type identity by name) when it is; a named `output_has` field constrains an
+already-bound name (an unbound one is an error naming task 8B). A bound name is
+in scope at a position iff every left-to-right short-circuit path reaching it
+has already matched the binding atom - the walk extends scope through And/Implies
+antecedents and resets across Or/Not/temporal boundaries; a use under a temporal
+operator that does not also dominate the establishing atom is rejected by the V1
+co-evaluation gate (the diagnostic names task 8B). Every temporal operator
+(not/next/always/bounded_always/bounded_eventually/eventually and the binary
+and/or/implies/until) recurses into its operands. The public utility
+`src/lang/validator.rs::is_safety_formula` classifies formulas for model-
 checking planning: anything containing `bounded_eventually`, `eventually`,
 or `until` is NOT a safety formula (D-P4-8); it has no internal callers in
 the validator - MC planning and tests consume it.

@@ -54,6 +54,7 @@
 //! label and that the tool exits 0. If the variable is unset/empty or the
 //! path does not exist, the hook skips silently.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -306,7 +307,7 @@ impl<'a> Ctx<'a> {
     }
 }
 
-fn eval_expr(ctx: &Ctx, e: &rfs::Expr, s: &PslSample) -> Val {
+fn eval_expr(ctx: &Ctx, e: &rfs::Expr, s: &PslSample, binds: &HashMap<String, Val>) -> Val {
     use rfs::Expr::*;
     match e {
         Int { value } => Val::Bit {
@@ -316,6 +317,10 @@ fn eval_expr(ctx: &Ctx, e: &rfs::Expr, s: &PslSample) -> Val {
         Bool { value } => Val::Bool(*value),
         Path { path } => {
             let name = &path[0];
+            // Task 5B: a bound name resolves to its captured payload value.
+            if let Some(v) = binds.get(name) {
+                return v.clone();
+            }
             if name == "state" {
                 Val::Enum {
                     enum_name: "State".into(),
@@ -338,7 +343,7 @@ fn eval_expr(ctx: &Ctx, e: &rfs::Expr, s: &PslSample) -> Val {
             }
         }
         // Explicit conversion cast (task 3L): evaluate the operand, mask to width.
-        Cast { width, expr } => match eval_expr(ctx, expr, s) {
+        Cast { width, expr } => match eval_expr(ctx, expr, s, binds) {
             Val::Bit { value, .. } => Val::Bit {
                 width: *width,
                 value: value & Ctx::mask(*width),
@@ -346,7 +351,7 @@ fn eval_expr(ctx: &Ctx, e: &rfs::Expr, s: &PslSample) -> Val {
             other => other,
         },
         Unary { op, expr } => {
-            let v = eval_expr(ctx, expr, s);
+            let v = eval_expr(ctx, expr, s, binds);
             match (*op, &v) {
                 (rfs::UnaryOp::Not, Val::Bool(b)) => Val::Bool(!b),
                 (rfs::UnaryOp::BitNot, Val::Bit { width, value }) => Val::Bit {
@@ -362,8 +367,8 @@ fn eval_expr(ctx: &Ctx, e: &rfs::Expr, s: &PslSample) -> Val {
             }
         }
         Binary { op, left, right } => {
-            let l = eval_expr(ctx, left, s);
-            let r = eval_expr(ctx, right, s);
+            let l = eval_expr(ctx, left, s, binds);
+            let r = eval_expr(ctx, right, s, binds);
             binop(ctx, *op, l, r)
         }
     }
@@ -542,11 +547,16 @@ fn is_signal(f: &rfs::Formula) -> bool {
     }
 }
 
-fn sig_formula(ctx: &Ctx, f: &rfs::Formula, s: &PslSample) -> bool {
+fn sig_formula(
+    ctx: &Ctx,
+    f: &rfs::Formula,
+    s: &PslSample,
+    binds: &mut HashMap<String, Val>,
+) -> bool {
     use rfs::Formula::*;
     match f {
-        Expr { expr } => matches!(eval_expr(ctx, expr, s), Val::Bool(true)),
-        InputIs { pattern } => pattern_matches_input(ctx, pattern, s),
+        Expr { expr } => matches!(eval_expr(ctx, expr, s, binds), Val::Bool(true)),
+        InputIs { pattern } => pattern_matches_input(ctx, pattern, s, binds),
         OutputHas { pattern } => s.outputs.iter().any(|(n, f)| {
             match_pattern(
                 ctx,
@@ -555,17 +565,28 @@ fn sig_formula(ctx: &Ctx, f: &rfs::Formula, s: &PslSample) -> bool {
                 &pattern.variant,
                 n,
                 f,
+                binds,
+                false,
             )
         }),
-        Not { inner } => !sig_formula(ctx, inner, s),
-        And { left, right } => sig_formula(ctx, left, s) && sig_formula(ctx, right, s),
-        Or { left, right } => sig_formula(ctx, left, s) || sig_formula(ctx, right, s),
-        Implies { left, right } => !sig_formula(ctx, left, s) || sig_formula(ctx, right, s),
+        Not { inner } => !sig_formula(ctx, inner, s, binds),
+        And { left, right } => {
+            sig_formula(ctx, left, s, binds) && sig_formula(ctx, right, s, binds)
+        }
+        Or { left, right } => sig_formula(ctx, left, s, binds) || sig_formula(ctx, right, s, binds),
+        Implies { left, right } => {
+            !sig_formula(ctx, left, s, binds) || sig_formula(ctx, right, s, binds)
+        }
         _ => panic!("temporal operator in signal position: {f:?}"),
     }
 }
 
-fn pattern_matches_input(ctx: &Ctx, pat: &rfs::EventPattern, s: &PslSample) -> bool {
+fn pattern_matches_input(
+    ctx: &Ctx,
+    pat: &rfs::EventPattern,
+    s: &PslSample,
+    binds: &mut HashMap<String, Val>,
+) -> bool {
     let Some((name, fields)) = &s.input else {
         return false;
     };
@@ -576,6 +597,8 @@ fn pattern_matches_input(ctx: &Ctx, pat: &rfs::EventPattern, s: &PslSample) -> b
         &pat.variant,
         name,
         fields,
+        binds,
+        true,
     )
 }
 
@@ -586,6 +609,8 @@ fn match_pattern(
     variant: &Option<rfs::PatternVariant>,
     name: &str,
     fields: &[u64],
+    binds: &mut HashMap<String, Val>,
+    capture: bool,
 ) -> bool {
     let Some(fv) = flat.iter().find(|v| v.name == name && v.group == group) else {
         return false;
@@ -605,7 +630,50 @@ fn match_pattern(
         {
             for (i, f) in pf.iter().enumerate() {
                 match &f.pattern {
-                    rfs::PatternExpr::Wildcard | rfs::PatternExpr::Bind { .. } => {}
+                    rfs::PatternExpr::Wildcard => {}
+                    // Task 5B: input binds CAPTURE the field value; output
+                    // binds CONSTRAIN it against the captured value.
+                    rfs::PatternExpr::Bind { name: bname } => {
+                        let (Some((_fname, field_ty)), Some(fval)) =
+                            (fv.fields.get(i), fields.get(i))
+                        else {
+                            return false;
+                        };
+                        if capture {
+                            binds.insert(
+                                bname.clone(),
+                                match field_ty {
+                                    rfs::Type::Bool => Val::Bool(*fval != 0),
+                                    rfs::Type::Bit { width } => Val::Bit {
+                                        width: *width,
+                                        value: fval & Ctx::mask(*width),
+                                    },
+                                    rfs::Type::Enum { name: en } => Val::Enum {
+                                        enum_name: en.clone(),
+                                        variant: *fval as usize,
+                                    },
+                                },
+                            );
+                        } else {
+                            let ok = match binds.get(bname) {
+                                Some(Val::Bool(b)) => {
+                                    rfs::Type::Bool == *field_ty && *fval == *b as u64
+                                }
+                                Some(Val::Bit { width, value }) => {
+                                    matches!(field_ty, rfs::Type::Bit { .. })
+                                        && *value & Ctx::mask(*width) == fval & Ctx::mask(*width)
+                                }
+                                Some(Val::Enum { variant, .. }) => {
+                                    matches!(field_ty, rfs::Type::Enum { .. })
+                                        && *fval == *variant as u64
+                                }
+                                _ => false,
+                            };
+                            if !ok {
+                                return false;
+                            }
+                        }
+                    }
                     rfs::PatternExpr::Int { value } => {
                         if fields.get(i).copied() != Some(*value) {
                             return false;
@@ -695,8 +763,13 @@ fn scan_anchors(ctx: &Ctx, i: usize, end: usize, body: &rfs::Formula) -> Option<
 fn confirm_body_at_anchor(ctx: &Ctx, body: &rfs::Formula, anchor: usize) -> Option<(usize, i64)> {
     use rfs::Formula::*;
     if is_signal(body) {
+        // Task 5B: a fresh bind map per sample (V1 bindings never persist
+        // across samples).
         (anchor..ctx.n())
-            .find(|&j| !sig_formula(ctx, body, &ctx.samples[j]))
+            .find(|&j| {
+                let mut b = HashMap::new();
+                !sig_formula(ctx, body, &ctx.samples[j], &mut b)
+            })
             .map(|j| (j, -1))
     } else {
         match body {
@@ -721,8 +794,15 @@ fn confirm_implied(
             let start = anchor.saturating_add(1).max(1);
             (start..ctx.n())
                 .find(|&s| {
-                    sig_formula(ctx, left, &ctx.samples[s - 1])
-                        && !sig_formula(ctx, inner, &ctx.samples[s])
+                    // Each sample evaluates with its own bind map (the
+                    // antecedent at s-1 and the consequent at s are separate
+                    // samples - V1 co-evaluation).
+                    let mut b1 = HashMap::new();
+                    if !sig_formula(ctx, left, &ctx.samples[s - 1], &mut b1) {
+                        return false;
+                    }
+                    let mut b2 = HashMap::new();
+                    !sig_formula(ctx, inner, &ctx.samples[s], &mut b2)
                 })
                 .map(|s| (s, -1))
         }
@@ -746,13 +826,17 @@ fn scan_obligation(
     let n = ctx.n();
     let mut j = anchor;
     while j < n {
-        if sig_formula(ctx, trigger, &ctx.samples[j]) {
+        let mut tb = HashMap::new();
+        if sig_formula(ctx, trigger, &ctx.samples[j], &mut tb) {
             let d = if bound == 0 {
                 j
             } else {
                 (j + bound as usize - 1).min(n - 1)
             };
-            match (j..=d).find(|&k| sig_formula(ctx, body, &ctx.samples[k])) {
+            match (j..=d).find(|&k| {
+                let mut b = HashMap::new();
+                sig_formula(ctx, body, &ctx.samples[k], &mut b)
+            }) {
                 Some(k) => j = k + 1,
                 None => return Some((d, j as i64)),
             }
@@ -781,7 +865,10 @@ fn one_shot_obligation(
     } else {
         (anchor + bound as usize - 1).min(n - 1)
     };
-    match (anchor..=d).find(|&k| sig_formula(ctx, body, &ctx.samples[k])) {
+    match (anchor..=d).find(|&k| {
+        let mut b = HashMap::new();
+        sig_formula(ctx, body, &ctx.samples[k], &mut b)
+    }) {
         Some(_) => None,
         None => Some((d, anchor as i64)),
     }

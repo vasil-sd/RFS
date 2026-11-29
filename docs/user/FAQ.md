@@ -27,7 +27,9 @@ so it doesn't try. For each event variant, each payload field is either
       field without using it does NOT reference it), or
   (b) an `input_is` pattern with CONSTRAINING field patterns (integer/boolean
       literals or enum-variant matches) anywhere in any property or assumption,
-      including under temporal operators. Wildcards and binds constrain nothing.
+      including under temporal operators. Wildcards constrain nothing; a bind
+      whose name is used in an expression or an `output_has` constraint makes
+      its field concrete (task 5B).
 - An ABSTRACTED field is collapsed to a single REPRESENTATIVE value:
   `bool` -> `false`, `bit<N>` -> `0`, enum -> the FIRST declared variant.
 

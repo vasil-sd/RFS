@@ -852,59 +852,273 @@ pub fn is_safety_formula(f: &Formula) -> bool {
     }
 }
 
+/// A formula-pattern binding established by an `input_is` atom (task 5B): the
+/// bound name's type (for type-identity-by-name) and the group of the
+/// establishing atom (for the degenerate same-name-different-group warning).
+#[derive(Debug, Clone)]
+struct BoundInfo {
+    ty: ExprType,
+    group: String,
+}
+
 pub fn type_formula(
     f: &Formula,
     module: &Module,
     env: &Env,
     warns: &mut Vec<String>,
 ) -> Result<(), String> {
+    // Task 5B: formula `input_is` patterns bind named fields (V1 same-sample
+    // scope, evaluation-order dominance). The walk starts with no bindings in
+    // scope; each dominating `input_is` extends the set for the positions to its
+    // right. `output_has` constrains already-bound names only.
+    let mut bound: HashMap<String, BoundInfo> = HashMap::new();
+    type_formula_dom(f, module, env, &mut bound, warns)
+}
+
+/// The evaluation-order-dominance walk (task 5B). A bound name is in scope at a
+/// position iff every left-to-right short-circuit path reaching it has already
+/// matched the binding atom. `bound` carries the names established by atoms that
+/// dominate the current position; it is extended as the walk proceeds left to
+/// right through `And`/`Implies` antecedents, and reset across `Or`/`Not`/temporal
+/// boundaries where a bind cannot reach.
+fn type_formula_dom(
+    f: &Formula,
+    module: &Module,
+    env: &Env,
+    bound: &mut HashMap<String, BoundInfo>,
+    warns: &mut Vec<String>,
+) -> Result<(), String> {
     match f {
         Formula::Expr { expr } => {
-            let ty = type_expr(expr, env, warns)?;
+            // Type the expression with the currently-bound names populated so
+            // `resolve_path` finds them (type identity is enforced at the bind /
+            // constraint sites, not here).
+            let mut env2 = env.clone();
+            for (name, info) in bound.iter() {
+                env2.bindings.insert(name.clone(), info.ty.clone());
+            }
+            let ty = type_expr(expr, &env2, warns)?;
             ty.must_bool("formula expression")?;
             Ok(())
         }
-        Formula::InputIs { pattern } => check_pattern_group(pattern, module, env),
-        Formula::OutputHas { pattern } => check_output_pattern_group(pattern, module, env),
-        // `eventually (p)` produces a boolean formula; its body must
-        // type-check as boolean like any other temporal body.
-        Formula::Not { inner }
-        | Formula::Next { inner }
+        Formula::InputIs { pattern } => check_pattern_group(pattern, module, bound, warns),
+        Formula::OutputHas { pattern } => check_output_pattern_group(pattern, module, bound, warns),
+        // `Not`: the body is reached only on the same paths as its parent, so the
+        // outer bindings stay in scope inside; but a bind introduced INSIDE the
+        // Not must not escape it (the parent's right side is reached when the Not
+        // result is what it is, independent of any inner capture). Walk a clone.
+        Formula::Not { inner } => {
+            let mut inner_bound = bound.clone();
+            type_formula_dom(inner, module, env, &mut inner_bound, warns)
+        }
+        // `And` / `Implies`: left-to-right. The right side is evaluated only after
+        // the left held (Implies' consequent only when the antecedent matched), so
+        // every bind the left established dominates the right. Walk left (extending
+        // `bound`), then right with the extended set.
+        Formula::And { left, right } | Formula::Implies { left, right } => {
+            type_formula_dom(left, module, env, bound, warns)?;
+            type_formula_dom(right, module, env, bound, warns)
+        }
+        // `Or`: the right side is reached only when the left FAILED (short-circuit),
+        // so a bind in the left never dominates the right. Walk each side with its
+        // own copy of the OUTER bindings; neither side's captures leak to the other.
+        Formula::Or { left, right } => {
+            let mut l_bound = bound.clone();
+            type_formula_dom(left, module, env, &mut l_bound, warns)?;
+            let mut r_bound = bound.clone();
+            type_formula_dom(right, module, env, &mut r_bound, warns)
+        }
+        // Temporal nodes: the V1 co-evaluation gate. A use of a name established
+        // OUTSIDE this node (i.e. in `bound`) inside the body is rejected - the
+        // establishing atom is not co-evaluated with the use (cross-sample binding
+        // is task 8B). Binds introduced inside never escape, and outer binds are not
+        // available inside (they are not co-evaluated), so the body walks a fresh set.
+        Formula::Next { inner }
         | Formula::Always { inner }
         | Formula::BoundedAlways { inner, .. }
-        | Formula::BoundedEventually { inner, .. }
-        | Formula::Eventually { inner } => type_formula(inner, module, env, warns),
-        // `p until q` produces a boolean formula; both operands must
-        // type-check as boolean.
-        Formula::And { left, right }
-        | Formula::Or { left, right }
-        | Formula::Implies { left, right }
-        | Formula::Until { left, right } => {
-            type_formula(left, module, env, warns)?;
-            type_formula(right, module, env, warns)
+        | Formula::Eventually { inner }
+        | Formula::BoundedEventually { inner, .. } => {
+            if let Some(name) = formula_refs_bound(inner, bound) {
+                return Err(format!(
+                    "use of bound name '{name}' inside a temporal operator whose establishing input_is is outside it - cross-sample binding is not supported in this version (Phase 18 task 8B)"
+                ));
+            }
+            let mut inner_bound: HashMap<String, BoundInfo> = HashMap::new();
+            type_formula_dom(inner, module, env, &mut inner_bound, warns)
+        }
+        // `Until`: both operands sit under the temporal node; the gate applies to
+        // each, and neither operand's captures are co-evaluated with the other.
+        Formula::Until { left, right } => {
+            if let Some(name) =
+                formula_refs_bound(left, bound).or_else(|| formula_refs_bound(right, bound))
+            {
+                return Err(format!(
+                    "use of bound name '{name}' inside a temporal operator whose establishing input_is is outside it - cross-sample binding is not supported in this version (Phase 18 task 8B)"
+                ));
+            }
+            let mut l_bound: HashMap<String, BoundInfo> = HashMap::new();
+            type_formula_dom(left, module, env, &mut l_bound, warns)?;
+            let mut r_bound: HashMap<String, BoundInfo> = HashMap::new();
+            type_formula_dom(right, module, env, &mut r_bound, warns)
         }
     }
 }
 
-fn check_pattern_group(pattern: &EventPattern, module: &Module, env: &Env) -> Result<(), String> {
-    // Task 4B / P5: formula input patterns are structurally validated EXACTLY like
-    // transitions (group / variant / arity / unit-struct / literal fit) - closing the
-    // silent-never-matches family (incl. the Group(_) trap) the old no-op left open.
-    // Named fields remain labeled wildcards (task 3F): the structural check passes
-    // `Bind` unconditionally and introduces no binding, so a named field still
-    // constrains nothing and is not referenceable in a formula.
-    let _ = env;
-    validate_pattern_structure(&module.events, "event", &pattern.group, &pattern.variant)
+/// True (returning the name) iff the formula subtree contains an expression use of
+/// a name in `bound` - the V1 co-evaluation gate's detection (task 5B). Only
+/// single-segment path uses count (a bind is referenced as a bare identifier).
+fn formula_refs_bound(f: &Formula, bound: &HashMap<String, BoundInfo>) -> Option<String> {
+    match f {
+        Formula::Expr { expr } => {
+            let mut names = HashSet::new();
+            collect_names(expr, &mut names);
+            names.iter().find(|n| bound.contains_key(*n)).cloned()
+        }
+        Formula::Not { inner } => formula_refs_bound(inner, bound),
+        Formula::And { left, right }
+        | Formula::Or { left, right }
+        | Formula::Implies { left, right } => {
+            formula_refs_bound(left, bound).or_else(|| formula_refs_bound(right, bound))
+        }
+        Formula::Next { inner }
+        | Formula::Always { inner }
+        | Formula::BoundedAlways { inner, .. }
+        | Formula::Eventually { inner }
+        | Formula::BoundedEventually { inner, .. } => formula_refs_bound(inner, bound),
+        Formula::Until { left, right } => {
+            formula_refs_bound(left, bound).or_else(|| formula_refs_bound(right, bound))
+        }
+        // Atoms introduce bindings but do not USE a name as an expression path.
+        Formula::InputIs { .. } | Formula::OutputHas { .. } => None,
+    }
 }
 
+/// Task 5B: an `input_is` pattern's named fields BIND (name not yet in scope) or
+/// CONSTRAIN (name already bound - type identity by name). Structural validation
+/// (task 4B / P5) runs first and is unchanged.
+fn check_pattern_group(
+    pattern: &EventPattern,
+    module: &Module,
+    bound: &mut HashMap<String, BoundInfo>,
+    warns: &mut Vec<String>,
+) -> Result<(), String> {
+    validate_pattern_structure(&module.events, "event", &pattern.group, &pattern.variant)?;
+    let Some(PatternVariant::Struct {
+        fields: pfields, ..
+    }) = &pattern.variant
+    else {
+        return Ok(()); // bare group / unit variant: no named fields
+    };
+    let vname = pattern_variant_name(pattern.variant.as_ref().expect("struct pattern")).to_string();
+    let group = module
+        .events
+        .iter()
+        .find(|g| g.name == pattern.group)
+        .expect("structural pass proved the group exists");
+    let decl = group
+        .variants
+        .iter()
+        .find(|v| match v {
+            ConstructorVariant::Unit { name } => name == &vname,
+            ConstructorVariant::Struct { name, .. } => name == &vname,
+        })
+        .expect("structural pass proved the variant exists");
+    let Some(fields) = (match decl {
+        ConstructorVariant::Struct { fields, .. } => Some(fields),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    for (f, pf) in fields.iter().zip(pfields.iter()) {
+        if let PatternExpr::Bind { name } = &pf.pattern {
+            let fty = type_to_expr_type(&f.ty);
+            match bound.get(name) {
+                None => {
+                    bound.insert(
+                        name.clone(),
+                        BoundInfo {
+                            ty: fty,
+                            group: pattern.group.clone(),
+                        },
+                    );
+                }
+                Some(existing) => {
+                    if existing.ty != fty {
+                        return Err(format!(
+                            "bound name '{name}' has type {:?} from input_is group '{}', but this input_is field is {:?} - bound names require identical types (no implicit conversion)",
+                            existing.ty, existing.group, fty
+                        ));
+                    }
+                    if existing.group != pattern.group {
+                        warns.push(format!(
+                            "bound name '{name}' is established by input_is group '{}' and constrained by a different group '{}' - at most one input fires per sample, so this conjunction can never hold",
+                            existing.group, pattern.group
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Task 5B: an `output_has` pattern's named fields CONSTRAIN already-bound names
+/// (type identity by name); a name not bound by an `input_is` is an error naming
+/// task 8B (output capture is deferred). Structural validation runs first.
 fn check_output_pattern_group(
     pattern: &OutputPattern,
     module: &Module,
-    env: &Env,
+    bound: &mut HashMap<String, BoundInfo>,
+    _warns: &mut Vec<String>,
 ) -> Result<(), String> {
-    // Task 4B / P5: the same structural validation for output_has patterns.
-    let _ = env;
-    validate_pattern_structure(&module.outputs, "output", &pattern.group, &pattern.variant)
+    validate_pattern_structure(&module.outputs, "output", &pattern.group, &pattern.variant)?;
+    let Some(PatternVariant::Struct {
+        fields: pfields, ..
+    }) = &pattern.variant
+    else {
+        return Ok(());
+    };
+    let vname = pattern_variant_name(pattern.variant.as_ref().expect("struct pattern")).to_string();
+    let group = module
+        .outputs
+        .iter()
+        .find(|g| g.name == pattern.group)
+        .expect("structural pass proved the group exists");
+    let decl = group
+        .variants
+        .iter()
+        .find(|v| match v {
+            ConstructorVariant::Unit { name } => name == &vname,
+            ConstructorVariant::Struct { name, .. } => name == &vname,
+        })
+        .expect("structural pass proved the variant exists");
+    let Some(fields) = (match decl {
+        ConstructorVariant::Struct { fields, .. } => Some(fields),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    for (f, pf) in fields.iter().zip(pfields.iter()) {
+        if let PatternExpr::Bind { name } = &pf.pattern {
+            let fty = type_to_expr_type(&f.ty);
+            match bound.get(name) {
+                None => {
+                    return Err(format!(
+                        "output_has pattern field '{name}' is not bound by an input_is in this formula - output_has capture is not supported in this version (bind the value with input_is, or see Phase 18 task 8B)"
+                    ));
+                }
+                Some(existing) => {
+                    if existing.ty != fty {
+                        return Err(format!(
+                            "output_has field '{name}' has type {:?} but bound name '{name}' is {:?} - bound names require identical types",
+                            fty, existing.ty
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -914,7 +1128,40 @@ fn check_output_pattern_group(
 // ---------------------------------------------------------------------------
 
 /// Collect all identifier segments referenced by an expression.
-fn collect_names(e: &Expr, out: &mut HashSet<String>) {
+/// Task 5B: the names a formula DEPENDS on: expression path identifiers and
+/// `output_has` pattern bind fields. `input_is` binds establish names - they
+/// are not uses. Shared by the input-abstraction concreteness rules in both MC
+/// engines (exact + SMT-bounded).
+pub(crate) fn collect_formula_used_names(f: &Formula, out: &mut HashSet<String>) {
+    match f {
+        Formula::Expr { expr } => collect_names(expr, out),
+        Formula::OutputHas { pattern } => {
+            if let Some(PatternVariant::Struct { fields, .. }) = &pattern.variant {
+                for pf in fields {
+                    if let PatternExpr::Bind { name } = &pf.pattern {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+        }
+        Formula::InputIs { .. } => {}
+        Formula::Not { inner }
+        | Formula::Next { inner }
+        | Formula::Always { inner }
+        | Formula::BoundedAlways { inner, .. }
+        | Formula::Eventually { inner }
+        | Formula::BoundedEventually { inner, .. } => collect_formula_used_names(inner, out),
+        Formula::And { left, right }
+        | Formula::Or { left, right }
+        | Formula::Implies { left, right }
+        | Formula::Until { left, right } => {
+            collect_formula_used_names(left, out);
+            collect_formula_used_names(right, out);
+        }
+    }
+}
+
+pub(crate) fn collect_names(e: &Expr, out: &mut HashSet<String>) {
     match e {
         Expr::Path { path } => {
             if path.len() == 1 {
@@ -1665,6 +1912,177 @@ mod tests {
                 validate_module(&m)
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Task 5B: evaluation-order-dominance binding of named formula fields.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task5b_valid_dominance_forms_validate() {
+        // Every valid dominance form from the decision record validates:
+        // the flagship same-step correlation, an And chain with a guard conjunct
+        // between bind and use, a guards-first implication, multiple binds each
+        // scoping over the conjuncts to its right, a negated conjunction, and a
+        // temporal operator that dominates both bind and use.
+        let ok = [
+            // flagship: input captures x, output must match with the same x.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O(W(x: bit<8>)) prop p : always (input_is(E(V(x))) && output_has(O(W(x)))) ; }",
+            // And chain: ((bind && guard) && use) - reaching the use requires the bind.
+            "module m { enum State { A, B } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) && state == A && x == 5) ; }",
+            // guards-first implication: consequent evaluated only if the antecedent held.
+            "module m { enum State { A, B } initial A event E(V(x: bit<8>)) prop p : always ((state == A && input_is(E(V(x)))) -> x == 5) ; }",
+            // multiple binds: y captured by conjunct 2, used in conjunct 3.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) event F(W(y: bit<8>)) prop p : always (input_is(E(V(x))) && input_is(F(W(y))) && x == y) ; }",
+            // negated conjunction: the inner use is reached only if the bind matched.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (!(input_is(E(V(x))) && x == 5)) ; }",
+            // temporal dominates both bind and use - same-sample inside the body.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) && x == 5) ; }",
+        ];
+        for src in ok {
+            let m = module_from(src);
+            assert!(
+                validate_module(&m).is_empty(),
+                "valid dominance form must validate: {src} -> {:?}",
+                validate_module(&m)
+            );
+        }
+    }
+
+    #[test]
+    fn task5b_use_before_bind_is_rejected() {
+        // The use is reached before the bind (left-to-right): x is not yet in scope.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (x == 5 && input_is(E(V(x)))) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("unknown identifier 'x'")),
+            "use-before-bind must be rejected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn task5b_bind_or_use_is_rejected() {
+        // The right side of an Or is reached only when the bind FAILED, so the bind
+        // never dominates the use.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) || x == 5) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("unknown identifier 'x'")),
+            "bind || use must be rejected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn task5b_temporal_use_of_outer_bind_names_8b() {
+        // A use of a bind under a temporal node whose establishing atom is OUTSIDE
+        // that node is the V1 co-evaluation gate - rejected, naming task 8B.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : input_is(E(V(x))) -> always (x == 5) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message.contains("Phase 18 task 8B")),
+            "temporal use of an outer bind must name task 8B: {errs:?}"
+        );
+        // A `next` body using the outer bind is likewise rejected.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) -> next (x == 5)) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message.contains("Phase 18 task 8B")),
+            "next-body use of an outer bind must name task 8B: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn task5b_output_has_unbound_name_names_8b() {
+        // An unbound name in an output_has pattern is a capture attempt - rejected,
+        // naming task 8B (output capture is deferred).
+        let m = module_from(
+            "module m { enum State { A } initial A output O(W(x: bit<8>)) prop p : always (output_has(O(W(x)))) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message.contains("Phase 18 task 8B")),
+            "output_has capture must name task 8B: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn task5b_output_has_bound_name_constrains() {
+        // A bound name in an output_has pattern constrains (type identity by name) -
+        // the flagship correlation validates.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O(W(x: bit<8>)) prop p : always (input_is(E(V(x))) && output_has(O(W(x)))) ; }",
+        );
+        assert!(
+            validate_module(&m).is_empty(),
+            "output_has constraint on a bound name must validate: {:?}",
+            validate_module(&m)
+        );
+    }
+
+    #[test]
+    fn task5b_type_identity_by_name_is_enforced() {
+        // A pattern-position constraint with a DIFFERENT type than the bind is an
+        // error (no implicit width adaptation).
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) event F(W(x: bit<4>)) prop p : always (input_is(E(V(x))) && input_is(F(W(x)))) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("bound names require identical types")),
+            "cross-width constraint must be a type-identity error: {errs:?}"
+        );
+        // An expression use of a bound name at a different width is likewise an
+        // error (the task-3L no-implicit-conversion rule applies to binds).
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) var y: bit<4> init 0 prop p : always (input_is(E(V(x))) && y == x) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            !errs.is_empty(),
+            "cross-width expression use of a bind must be rejected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn task5b_degenerate_same_name_different_group_is_a_warning() {
+        // The same name bound by one input_is and constrained by another input_is of a
+        // DIFFERENT group with matching types is a WARNING (the conjunction can never
+        // hold - at most one input fires per sample), not an error.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) event F(W(x: bit<8>)) prop p : always (input_is(E(V(x))) && input_is(F(W(x)))) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.is_empty(),
+            "degenerate same-name conjunction must be a warning, not an error: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn task5b_structural_validation_still_holds() {
+        // 4B's structural validation is intact: a bind must still name a real field -
+        // an unknown variant in a binding input_is is rejected with the transition-side
+        // message, and a fitting literal / wildcard still validate.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(Q(x))) && x == 5) ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("unknown event variant 'Q' in group 'E'")),
+            "a bind must name a real field: {errs:?}"
+        );
     }
 
     // ------------------------------------------------------------------

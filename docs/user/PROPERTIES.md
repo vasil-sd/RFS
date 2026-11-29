@@ -68,8 +68,8 @@ flowchart LR
 | Atom | True at sample s iff |
 |---|---|
 | `<boolean expression>` | the expression is true on s's post-step values (`state`, variables) |
-| `input_is(EventPattern)` | the input consumed at s matches the pattern (false at s=0). Same pattern forms as transition patterns - wildcards and binds constrain nothing |
-| `output_has(OutputPattern)` | AT LEAST ONE output emitted at s matches (false at s=0) |
+| `input_is(EventPattern)` | the input consumed at s matches the pattern (false at s=0). Same pattern forms as transition patterns, but a named field BINDS its payload value into the formula body's scope - evaluation-order dominance: a use is legal only where every left-to-right path reaching it has already matched the binding atom; `_` binds nothing |
+| `output_has(OutputPattern)` | AT LEAST ONE output emitted at s matches (false at s=0). A named field CONSTRAINS an already-bound name (type identity by name); a not-yet-bound name is an error (capture arrives with cross-sample binding, Phase 18 task 8B) |
 
 ```rfs
 prop syn_ack : always (input_is(Recv(Syn)) -> output_has(Send(SynAck))) ;

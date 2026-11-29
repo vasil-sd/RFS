@@ -1,0 +1,1 @@
+module m { enum State { A } initial A event E output O(W(x: bit<8>)) prop p : always (output_has(O(W(x)))) ; }

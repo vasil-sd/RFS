@@ -36,7 +36,8 @@ use crate::codegen::mc_concepts::{
 use crate::lang::ir::Module;
 use crate::mc::plan::McPlan;
 use crate::mc::smt_plan::{
-    build_smt_spec, ceil_log2_pub, se_type, Sb, Se, SeType, Sf, SmtOnError, SmtPropKind, SmtSpec,
+    build_smt_spec, ceil_log2_pub, se_type, Sb, Se, SeType, Sf, SmtOnError, SmtOutConstraint,
+    SmtPropKind, SmtSpec,
 };
 
 /// The outcome of one in-process SMT-bounded run: the exit code mirroring the
@@ -557,7 +558,7 @@ fn input_atom_expr(
 /// statically, literal argument constraints evaluated at step i).
 fn output_atom_expr(
     spec: &SmtSpec,
-    def: &(String, Option<String>, Vec<(usize, u64, bool)>),
+    def: &(String, Option<String>, Vec<SmtOutConstraint>),
     fires: &[Bool],
     i: usize,
     s_vars: &[BV],
@@ -583,20 +584,37 @@ fn output_atom_expr(
                 continue;
             }
             let mut m = Bool::from_bool(true);
-            for (pos, v, _isb) in constraints {
-                match o.args.get(*pos) {
-                    Some(arg) => {
-                        let w = se_type(arg, spec).width();
-                        // classes[0] is a valid field-resolution context: a
-                        // multi-class transition carries no Se::Field nodes
-                        // (bare group patterns have no payload bindings).
-                        let e = bv_of(se_to_z3(arg, spec, &sv, Some(tr.classes[0]), Some(w), true));
-                        m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
-                    }
-                    None => {
-                        m = Bool::from_bool(false);
-                        break;
-                    }
+            for c in constraints {
+                match c {
+                    SmtOutConstraint::Lit { pos, v, .. } => match o.args.get(*pos) {
+                        Some(arg) => {
+                            let w = se_type(arg, spec).width();
+                            // classes[0] is a valid field-resolution context: a
+                            // multi-class transition carries no Se::Field nodes
+                            // (bare group patterns have no payload bindings).
+                            let e =
+                                bv_of(se_to_z3(arg, spec, &sv, Some(tr.classes[0]), Some(w), true));
+                            m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
+                        }
+                        None => {
+                            m = Bool::from_bool(false);
+                            break;
+                        }
+                    },
+                    // Task 5B: the emitted argument must equal the establishing
+                    // input_is's same-step field var (a bound-name constraint).
+                    SmtOutConstraint::InputFieldEq { pos, g_est } => match o.args.get(*pos) {
+                        Some(arg) => {
+                            let w = se_type(arg, spec).width();
+                            let e =
+                                bv_of(se_to_z3(arg, spec, &sv, Some(tr.classes[0]), Some(w), true));
+                            m = b_and(&m, &e.eq(&fld_vars[i][*g_est]));
+                        }
+                        None => {
+                            m = Bool::from_bool(false);
+                            break;
+                        }
+                    },
                 }
             }
             emit_match = b_or(&emit_match, &m);
@@ -653,7 +671,7 @@ fn input_atom_expr_ev(
 fn on_error_emit_match(
     spec: &SmtSpec,
     oe: &SmtOnError,
-    def: &(String, Option<String>, Vec<(usize, u64, bool)>),
+    def: &(String, Option<String>, Vec<SmtOutConstraint>),
     i: usize,
     s_vars: &[BV],
     v_vars: &[Vec<BV>],
@@ -672,17 +690,31 @@ fn on_error_emit_match(
             continue;
         }
         let mut m = Bool::from_bool(true);
-        for (pos, v, _isb) in constraints {
-            match o.args.get(*pos) {
-                Some(arg) => {
-                    let w = se_type(arg, spec).width();
-                    let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true));
-                    m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
-                }
-                None => {
-                    m = Bool::from_bool(false);
-                    break;
-                }
+        for c in constraints {
+            match c {
+                SmtOutConstraint::Lit { pos, v, .. } => match o.args.get(*pos) {
+                    Some(arg) => {
+                        let w = se_type(arg, spec).width();
+                        let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true));
+                        m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
+                    }
+                    None => {
+                        m = Bool::from_bool(false);
+                        break;
+                    }
+                },
+                // Task 5B: bound-name constraint against the same-step input field var.
+                SmtOutConstraint::InputFieldEq { pos, g_est } => match o.args.get(*pos) {
+                    Some(arg) => {
+                        let w = se_type(arg, spec).width();
+                        let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true));
+                        m = b_and(&m, &e.eq(&fld_vars[i][*g_est]));
+                    }
+                    None => {
+                        m = Bool::from_bool(false);
+                        break;
+                    }
+                },
             }
         }
         val = b_or(&val, &m);

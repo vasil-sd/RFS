@@ -108,8 +108,9 @@ top-level `always`, `always[N]`, `eventually` and one-shot
 `next (...)` - the latter two desugared to `always(...)` exactly as exact mode
 anchors them (task 3G) - with bodies using boolean combinations of expressions
 plus `input_is(...)`, `output_has(...)` and `next (...)` - the same matching
-semantics as exact mode (wildcards/bindings constrain nothing, literal field
-arguments compare). Variable initializers may be constant expressions
+semantics as exact mode (a named `input_is` field binds with same-step aliasing,
+a named `output_has` field constrains a bound name, wildcards constrain nothing,
+literal field arguments compare - task 5B). Variable initializers may be constant expressions
 (`init 2 + 3`), folded to the same constant exact mode produces (tasks 3H/3L).
 Section 10 lists what still differs from exact mode and how to close each gap. `next` anchors within one step of the horizon are dropped
 (sound: they can only miss a violation, never create a false FAIL), and a
@@ -479,9 +480,11 @@ exact-mode specs. What it closed and lifted:
   enum-variant input/output patterns all encode as declaration-order indices -
   faithful to exact mode. Large-group wildcards are enabled by default
   (profiling found no formula blowup at the twins' bounds).
-- **V17 LIFTED (task 3F):** named fields in formula `input_is` patterns are
-  legal - a labeled wildcard that constrains nothing, mirroring
-  `output_has`.
+- **V17 LIFTED (task 3F, extended by task 5B):** named fields in formula
+  `input_is` patterns bind their payload value into the formula body's scope
+  (evaluation-order dominance, same-sample); named `output_has` fields
+  constrain already-bound names. Cross-sample use and `output_has` capture
+  arrive with task 8B.
 - **S4 LIFTED (task 3G):** bare boolean and top-level `next` property/assumption
   forms are accepted, desugared to `always(...)` - matching exact mode's
   anchoring of a bare signal at every sample.
@@ -676,7 +679,7 @@ assumptions unroll to O(k*N) constraints.
 | Expensive temporal assumptions | successor pruning | omitted without `--full-assumptions` (warning + `assumptions_omitted=M`) | pass `--full-assumptions` |
 | `on_error` fallback | SEMANTICS 3.6 catch-all | identical encoding, `[on_error]` trace markers (task 3C) | none - unified; adding one also makes D6 witnesses fully executable |
 | Enums / wildcard groups / enum patterns | full support | declaration-order index encoding, faithful (task 3D); large groups default | none - unified |
-| Named fields in formula `input_is` | legal, constrain nothing (task 3F) | identical | none - unified |
+| Named fields in formula `input_is` / `output_has` | bind / constrain bound names, same-step aliasing (task 5B) | identical | none - unified |
 | Bare / top-level `next` property forms | anchored at every sample | desugared to `always(...)` (task 3G) | none - unified |
 | Constant-expression var initializers | folded at init, rule-4 fit check (tasks 3H/3L) | identical fold + fit check | none - unified |
 | Sample-0 input-constraining assumption | rejected, exit 1: "violated at initial configuration" (mc-ref) / constructor panic (generated) | identical pre-solve rejection, byte-identical line (task 3M) | none - unified (task 3M) |

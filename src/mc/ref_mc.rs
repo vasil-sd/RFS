@@ -552,6 +552,11 @@ pub(crate) enum Sig {
     Not(Box<Sig>),
     And(Box<Sig>, Box<Sig>),
     Or(Box<Sig>, Box<Sig>),
+    /// `a -> b` (task 5B): evaluate the antecedent (capturing its binds); if it is
+    /// false the implication holds vacuously, else evaluate the consequent WITH the
+    /// antecedent's captures. A plain `Or(Not(a), b)` would lose those captures (the
+    /// Not clones and discards them), so implication gets its own node.
+    Implies(Box<Sig>, Box<Sig>),
 }
 
 /// One flattened input event instance (variant index + field values).
@@ -602,22 +607,77 @@ impl Sample {
     }
 }
 
-/// Evaluate a signal at one sample.
+/// Evaluate a signal at one sample. Task 5B: formula `input_is` patterns bind
+/// named fields (V1 same-sample scope); the binding environment starts empty for
+/// each top-level signal evaluation and is threaded through the boolean structure
+/// by [`eval_sig_b`] (And extends, Or/Not pass through without retaining captures).
 pub(crate) fn eval_sig(sig: &Sig, s: &Sample, module: &Module) -> Result<bool, String> {
+    let mut binds: HashMap<String, Val> = HashMap::new();
+    let mut bind_types: HashMap<String, Type> = HashMap::new();
+    eval_sig_b(sig, s, module, &mut binds, &mut bind_types)
+}
+
+/// The binding-threading signal evaluation (task 5B). `binds`/`bind_types` carry
+/// the payload values captured by dominating `input_is` atoms at this sample; an
+/// expression use resolves them through [`EvalCtx::binds`]/[`EvalCtx::bind_types`].
+fn eval_sig_b(
+    sig: &Sig,
+    s: &Sample,
+    module: &Module,
+    binds: &mut HashMap<String, Val>,
+    bind_types: &mut HashMap<String, Type>,
+) -> Result<bool, String> {
     match sig {
         Sig::True => Ok(true),
         Sig::Var(e) => {
-            let ctx = s.eval_ctx(module);
+            let mut ctx = s.eval_ctx(module);
+            ctx.binds = binds.clone();
+            ctx.bind_types = bind_types.clone();
             bool_of(&eval_expr(e, &ctx)?)
         }
         Sig::InputIs(p) => match &s.input {
-            Some(inp) => Ok(input_matches(module, p, inp)?),
+            Some(inp) => input_matches_b(module, p, inp, binds, bind_types),
             None => Ok(false), // sample 0: no input consumed
         },
-        Sig::OutputHas(p) => Ok(s.outputs.iter().any(|o| output_matches(module, p, o))),
-        Sig::Not(a) => Ok(!eval_sig(a, s, module)?),
-        Sig::And(a, b) => Ok(eval_sig(a, s, module)? && eval_sig(b, s, module)?),
-        Sig::Or(a, b) => Ok(eval_sig(a, s, module)? || eval_sig(b, s, module)?),
+        Sig::OutputHas(p) => Ok(s
+            .outputs
+            .iter()
+            .any(|o| output_matches_b(module, p, o, binds, bind_types))),
+        Sig::Not(a) => {
+            // A capture inside the Not does not escape it (the parent's other side
+            // is reached when the Not result is what it is) - evaluate on a clone.
+            let mut nb = binds.clone();
+            let mut nt = bind_types.clone();
+            Ok(!eval_sig_b(a, s, module, &mut nb, &mut nt)?)
+        }
+        Sig::And(a, b) => {
+            // Left-to-right with capture: a's captures extend the environment that b
+            // sees; short-circuit false means b (and any use it holds) is not reached.
+            if !eval_sig_b(a, s, module, binds, bind_types)? {
+                return Ok(false);
+            }
+            eval_sig_b(b, s, module, binds, bind_types)
+        }
+        Sig::Or(a, b) => {
+            // b is reached only when a FAILED, so a's captures never reach b - each
+            // side evaluates on its own copy of the outer environment.
+            let mut ab = binds.clone();
+            let mut at = bind_types.clone();
+            if eval_sig_b(a, s, module, &mut ab, &mut at)? {
+                return Ok(true);
+            }
+            let mut bb = binds.clone();
+            let mut bt = bind_types.clone();
+            eval_sig_b(b, s, module, &mut bb, &mut bt)
+        }
+        Sig::Implies(a, b) => {
+            // The consequent is evaluated only when the antecedent held, so every
+            // bind the antecedent established dominates the consequent (task 5B).
+            if !eval_sig_b(a, s, module, binds, bind_types)? {
+                return Ok(true);
+            }
+            eval_sig_b(b, s, module, binds, bind_types)
+        }
     }
 }
 
@@ -674,9 +734,16 @@ pub(crate) fn flatten(groups: &[ConstructorGroup]) -> Vec<FlatVariant> {
     out
 }
 
-/// Does `pattern` match the concrete input? Returns Ok(true/false); binding
-/// names are ignored here (they constrain nothing).
-fn input_matches(module: &Module, pattern: &EventPattern, inp: &InputVal) -> Result<bool, String> {
+/// Does `pattern` match the concrete input? Task 5B: a named field CAPTURES its
+/// value into `binds`/`bind_types` when the name is not yet bound, and CONSTRAINS
+/// (the field must equal the captured value) when it is. Returns Ok(true/false).
+fn input_matches_b(
+    module: &Module,
+    pattern: &EventPattern,
+    inp: &InputVal,
+    binds: &mut HashMap<String, Val>,
+    bind_types: &mut HashMap<String, Type>,
+) -> Result<bool, String> {
     let variants = flatten(&module.events);
     let vi = &variants[inp.variant];
     if vi.group != pattern.group {
@@ -693,7 +760,18 @@ fn input_matches(module: &Module, pattern: &EventPattern, inp: &InputVal) -> Res
             {
                 let ok = match &pf.pattern {
                     PatternExpr::Wildcard => true,
-                    PatternExpr::Bind { .. } => true,
+                    PatternExpr::Bind { name } => match binds.get(name) {
+                        None => {
+                            binds.insert(name.clone(), val.clone());
+                            bind_types.insert(name.clone(), fty.clone());
+                            true
+                        }
+                        // Constraint: the field must equal the captured value. The
+                        // validator enforces type identity by name, so a comparison
+                        // error (a type mismatch that slipped through) is a no-match,
+                        // never a false-pass.
+                        Some(captured) => val_eq(val, captured).unwrap_or(false),
+                    },
                     PatternExpr::Int { value } => matches!(val, Val::Bit(v) if v == value),
                     PatternExpr::Bool { value } => matches!(val, Val::Bool(b) if b == value),
                     PatternExpr::EnumVariant { path } => enum_match(val, fty, path),
@@ -716,7 +794,16 @@ fn enum_match(val: &Val, fty: &Type, path: &[String]) -> bool {
     }
 }
 
-fn output_matches(module: &Module, pattern: &OutputPattern, out: &OutputVal) -> bool {
+/// Does `pattern` match the concrete output? Task 5B: a named field CONSTRAINS an
+/// already-bound name (the field must equal the captured value); it never captures
+/// (output capture is task 8B - the validator rejects an unbound name up front).
+fn output_matches_b(
+    module: &Module,
+    pattern: &OutputPattern,
+    out: &OutputVal,
+    binds: &HashMap<String, Val>,
+    _bind_types: &HashMap<String, Type>,
+) -> bool {
     let variants = flatten(&module.outputs);
     let vi = &variants[out.variant];
     if vi.group != pattern.group {
@@ -734,7 +821,13 @@ fn output_matches(module: &Module, pattern: &OutputPattern, out: &OutputVal) -> 
                     .zip(fields.iter())
                     .zip(out.fields.iter())
                     .all(|(((_, fty), pf), val)| match &pf.pattern {
-                        PatternExpr::Wildcard | PatternExpr::Bind { .. } => true,
+                        PatternExpr::Wildcard => true,
+                        // Constraint against the captured value (type identity is
+                        // enforced by the validator); a missing capture or a
+                        // comparison error is a no-match, never a false-pass.
+                        PatternExpr::Bind { name } => binds
+                            .get(name)
+                            .is_some_and(|captured| val_eq(val, captured).unwrap_or(false)),
                         PatternExpr::Int { value } => matches!(val, Val::Bit(v) if v == value),
                         PatternExpr::Bool { value } => matches!(val, Val::Bool(b) if b == value),
                         PatternExpr::EnumVariant { path } => enum_match(val, fty, path),
@@ -803,6 +896,25 @@ pub(crate) enum Mon {
 /// Compile a formula into a monitor. `Err` = outside the monitor subset
 /// (R1-R4 + liveness operators) - identical classification to the generated
 /// engines' compiler (the rules are documented in SEMANTICS.md section 5.5).
+/// Task 5B: true iff `f` carries no temporal operator (it compiles to a single
+/// per-sample signal). Used to keep boolean And/Or as one Sig so input_is binds
+/// thread through the whole structure.
+fn is_temporal_free(f: &Formula) -> bool {
+    match f {
+        Formula::Expr { .. } | Formula::InputIs { .. } | Formula::OutputHas { .. } => true,
+        Formula::Not { inner }
+        | Formula::Next { inner }
+        | Formula::Always { inner }
+        | Formula::BoundedAlways { inner, .. }
+        | Formula::Eventually { inner }
+        | Formula::BoundedEventually { inner, .. } => is_temporal_free(inner),
+        Formula::And { left, right }
+        | Formula::Or { left, right }
+        | Formula::Implies { left, right }
+        | Formula::Until { left, right } => is_temporal_free(left) && is_temporal_free(right),
+    }
+}
+
 pub(crate) fn compile_formula(f: &Formula) -> Result<Mon, String> {
     compile_check(f, Range::all(), false)
 }
@@ -821,8 +933,8 @@ pub(crate) fn compile_signal(f: &Formula) -> Option<Sig> {
             Box::new(compile_signal(left)?),
             Box::new(compile_signal(right)?),
         )),
-        Formula::Implies { left, right } => Some(Sig::Or(
-            Box::new(Sig::Not(Box::new(compile_signal(left)?))),
+        Formula::Implies { left, right } => Some(Sig::Implies(
+            Box::new(compile_signal(left)?),
             Box::new(compile_signal(right)?),
         )),
         _ => None,
@@ -894,7 +1006,7 @@ fn compile_check(f: &Formula, range: Range, in_temporal: bool) -> Result<Mon, St
                         .to_string()
                 })?;
                 Ok(Mon::Check {
-                    expr: Sig::Or(Box::new(Sig::Not(Box::new(l))), Box::new(r)),
+                    expr: Sig::Implies(Box::new(l), Box::new(r)),
                     range,
                 })
             }
@@ -925,14 +1037,45 @@ fn compile_check(f: &Formula, range: Range, in_temporal: bool) -> Result<Mon, St
                 range: range.shifted(),
             })
         }
-        Formula::And { left, right } => Ok(Mon::And(vec![
-            compile_check(left, range, in_temporal)?,
-            compile_check(right, range, in_temporal)?,
-        ])),
-        Formula::Or { left, right } => Ok(Mon::Or(vec![
-            compile_check(left, range, in_temporal)?,
-            compile_check(right, range, in_temporal)?,
-        ])),
+        // Task 5B: a boolean And/Or whose children are BOTH temporal-operator-
+        // free stays ONE Sig (a single eval_sig call), so an input_is bind in one
+        // conjunct threads into the others. Splitting into Mon::And of separate
+        // Checks would evaluate each conjunct with a fresh (empty) binding
+        // environment, breaking same-sample capture.
+        Formula::And { left, right } => {
+            if is_temporal_free(left) && is_temporal_free(right) {
+                let l = compile_signal(left)
+                    .ok_or_else(|| "and child must be temporal-operator-free".to_string())?;
+                let r = compile_signal(right)
+                    .ok_or_else(|| "and child must be temporal-operator-free".to_string())?;
+                Ok(Mon::Check {
+                    expr: Sig::And(Box::new(l), Box::new(r)),
+                    range,
+                })
+            } else {
+                Ok(Mon::And(vec![
+                    compile_check(left, range, in_temporal)?,
+                    compile_check(right, range, in_temporal)?,
+                ]))
+            }
+        }
+        Formula::Or { left, right } => {
+            if is_temporal_free(left) && is_temporal_free(right) {
+                let l = compile_signal(left)
+                    .ok_or_else(|| "or child must be temporal-operator-free".to_string())?;
+                let r = compile_signal(right)
+                    .ok_or_else(|| "or child must be temporal-operator-free".to_string())?;
+                Ok(Mon::Check {
+                    expr: Sig::Or(Box::new(l), Box::new(r)),
+                    range,
+                })
+            } else {
+                Ok(Mon::Or(vec![
+                    compile_check(left, range, in_temporal)?,
+                    compile_check(right, range, in_temporal)?,
+                ]))
+            }
+        }
         Formula::Not { inner } => {
             let s = compile_signal(inner).ok_or_else(|| {
                 "negation of a temporal formula is outside the monitor subset".to_string()
@@ -1329,11 +1472,69 @@ fn referenced_fields(module: &Module, variants: &[FlatVariant]) -> Vec<HashSet<u
     // field patterns (wildcards and binds constrain nothing).
     let mut formulas: Vec<&Formula> = module.properties.iter().map(|p| &p.formula).collect();
     formulas.extend(module.assumptions.iter().map(|a| &a.formula));
-    for f in formulas {
+    for f in &formulas {
         collect_input_is_refs(f, variants, &mut refd);
     }
 
+    // (c) Task 5B: `input_is` binds whose bound name is used in an expression
+    // or constrained by `output_has` - the property depends on the captured
+    // payload value, so the field must stay concrete.
+    for f in &formulas {
+        collect_formula_bind_refs(f, variants, &mut refd);
+    }
+
     refd
+}
+
+/// Task 5B (exact-mode mirror of plan.rs's collect_formula_bind_refs): mark
+/// the fields of `input_is` binds whose bound name the formula depends on.
+fn collect_formula_bind_refs(f: &Formula, variants: &[FlatVariant], refd: &mut [HashSet<usize>]) {
+    let mut used = HashSet::new();
+    crate::lang::validator::collect_formula_used_names(f, &mut used);
+    if used.is_empty() {
+        return;
+    }
+    mark_bind_refs(f, variants, &used, refd);
+}
+
+fn mark_bind_refs(
+    f: &Formula,
+    variants: &[FlatVariant],
+    used: &HashSet<String>,
+    refd: &mut [HashSet<usize>],
+) {
+    match f {
+        Formula::InputIs { pattern } => {
+            if let Some(PatternVariant::Struct { name, fields }) = &pattern.variant {
+                if let Some(vi) = variants
+                    .iter()
+                    .position(|v| v.group == pattern.group && v.variant == *name)
+                {
+                    for (i, pf) in fields.iter().enumerate() {
+                        if let PatternExpr::Bind { name: bname } = &pf.pattern {
+                            if used.contains(bname) && i < variants[vi].fields.len() {
+                                refd[vi].insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Formula::Not { inner }
+        | Formula::Next { inner }
+        | Formula::Always { inner }
+        | Formula::BoundedAlways { inner, .. }
+        | Formula::Eventually { inner }
+        | Formula::BoundedEventually { inner, .. } => mark_bind_refs(inner, variants, used, refd),
+        Formula::And { left, right }
+        | Formula::Or { left, right }
+        | Formula::Implies { left, right }
+        | Formula::Until { left, right } => {
+            mark_bind_refs(left, variants, used, refd);
+            mark_bind_refs(right, variants, used, refd);
+        }
+        _ => {}
+    }
 }
 
 /// Single-segment path identifiers used in a transition's guard, emit args,
@@ -3784,5 +3985,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Task 5B: a field bound by `input_is` is CONCRETE when its bound name is
+    /// used in an expression - even when no transition references the payload.
+    /// Without this, E(7,5) would never be enumerated (a abstracted to 0) and
+    /// the property would vacuously pass despite being false on the full domain.
+    #[test]
+    fn formula_bind_expression_use_keeps_field_concrete() {
+        let m = module(
+            "module m { enum State { A } initial A \
+             event E(Pair(a: bit<8>, b: bit<8>)) \
+             transition A on E(Pair(_, _)) { next A; } \
+             prop p : always (!(input_is(E(Pair(x, 5))) && x == 7)) ; }",
+        );
+        let inputs = all_inputs(&m);
+        // Both fields concrete: a (bound + used in `x == 7`), b (literal 5).
+        assert_eq!(inputs.len(), 256 * 256, "both payload fields enumerated");
+        // The violating input E(7, 5) is present in the enumeration.
+        assert!(inputs.iter().any(|i| {
+            i.fields.len() == 2
+                && matches!(i.fields[0], Val::Bit(7))
+                && matches!(i.fields[1], Val::Bit(5))
+        }));
+    }
+
+    /// Task 5B: an `output_has` constraint on a bound name also keeps the
+    /// establishing field concrete (the property depends on the captured value).
+    #[test]
+    fn formula_bind_output_constraint_keeps_field_concrete() {
+        let m = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) output O(W(x: bit<8>)) \
+             transition A on E(V(_)) { next A; emit O(W(3)); } \
+             prop p : always (input_is(E(V(x))) -> output_has(O(W(x)))) ; }",
+        );
+        let inputs = all_inputs(&m);
+        assert_eq!(
+            inputs.len(),
+            256,
+            "bound field enumerated via output constraint"
+        );
     }
 }

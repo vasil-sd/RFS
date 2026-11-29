@@ -18,7 +18,7 @@
 //! backends build structurally identical formulas.
 //! Docs: dev:mc-engine-overview, dev:mc-engine-smt, dev:algorithms-mc-engine, llm:mc-engine
 
-use crate::mc::smt_plan::{se_type, Sb, Se, SeType, Sf, SmtSpec};
+use crate::mc::smt_plan::{se_type, Sb, Se, SeType, Sf, SmtOutConstraint, SmtSpec};
 
 /// Global concrete-field ordering: all classes in order, fields within a class
 /// in order. Both emitters use this index for the `fld` step-variable arrays.
@@ -1096,7 +1096,7 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
     }
     if spec.output_atoms.is_empty() {
         s.push_str(
-            "fn build_output_atom(_a: usize, _i: usize, _fires: &[Bool]) -> Bool {\n    Bool::from_bool(false)\n}\n\n",
+            "fn build_output_atom(_a: usize, _i: usize, _fires: &[Bool], _fld_vars: &[Vec<BV>]) -> Bool {\n    Bool::from_bool(false)\n}\n\n",
         );
     } else {
         // Flatten every (transition, emit) pair into tables; each pair's
@@ -1179,7 +1179,7 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         // exactly (fires[t] AND OR-over-emits match) - parity-critical: a
         // flattened pair loop would build an equivalent-but-differently-shaped
         // formula and could diverge on multi-emit transitions.
-        s.push_str("fn build_output_atom(a: usize, i: usize, fires: &[Bool]) -> Bool {\n");
+        s.push_str("fn build_output_atom(a: usize, i: usize, fires: &[Bool], fld_vars: &[Vec<BV>]) -> Bool {\n");
         for (a, (group, variant, constraints)) in spec.output_atoms.iter().enumerate() {
             // if / else-if chain (see build_input_atom).
             s.push_str(&format!(
@@ -1214,10 +1214,21 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
             ));
             s.push_str("                    let args = EMIT_ARGS_FNS[pi](i);\n");
             s.push_str("                    let mut m = Bool::from_bool(true);\n");
-            for (pos, v, _isb) in constraints {
-                s.push_str(&format!(
-                    "                    m = b_and(&m, &args[{pos}].eq(&BV::from_u64({v}u64, EMIT_ARGW[pi][{pos}])));\n"
-                ));
+            for c in constraints {
+                match c {
+                    SmtOutConstraint::Lit { pos, v, .. } => {
+                        s.push_str(&format!(
+                            "                    m = b_and(&m, &args[{pos}].eq(&BV::from_u64({v}u64, EMIT_ARGW[pi][{pos}])));\n"
+                        ));
+                    }
+                    // Task 5B: bound-name constraint - the emitted arg equals the
+                    // establishing input_is's same-step field var.
+                    SmtOutConstraint::InputFieldEq { pos, g_est } => {
+                        s.push_str(&format!(
+                            "                    m = b_and(&m, &args[{pos}].eq(&fld_vars[i][{g_est}]));\n"
+                        ));
+                    }
+                }
             }
             s.push_str("                    emit_match = b_or(&emit_match, &m);\n");
             s.push_str("                }\n            }\n");
@@ -1437,10 +1448,10 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         // mode's output_matches rule).
         if spec.output_atoms.is_empty() {
             s.push_str(
-                "fn build_on_error_emit_match(_a: usize, _i: usize) -> Bool {\n    Bool::from_bool(false)\n}\n\n",
+                "fn build_on_error_emit_match(_a: usize, _i: usize, _fld_vars: &[Vec<BV>]) -> Bool {\n    Bool::from_bool(false)\n}\n\n",
             );
         } else {
-            s.push_str("fn build_on_error_emit_match(a: usize, i: usize) -> Bool {\n");
+            s.push_str("fn build_on_error_emit_match(a: usize, i: usize, fld_vars: &[Vec<BV>]) -> Bool {\n");
             for (a, (group, variant, constraints)) in spec.output_atoms.iter().enumerate() {
                 s.push_str(&format!(
                     "    {} a == {a} {{\n",
@@ -1457,10 +1468,20 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
                 ));
                 s.push_str("                let args = OE_EMIT_ARGS_FNS[pi](i);\n");
                 s.push_str("                let mut m = Bool::from_bool(true);\n");
-                for (pos, v, _isb) in constraints {
-                    s.push_str(&format!(
-                    "                m = b_and(&m, &args[{pos}].eq(&BV::from_u64({v}u64, OE_EMIT_ARGW[pi][{pos}])));\n"
-                ));
+                for c in constraints {
+                    match c {
+                        SmtOutConstraint::Lit { pos, v, .. } => {
+                            s.push_str(&format!(
+                                "                m = b_and(&m, &args[{pos}].eq(&BV::from_u64({v}u64, OE_EMIT_ARGW[pi][{pos}])));\n"
+                            ));
+                        }
+                        // Task 5B: bound-name constraint against the same-step input field var.
+                        SmtOutConstraint::InputFieldEq { pos, g_est } => {
+                            s.push_str(&format!(
+                                "                m = b_and(&m, &args[{pos}].eq(&fld_vars[i][{g_est}]));\n"
+                            ));
+                        }
+                    }
                 }
                 s.push_str("                val = b_or(&val, &m);\n");
                 s.push_str("            }\n        }\n");
@@ -2787,13 +2808,24 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
                 "                    EMIT_ARGS_FNS[pi](c, i, v, fld, args);\n"
             ));
             s.push_str("                    Z3_ast m = Z3_mk_true(c);\n");
-            for (pos, v, _isb) in constraints {
-                s.push_str(&format!(
-                    "                    Z3_ast c{pos} = Z3_mk_eq(c, args[{pos}], z3_num(c, EMIT_ARGW[pi][{pos}], {v}ull));\n"
-                ));
-                s.push_str(&format!(
-                    "                    m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, c{pos} }});\n"
-                ));
+            for c in constraints {
+                match c {
+                    SmtOutConstraint::Lit { pos, v, .. } => {
+                        s.push_str(&format!(
+                            "                    Z3_ast c{pos} = Z3_mk_eq(c, args[{pos}], z3_num(c, EMIT_ARGW[pi][{pos}], {v}ull));\n"
+                        ));
+                        s.push_str(&format!(
+                            "                    m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, c{pos} }});\n"
+                        ));
+                    }
+                    // Task 5B: bound-name constraint - the emitted arg equals the
+                    // establishing input_is's same-step field var.
+                    SmtOutConstraint::InputFieldEq { pos, g_est } => {
+                        s.push_str(&format!(
+                            "                    m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], fld[{g_est}]) }});\n"
+                        ));
+                    }
+                }
             }
             s.push_str(&format!(
                 "                    emit_match = Z3_mk_or(c, 2, (Z3_ast[]){{ emit_match, m }});\n"
@@ -3055,10 +3087,20 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
                 s.push_str(&format!("            {{ Z3_ast args[{max_args}];\n"));
                 s.push_str("                OE_EMIT_ARGS_FNS[pi](c, i, v, fld, args);\n");
                 s.push_str("                Z3_ast m = Z3_mk_true(c);\n");
-                for (pos, v, _isb) in constraints {
-                    s.push_str(&format!(
-                        "                m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], z3_num(c, OE_EMIT_ARGW[pi][{pos}], {v}ull)) }});\n"
-                    ));
+                for c in constraints {
+                    match c {
+                        SmtOutConstraint::Lit { pos, v, .. } => {
+                            s.push_str(&format!(
+                                "                m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], z3_num(c, OE_EMIT_ARGW[pi][{pos}], {v}ull)) }});\n"
+                            ));
+                        }
+                        // Task 5B: bound-name constraint against the same-step input field var.
+                        SmtOutConstraint::InputFieldEq { pos, g_est } => {
+                            s.push_str(&format!(
+                                "                m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], fld[{g_est}]) }});\n"
+                            ));
+                        }
+                    }
                 }
                 s.push_str("                val = Z3_mk_or(c, 2, (Z3_ast[]){ val, m });\n            }\n        }\n        return val;\n    }");
             }

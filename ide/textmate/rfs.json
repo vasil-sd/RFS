@@ -103,6 +103,9 @@
           "include": "#initial-decl"
         },
         {
+          "include": "#terminal-decl"
+        },
+        {
           "include": "#event-output-decl"
         },
         {
@@ -185,6 +188,17 @@
       "captures": {
         "1": {
           "name": "keyword.control.initial.rfs"
+        },
+        "2": {
+          "name": "entity.name.constant.rfs"
+        }
+      }
+    },
+    "terminal-decl": {
+      "match": "\\b(terminal)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "keyword.control.terminal.rfs"
         },
         "2": {
           "name": "entity.name.constant.rfs"

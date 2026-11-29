@@ -1,0 +1,21 @@
+FAIL
+model-check summary: status=fail states=161 transitions=256 max_depth=10 reason=property-violation label=no_seek_during_underrun step=10
+  unexpected terminations: 447
+  first unexpected: config 0 input index 1
+  monitor size: 7 bits
+  memory estimate: 5635 bytes
+property violation: no_seek_during_underrun
+  violation step: 10
+  vars at violation step: Vars { buffer: 1, position: 3, target: 0, paused_at: 0 }
+counterexample trace:
+  initial state=State::Stopped vars=Vars { buffer: 0, position: 0, target: 0, paused_at: 0 }
+  step 0 input=Input::Play outputs=[] from=State::Stopped to=State::Buffering vars=Vars { buffer: 0, position: 0, target: 0, paused_at: 0 }
+  step 1 input=Input::Tick outputs=[] from=State::Buffering to=State::Buffering vars=Vars { buffer: 1, position: 0, target: 0, paused_at: 0 }
+  step 2 input=Input::Tick outputs=[] from=State::Buffering to=State::Buffering vars=Vars { buffer: 2, position: 0, target: 0, paused_at: 0 }
+  step 3 input=Input::Tick outputs=[] from=State::Buffering to=State::Buffering vars=Vars { buffer: 3, position: 0, target: 0, paused_at: 0 }
+  step 4 input=Input::Tick outputs=[] from=State::Buffering to=State::Buffering vars=Vars { buffer: 4, position: 0, target: 0, paused_at: 0 }
+  step 5 input=Input::Tick outputs=[Output::StartPlayback] from=State::Buffering to=State::Playing vars=Vars { buffer: 4, position: 0, target: 0, paused_at: 0 }
+  step 6 input=Input::Tick outputs=[] from=State::Playing to=State::Playing vars=Vars { buffer: 3, position: 1, target: 0, paused_at: 0 }
+  step 7 input=Input::Tick outputs=[] from=State::Playing to=State::Playing vars=Vars { buffer: 2, position: 2, target: 0, paused_at: 0 }
+  step 8 input=Input::Tick outputs=[] from=State::Playing to=State::Playing vars=Vars { buffer: 1, position: 3, target: 0, paused_at: 0 }
+  step 9 input=Input::Seek_S { to: 0 } outputs=[Output::SeekHonored] from=State::Playing to=State::Seeking vars=Vars { buffer: 1, position: 3, target: 0, paused_at: 0 }

@@ -1,0 +1,32 @@
+module approval_workflow
+  initial state: Draft
+  enums:
+    State: Draft, Submitted, InReview, Approved, Rejected, Escalated, Executed
+  events:
+    Submit: Submit
+    ReviewStart: ReviewStart
+    Approve: Approve
+    Reject: Reject
+    ExecuteReq: ExecuteReq
+    Delegate: Delegate
+    Tick: Tick
+  outputs:
+    SubmitAck: SubmitAck
+    StartReview: StartReview
+    ApprovalGranted: ApprovalGranted
+    RejectionIssued: RejectionIssued
+    ExecuteCmd: ExecuteCmd
+    RejectExecute: RejectExecute
+    EscalationFired: EscalationFired
+    Delegated: Delegated
+  variables:
+    sla: bit<3> = 0
+    depth: bit<2> = 0
+    approved_flag: bool = false
+  transitions: 17
+  properties:
+    no_execution_without_approval: always (output_has(ExecuteCmd) -> approved_flag) - monitored
+    escalation_on_sla_breach: always ((state == Escalated) -> (sla == 0)) - monitored
+    delegation_depth_bounded: always ((depth <= 3)) - monitored
+  assumptions: (none)
+

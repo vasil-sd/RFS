@@ -1,0 +1,31 @@
+module login_lockout
+  initial state: Idle
+  enums:
+    State: Idle, Authenticating, MfaPending, SessionActive, Locked, Expired
+  events:
+    LoginReq: LoginReq
+    GoodPin: GoodPin
+    BadPin: BadPin
+    MfaOk: MfaOk
+    MfaFail: MfaFail
+    RefreshReq: RefreshReq
+    Tick: Tick
+  outputs:
+    PromptPin: PromptPin
+    PromptMfa: PromptMfa
+    GrantSession: GrantSession
+    IssueRefreshedToken: IssueRefreshedToken
+    RejectRefresh: RejectRefresh
+    LockEngaged: LockEngaged
+    UnlockReady: UnlockReady
+  variables:
+    failures: bit<2> = 0
+    lockout: bit<3> = 0
+    session_ttl: bit<4> = 0
+  transitions: 15
+  properties:
+    no_refresh_past_expiry: always (output_has(IssueRefreshedToken) -> (session_ttl == 7)) - monitored
+    session_validity_bounded: always ((state == SessionActive) -> (session_ttl <= 7)) - monitored
+    lockout_cooldown_bounded: always ((state == Locked) -> (lockout <= 4)) - monitored
+  assumptions: (none)
+

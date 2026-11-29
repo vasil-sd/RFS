@@ -1,0 +1,28 @@
+module game_ai_fsm
+  initial state: Idle
+  enums:
+    State: Idle, Patrol, Alert, Chase, Attack, Flee, Dead
+  events:
+    Tick: Tick
+    SpotEnemy: D(dist: bit<3>)
+    LoseSight: LoseSight
+    TakeDamage: N(dmg: bit<3>)
+    Heal: N(amt: bit<3>)
+  outputs:
+    PatrolCmd: PatrolCmd
+    AlertCmd: AlertCmd
+    ChaseCmd: ChaseCmd
+    AttackCmd: AttackCmd
+    FleeCmd: FleeCmd
+    Strike: Strike
+  variables:
+    health: bit<3> = 7
+    distance: bit<3> = 0
+  transitions: 29
+  properties:
+    no_two_exclusive_behaviors: always (!output_has(Strike) && output_has(FleeCmd)) - monitored
+    flee_below_threshold: always (output_has(FleeCmd) -> (health < 3)) - monitored
+    stuck_recovery: always ((state == Alert) || (state == Flee) -> bounded_eventually[4] ((state == Patrol) || (state == Chase) || (state == Attack) || (state == Dead))) - monitored
+  assumptions:
+    time_passes: always ((state == Alert) || (state == Flee) -> bounded_eventually[3] (input_is(Tick) || input_is(LoseSight))) - monitored
+

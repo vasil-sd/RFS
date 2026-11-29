@@ -1,0 +1,75 @@
+# rfs 1.0
+# approval_workflow - FAILING VARIANT (Phase 18 C15): the approval gate is removed, so a draft still in review can be executed without an approval. The original spec is pass.rfs. An approval / business-process workflow state machine - Draft -> Submitted -> InReview an approval / business-process workflow state machine -
+# Draft -> Submitted -> InReview -> Approved or Rejected, with Escalated on an SLA breach
+# and Executed as the single terminal outcome. The safety core is the APPROVAL gate: a
+# workflow may be executed only after it has been approved - executing a draft that was
+# never approved (or one still in review) is the defect this machine must rule out.
+# Rationale: business-process invariants + timers - "no execution without an approval
+# (ordering safety)", "escalation fires on an SLA breach (bounded liveness)", and "exactly
+# one terminal state is reached (no double-execution)".
+module approval_workflow {
+  enum State { Draft, Submitted, InReview, Approved, Rejected, Escalated, Executed }
+  initial Draft
+  terminal Rejected
+  terminal Executed
+
+  event Submit
+  event ReviewStart
+  event Approve
+  event Reject
+  event ExecuteReq
+  # Delegate the review to a deeper level (bounded by the delegation depth cap = 3).
+  event Delegate
+  event Tick
+
+  output SubmitAck
+  output StartReview
+  output ApprovalGranted
+  output RejectionIssued
+  output ExecuteCmd
+  output RejectExecute
+  output EscalationFired
+  output Delegated
+
+  # SLA countdown while in review (escalation fires when it elapses).
+  var sla: bit<3> init 0
+  # Delegation depth (capped so delegation cannot recurse without bound).
+  var depth: bit<2> init 0
+  # True once an approval has been granted (the execution gate witness).
+  var approved_flag: bool init false
+
+  # Ordering safety: a workflow is executed only after it has been approved - no
+  # execution without an approval.
+  prop no_execution_without_approval : always (output_has(ExecuteCmd) -> approved_flag) ;
+  # Escalation fires only on an SLA breach (the countdown has fully elapsed).
+  prop escalation_on_sla_breach : always (state == Escalated -> sla == 0) ;
+  # Delegation depth never exceeds the cap.
+  prop delegation_depth_bounded : always (depth <= 3) ;
+
+  # Submit a draft for review, starting the SLA clock.
+  transition Draft on Submit { next Submitted; set sla = 7; emit SubmitAck; }
+  transition Draft on Tick { next Draft; }
+  # Start the review.
+  transition Submitted on ReviewStart { next InReview; emit StartReview; }
+  transition Submitted on Tick { next Submitted; }
+  # The APPROVAL gate: only an approved workflow may be executed.
+  transition InReview on Approve { next Approved; set approved_flag = true; emit ApprovalGranted; }
+  transition InReview on Reject { next Rejected; emit RejectionIssued; }
+  // DEFECT: the approval gate is gone - an execution request while still in review
+  // EXECUTES the workflow without an approval (approved_flag stays false).
+  transition InReview on ExecuteReq { next Executed; emit ExecuteCmd; }
+  # Delegate the review, bounded by the depth cap.
+  transition InReview on Delegate where depth < 3 { priority 1; next InReview; set depth = depth + 1; emit Delegated; }
+  transition InReview on Delegate where depth >= 3 { priority 2; next InReview; }
+  # The SLA clock counts down; a breach escalates the workflow.
+  transition InReview on Tick where sla > 0 { priority 1; next InReview; set sla = sla - 1; }
+  transition InReview on Tick where sla == 0 { priority 2; next Escalated; emit EscalationFired; }
+  # An approved workflow may be executed (the single terminal outcome).
+  transition Approved on ExecuteReq { next Executed; emit ExecuteCmd; }
+  transition Approved on Tick { next Approved; }
+  # An escalated workflow can still be decided.
+  transition Escalated on Approve { next Approved; set approved_flag = true; emit ApprovalGranted; }
+  transition Escalated on Reject { next Rejected; emit RejectionIssued; }
+  transition Escalated on ExecuteReq { next Escalated; emit RejectExecute; }
+  transition Escalated on Tick { next Escalated; }
+}

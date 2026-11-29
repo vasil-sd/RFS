@@ -2712,3 +2712,330 @@ fn bus_arbiter_at_most_one_grant_and_the_single_grant_defect() {
         "c production compile proof missing:\n{out}"
     );
 }
+
+#[test]
+fn oauth2_authcode_no_token_without_matching_state_and_the_state_check_defect() {
+    if !common::toolchain::available_named("gcc")
+        || !(common::toolchain::available_named("rustc") || project_local_rustc_exists())
+    {
+        eprintln!("note: gcc/rustc not available - oauth2_authcode check skipped");
+        return;
+    }
+    let dir = repo_root().join("crates/examples/oauth2_authcode");
+    let (code, out) = run_script(&dir, "run.sh");
+    assert_eq!(code, 0, "run.sh failed:\n{out}");
+    // The passing spec: PASS complete with the pinned state count.
+    assert!(
+        out.contains("status=pass-complete states=177"),
+        "pinned PASS summary missing:\n{out}"
+    );
+    // The failing variant: no_token_without_matching_state violated by the introduced defect.
+    assert!(
+        out.contains("reason=property-violation label=no_token_without_matching_state step=3"),
+        "pinned FAIL summary missing:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "from=State::CodeReceived to=State::TokenIssued vars=Vars { expected_state: 5, code: 0, state_matched: false, token_ttl: 7 }"
+        ),
+        "pinned CE defect step missing:\n{out}"
+    );
+    assert!(
+        out.contains("\"label\":\"no_token_without_matching_state\""),
+        "pinned JSON label missing:\n{out}"
+    );
+    // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
+    assert!(
+        out.matches("status=pass-complete states=177").count() >= 3,
+        "expected pass + both-backend parity (3x states=177), got:\n{out}"
+    );
+    // Production codegen compiles in both backends.
+    assert!(
+        out.contains("rust production: compiles clean"),
+        "rust production compile proof missing:\n{out}"
+    );
+    assert!(
+        out.contains("c production: compiles warning-free"),
+        "c production compile proof missing:\n{out}"
+    );
+}
+
+#[test]
+fn fw_conntrack_no_outside_reply_to_new_and_the_direction_guard_defect() {
+    if !common::toolchain::available_named("gcc")
+        || !(common::toolchain::available_named("rustc") || project_local_rustc_exists())
+    {
+        eprintln!("note: gcc/rustc not available - fw_conntrack check skipped");
+        return;
+    }
+    let dir = repo_root().join("crates/examples/fw_conntrack");
+    let (code, out) = run_script(&dir, "run.sh");
+    assert_eq!(code, 0, "run.sh failed:\n{out}");
+    // The passing spec: PASS complete with the pinned state count.
+    assert!(
+        out.contains("status=pass-complete states=82"),
+        "pinned PASS summary missing:\n{out}"
+    );
+    // The failing variant: no_outside_reply_to_new violated by the introduced defect.
+    assert!(
+        out.contains("reason=property-violation label=no_outside_reply_to_new step=1"),
+        "pinned FAIL summary missing:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "from=State::New to=State::Established vars=Vars { idle: 15, outbound_seen: false }"
+        ),
+        "pinned CE defect step missing:\n{out}"
+    );
+    assert!(
+        out.contains("\"label\":\"no_outside_reply_to_new\""),
+        "pinned JSON label missing:\n{out}"
+    );
+    // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
+    assert!(
+        out.matches("status=pass-complete states=82").count() >= 3,
+        "expected pass + both-backend parity (3x states=82), got:\n{out}"
+    );
+    // Production codegen compiles in both backends.
+    assert!(
+        out.contains("rust production: compiles clean"),
+        "rust production compile proof missing:\n{out}"
+    );
+    assert!(
+        out.contains("c production: compiles warning-free"),
+        "c production compile proof missing:\n{out}"
+    );
+}
+
+#[test]
+fn login_lockout_no_refresh_past_expiry_and_the_session_expiry_defect() {
+    if !common::toolchain::available_named("gcc")
+        || !(common::toolchain::available_named("rustc") || project_local_rustc_exists())
+    {
+        eprintln!("note: gcc/rustc not available - login_lockout check skipped");
+        return;
+    }
+    let dir = repo_root().join("crates/examples/login_lockout");
+    let (code, out) = run_script(&dir, "run.sh");
+    assert_eq!(code, 0, "run.sh failed:\n{out}");
+    // The passing spec: PASS complete with the pinned state count.
+    assert!(
+        out.contains("status=pass-complete states=51"),
+        "pinned PASS summary missing:\n{out}"
+    );
+    // The failing variant: no_refresh_past_expiry violated by the introduced defect.
+    assert!(
+        out.contains("reason=property-violation label=no_refresh_past_expiry step=5"),
+        "pinned FAIL summary missing:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "from=State::SessionActive to=State::SessionActive vars=Vars { failures: 0, lockout: 0, session_ttl: 6 }"
+        ),
+        "pinned CE defect step missing:\n{out}"
+    );
+    assert!(
+        out.contains("\"label\":\"no_refresh_past_expiry\""),
+        "pinned JSON label missing:\n{out}"
+    );
+    // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
+    assert!(
+        out.matches("status=pass-complete states=51").count() >= 3,
+        "expected pass + both-backend parity (3x states=51), got:\n{out}"
+    );
+    // Production codegen compiles in both backends.
+    assert!(
+        out.contains("rust production: compiles clean"),
+        "rust production compile proof missing:\n{out}"
+    );
+    assert!(
+        out.contains("c production: compiles warning-free"),
+        "c production compile proof missing:\n{out}"
+    );
+}
+
+#[test]
+fn update_rollout_no_boot_from_unverified_and_the_verify_gate_defect() {
+    if !common::toolchain::available_named("gcc")
+        || !(common::toolchain::available_named("rustc") || project_local_rustc_exists())
+    {
+        eprintln!("note: gcc/rustc not available - update_rollout check skipped");
+        return;
+    }
+    let dir = repo_root().join("crates/examples/update_rollout");
+    let (code, out) = run_script(&dir, "run.sh");
+    assert_eq!(code, 0, "run.sh failed:\n{out}");
+    // The passing spec: PASS complete with the pinned state count.
+    assert!(
+        out.contains("status=pass-complete states=112"),
+        "pinned PASS summary missing:\n{out}"
+    );
+    // The failing variant: no_boot_from_unverified violated by the introduced defect.
+    assert!(
+        out.contains("reason=property-violation label=no_boot_from_unverified step=4"),
+        "pinned FAIL summary missing:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "from=State::Canary to=State::Promoted vars=Vars { image_hash: 0, verified: false }"
+        ),
+        "pinned CE defect step missing:\n{out}"
+    );
+    assert!(
+        out.contains("\"label\":\"no_boot_from_unverified\""),
+        "pinned JSON label missing:\n{out}"
+    );
+    // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
+    assert!(
+        out.matches("status=pass-complete states=112").count() >= 3,
+        "expected pass + both-backend parity (3x states=112), got:\n{out}"
+    );
+    // Production codegen compiles in both backends.
+    assert!(
+        out.contains("rust production: compiles clean"),
+        "rust production compile proof missing:\n{out}"
+    );
+    assert!(
+        out.contains("c production: compiles warning-free"),
+        "c production compile proof missing:\n{out}"
+    );
+}
+
+#[test]
+fn media_player_no_seek_during_underrun_and_the_buffer_guard_defect() {
+    if !common::toolchain::available_named("gcc")
+        || !(common::toolchain::available_named("rustc") || project_local_rustc_exists())
+    {
+        eprintln!("note: gcc/rustc not available - media_player check skipped");
+        return;
+    }
+    let dir = repo_root().join("crates/examples/media_player");
+    let (code, out) = run_script(&dir, "run.sh");
+    assert_eq!(code, 0, "run.sh failed:\n{out}");
+    // The passing spec: PASS complete with the pinned state count.
+    assert!(
+        out.contains("status=pass-complete states=1616"),
+        "pinned PASS summary missing:\n{out}"
+    );
+    // The failing variant: no_seek_during_underrun violated by the introduced defect.
+    assert!(
+        out.contains("reason=property-violation label=no_seek_during_underrun step=10"),
+        "pinned FAIL summary missing:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "from=State::Playing to=State::Seeking vars=Vars { buffer: 1, position: 3, target: 0, paused_at: 0 }"
+        ),
+        "pinned CE defect step missing:\n{out}"
+    );
+    assert!(
+        out.contains("\"label\":\"no_seek_during_underrun\""),
+        "pinned JSON label missing:\n{out}"
+    );
+    // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
+    assert!(
+        out.matches("status=pass-complete states=1616").count() >= 3,
+        "expected pass + both-backend parity (3x states=1616), got:\n{out}"
+    );
+    // Production codegen compiles in both backends.
+    assert!(
+        out.contains("rust production: compiles clean"),
+        "rust production compile proof missing:\n{out}"
+    );
+    assert!(
+        out.contains("c production: compiles warning-free"),
+        "c production compile proof missing:\n{out}"
+    );
+}
+
+#[test]
+fn game_ai_fsm_no_two_exclusive_behaviors_and_the_exclusion_guard_defect() {
+    if !common::toolchain::available_named("gcc")
+        || !(common::toolchain::available_named("rustc") || project_local_rustc_exists())
+    {
+        eprintln!("note: gcc/rustc not available - game_ai_fsm check skipped");
+        return;
+    }
+    let dir = repo_root().join("crates/examples/game_ai_fsm");
+    let (code, out) = run_script(&dir, "run.sh");
+    assert_eq!(code, 0, "run.sh failed:\n{out}");
+    // The passing spec: PASS complete with the pinned state count.
+    assert!(
+        out.contains("status=pass-complete states=265"),
+        "pinned PASS summary missing:\n{out}"
+    );
+    // The failing variant: no_two_exclusive_behaviors violated by the introduced defect.
+    assert!(
+        out.contains("reason=property-violation label=no_two_exclusive_behaviors step=4"),
+        "pinned FAIL summary missing:\n{out}"
+    );
+    assert!(
+        out.contains("from=State::Attack to=State::Attack vars=Vars { health: 2, distance: 0 }"),
+        "pinned CE defect step missing:\n{out}"
+    );
+    assert!(
+        out.contains("\"label\":\"no_two_exclusive_behaviors\""),
+        "pinned JSON label missing:\n{out}"
+    );
+    // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
+    assert!(
+        out.matches("status=pass-complete states=265").count() >= 3,
+        "expected pass + both-backend parity (3x states=265), got:\n{out}"
+    );
+    // Production codegen compiles in both backends.
+    assert!(
+        out.contains("rust production: compiles clean"),
+        "rust production compile proof missing:\n{out}"
+    );
+    assert!(
+        out.contains("c production: compiles warning-free"),
+        "c production compile proof missing:\n{out}"
+    );
+}
+
+#[test]
+fn approval_workflow_no_execution_without_approval_and_the_approval_gate_defect() {
+    if !common::toolchain::available_named("gcc")
+        || !(common::toolchain::available_named("rustc") || project_local_rustc_exists())
+    {
+        eprintln!("note: gcc/rustc not available - approval_workflow check skipped");
+        return;
+    }
+    let dir = repo_root().join("crates/examples/approval_workflow");
+    let (code, out) = run_script(&dir, "run.sh");
+    assert_eq!(code, 0, "run.sh failed:\n{out}");
+    // The passing spec: PASS complete with the pinned state count.
+    assert!(
+        out.contains("status=pass-complete states=134"),
+        "pinned PASS summary missing:\n{out}"
+    );
+    // The failing variant: no_execution_without_approval violated by the introduced defect.
+    assert!(
+        out.contains("reason=property-violation label=no_execution_without_approval step=3"),
+        "pinned FAIL summary missing:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "from=State::InReview to=State::Executed vars=Vars { sla: 7, depth: 0, approved_flag: false }"
+        ),
+        "pinned CE defect step missing:\n{out}"
+    );
+    assert!(
+        out.contains("\"label\":\"no_execution_without_approval\""),
+        "pinned JSON label missing:\n{out}"
+    );
+    // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
+    assert!(
+        out.matches("status=pass-complete states=134").count() >= 3,
+        "expected pass + both-backend parity (3x states=134), got:\n{out}"
+    );
+    // Production codegen compiles in both backends.
+    assert!(
+        out.contains("rust production: compiles clean"),
+        "rust production compile proof missing:\n{out}"
+    );
+    assert!(
+        out.contains("c production: compiles warning-free"),
+        "c production compile proof missing:\n{out}"
+    );
+}

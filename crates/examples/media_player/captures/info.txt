@@ -1,0 +1,34 @@
+module media_player
+  initial state: Stopped
+  enums:
+    State: Stopped, Buffering, Playing, Paused, Seeking, Ended, Error
+  events:
+    Play: Play
+    Pause: Pause
+    Seek: S(to: bit<2>)
+    Eof: Eof
+    StopReq: StopReq
+    Recover: Recover
+    Tick: Tick
+  outputs:
+    StartPlayback: StartPlayback
+    SeekHonored: SeekHonored
+    SeekDeferred: SeekDeferred
+    PauseEngaged: PauseEngaged
+    ResumePlayback: ResumePlayback
+    EndReached: EndReached
+    UnderrunFault: UnderrunFault
+    Recovered: Recovered
+  variables:
+    buffer: bit<3> = 0
+    position: bit<2> = 0
+    target: bit<2> = 0
+    paused_at: bit<2> = 0
+  transitions: 20
+  properties:
+    no_seek_during_underrun: always (output_has(SeekHonored) -> (buffer >= 2)) - monitored
+    pause_preserves_position: always ((state == Paused) -> (position == paused_at)) - monitored
+    error_recoverable: always ((state == Error) -> bounded_eventually[4] ((state == Stopped))) - monitored
+  assumptions:
+    recover_arrives: always ((state == Error) -> bounded_eventually[2] (input_is(Recover))) - monitored
+

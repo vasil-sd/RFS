@@ -1,0 +1,72 @@
+# rfs 1.0
+# fw_conntrack - FAILING VARIANT (Phase 18 C10): the direction guard is removed, so an outside-initiated reply ESTABLISHES a NEW flow. The original spec is pass.rfs. A stateful firewall connection-tracking entry - the a stateful firewall connection-tracking entry - the
+# per-connection state machine of netfilter/nftables conntrack. A flow starts NEW (only
+# the outbound direction may use it), becomes ESTABLISHED after the first outbound packet,
+# may spawn a RELATED connection (e.g. an ICMP error referencing the parent), and is REAPED
+# when its idle timeout elapses. The safety core is the DIRECTION guard: an
+# outside-initiated reply to a NEW flow is dropped - this is what makes stateful
+# filtering safe (no inbound packet can open or answer a connection the host did not
+# start). Rationale: stateful-firewall semantics - "no outside reply to NEW", "RELATED
+# connections are tracked to their parent", and "idle connections are reaped by timeout".
+module fw_conntrack {
+  enum State { New, Established, Related, Invalid, Reaped }
+  initial New
+  terminal Invalid
+  terminal Reaped
+
+  # An outbound packet (the host initiates): carries the flow's source/destination.
+  event OutPacket(T(src: bit<4>, dst: bit<4>))
+  # An inbound reply on an existing flow (tuple-reversed).
+  event InReply(T(src: bit<4>, dst: bit<4>))
+  # An outside-initiated new flow (no matching entry yet).
+  event InNewFlow
+  # A related event, e.g. an ICMP destination-unreachable referencing the parent flow.
+  event RelatedEvt
+  event Tick
+
+  output AllowOut
+  output AllowReply
+  output DropPacket
+  output TrackRelated
+  output ReapEntry
+
+  # Idle countdown: any traffic resets it; at zero the entry is reaped.
+  var idle: bit<4> init 15
+  # True once an outbound packet has used this entry (the direction-guard witness).
+  var outbound_seen: bool init false
+
+  # Stateful filtering: an ESTABLISHED flow always saw an outbound packet first - no
+  # outside-initiated reply can establish a NEW flow.
+  prop no_outside_reply_to_new : always (state == Established -> outbound_seen) ;
+  # A RELATED connection exists only for an established (outbound-first) parent.
+  prop related_tracked_to_parent : always (state == Related -> outbound_seen) ;
+  # A NEW entry always resolves: every input either leaves New or decrements the idle
+  # countdown toward reaping, so bounded liveness holds assumption-free.
+  prop new_flow_resolves : always (state == New -> bounded_eventually[17] (state != New)) ;
+
+  # The DIRECTION guard: only an outbound packet may establish a NEW flow.
+  transition New on OutPacket(T(s, d)) { next Established; set idle = 15; set outbound_seen = true; emit AllowOut; }
+  // DEFECT: the direction guard is gone - an outside-initiated reply ESTABLISHES the
+  // NEW flow instead of being dropped (outbound_seen stays false).
+  transition New on InReply(T(s, d)) { next Established; set idle = 15; emit AllowReply; }
+  transition New on InNewFlow { next Invalid; emit DropPacket; }
+  transition New on RelatedEvt { next Invalid; emit DropPacket; }
+  transition New on Tick where idle > 0 { priority 1; next New; set idle = idle - 1; }
+  # The idle timeout elapses: the entry is reaped.
+  transition New on Tick where idle == 0 { priority 2; next Reaped; emit ReapEntry; }
+  # Established: both directions flow and reset the idle countdown.
+  transition Established on OutPacket(T(s, d)) { next Established; set idle = 15; emit AllowOut; }
+  transition Established on InReply(T(s, d)) { next Established; set idle = 15; emit AllowReply; }
+  # A related event (ICMP error for the parent) spawns a RELATED connection.
+  transition Established on RelatedEvt { next Related; set idle = 15; emit TrackRelated; }
+  transition Established on InNewFlow { next Invalid; emit DropPacket; }
+  transition Established on Tick where idle > 0 { priority 1; next Established; set idle = idle - 1; }
+  transition Established on Tick where idle == 0 { priority 2; next Reaped; emit ReapEntry; }
+  # Related: the related traffic flows and resets the idle countdown.
+  transition Related on OutPacket(T(s, d)) { next Related; set idle = 15; emit AllowOut; }
+  transition Related on InReply(T(s, d)) { next Related; set idle = 15; emit AllowReply; }
+  transition Related on RelatedEvt { next Related; emit TrackRelated; }
+  transition Related on InNewFlow { next Invalid; emit DropPacket; }
+  transition Related on Tick where idle > 0 { priority 1; next Related; set idle = idle - 1; }
+  transition Related on Tick where idle == 0 { priority 2; next Reaped; emit ReapEntry; }
+}

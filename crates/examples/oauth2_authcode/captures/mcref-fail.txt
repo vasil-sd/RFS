@@ -1,0 +1,14 @@
+FAIL
+model-check summary: status=fail states=11 transitions=68 max_depth=2 reason=property-violation label=no_token_without_matching_state step=3
+  unexpected terminations: 136
+  first unexpected: config 0 input index 1
+  monitor size: 8 bits
+  memory estimate: 385 bytes
+property violation: no_token_without_matching_state
+  violation step: 3
+  vars at violation step: Vars { expected_state: 5, code: 0, state_matched: false, token_ttl: 7 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { expected_state: 0, code: 0, state_matched: false, token_ttl: 0 }
+  step 0 input=Input::StartAuth outputs=[Output::SendRedirect] from=State::Idle to=State::Authorizing vars=Vars { expected_state: 5, code: 0, state_matched: false, token_ttl: 0 }
+  step 1 input=Input::CodeReply_R { state: 0, code: 0 } outputs=[] from=State::Authorizing to=State::CodeReceived vars=Vars { expected_state: 5, code: 0, state_matched: false, token_ttl: 0 }
+  step 2 input=Input::ExchangeReq outputs=[Output::IssueToken_Code { code: 0 }] from=State::CodeReceived to=State::TokenIssued vars=Vars { expected_state: 5, code: 0, state_matched: false, token_ttl: 7 }

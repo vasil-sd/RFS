@@ -1,0 +1,33 @@
+module oauth2_authcode
+  initial state: Idle
+  enums:
+    State: Idle, Authorizing, CodeReceived, TokenIssued, Revoked
+  events:
+    StartAuth: StartAuth
+    CodeReply: R(state: bit<3>, code: bit<3>)
+    ExchangeReq: ExchangeReq
+    RefreshReq: RefreshReq
+    RevokeReq: RevokeReq
+    Tick: Tick
+  outputs:
+    SendRedirect: SendRedirect
+    RejectCode: RejectCode
+    IssueToken: Code(code: bit<3>)
+    IssueRefreshedToken: IssueRefreshedToken
+    RejectRefresh: RejectRefresh
+    TokenExpired: TokenExpired
+    RevokeAck: RevokeAck
+  variables:
+    expected_state: bit<3> = 0
+    code: bit<3> = 0
+    state_matched: bool = false
+    token_ttl: bit<3> = 0
+  transitions: 12
+  properties:
+    no_token_without_matching_state: always (output_has(IssueToken) -> state_matched) - monitored
+    rejected_reply_mismatched: always (input_is(CodeReply(R(s, c))) && output_has(RejectCode) -> (s != expected_state)) - monitored
+    refresh_rotates: always (output_has(IssueRefreshedToken) -> (token_ttl == 7)) - monitored
+    auth_completes: always ((state == Authorizing) -> bounded_eventually[6] ((state == CodeReceived) || (state == Idle))) - monitored
+  assumptions:
+    server_replies: always ((state == Authorizing) -> bounded_eventually[4] (input_is(CodeReply))) - monitored
+

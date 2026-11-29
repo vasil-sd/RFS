@@ -1,0 +1,16 @@
+FAIL
+model-check summary: status=fail states=14 transitions=21 max_depth=4 reason=property-violation label=no_refresh_past_expiry step=5
+  unexpected terminations: 41
+  first unexpected: config 0 input index 1
+  monitor size: 0 bits
+  memory estimate: 476 bytes
+property violation: no_refresh_past_expiry
+  violation step: 5
+  vars at violation step: Vars { failures: 0, lockout: 0, session_ttl: 6 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { failures: 0, lockout: 0, session_ttl: 0 }
+  step 0 input=Input::LoginReq outputs=[Output::PromptPin] from=State::Idle to=State::Authenticating vars=Vars { failures: 0, lockout: 0, session_ttl: 0 }
+  step 1 input=Input::GoodPin outputs=[Output::PromptMfa] from=State::Authenticating to=State::MfaPending vars=Vars { failures: 0, lockout: 0, session_ttl: 0 }
+  step 2 input=Input::MfaOk outputs=[Output::GrantSession] from=State::MfaPending to=State::SessionActive vars=Vars { failures: 0, lockout: 0, session_ttl: 7 }
+  step 3 input=Input::Tick outputs=[] from=State::SessionActive to=State::SessionActive vars=Vars { failures: 0, lockout: 0, session_ttl: 6 }
+  step 4 input=Input::RefreshReq outputs=[Output::IssueRefreshedToken] from=State::SessionActive to=State::SessionActive vars=Vars { failures: 0, lockout: 0, session_ttl: 6 }

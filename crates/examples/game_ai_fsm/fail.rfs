@@ -1,0 +1,91 @@
+# rfs 1.0
+# game_ai_fsm - FAILING VARIANT (Phase 18 C14): the behavior-exclusion guard is removed, so the AI attacks and flees at the same time. The original spec is pass.rfs. A game-AI / character-controller state machine - the a game-AI / character-controller state machine - the
+# stimulus-driven behavior layer of an enemy NPC: Idle -> Patrol -> Alert (an enemy is
+# spotted in range) -> Chase (closing the distance) -> Attack (in range, striking) ->
+# Flee (health dropped below the threshold) -> Dead. The safety core is the
+# BEHAVIOR-EXCLUSION guard: two mutually-exclusive behaviors (attack and flee) are never
+# active at once - taking damage below the health threshold routes the AI to Flee instead
+# of letting it keep attacking while fleeing. Rationale: discrete behavior-machine mutual
+# exclusion + recovery - "never two mutually-exclusive behaviors are active at once", "the
+# AI recovers from a stuck state (bounded liveness)", and "flee triggers below a health
+# threshold (a guard invariant)".
+module game_ai_fsm {
+  enum State { Idle, Patrol, Alert, Chase, Attack, Flee, Dead }
+  initial Idle
+  terminal Dead
+
+  event Tick
+  # An enemy is spotted at the given distance.
+  event SpotEnemy(D(dist: bit<3>))
+  event LoseSight
+  # The AI takes / heals the given amount of health.
+  event TakeDamage(N(dmg: bit<3>))
+  event Heal(N(amt: bit<3>))
+
+  output PatrolCmd
+  output AlertCmd
+  output ChaseCmd
+  output AttackCmd
+  output FleeCmd
+  output Strike
+
+  # Current health (0..7); the AI flees when it drops below the threshold = 3.
+  var health: bit<3> init 7
+  # Distance to the target while alert/chasing (closes each tick).
+  var distance: bit<3> init 0
+
+  # Mutual exclusion: the AI never strikes and flees at the same time (the attack action
+  # and the flee command are mutually exclusive behaviors).
+  prop no_two_exclusive_behaviors : always (!(output_has(Strike) && output_has(FleeCmd))) ;
+  # Flee triggers below the health threshold (a guard invariant): a flee command is
+  # emitted only when the resulting health is below the threshold.
+  prop flee_below_threshold : always (output_has(FleeCmd) -> health < 3) ;
+  # The AI recovers from a stuck state: under the assumption that time passes (a Tick)
+  # or the enemy is lost (LoseSight) - the only inputs that leave Alert/Flee - an Alert
+  # or Flee state resolves to a stable behavior within bounded steps.
+  assume time_passes : always ((state == Alert || state == Flee) -> bounded_eventually[3] (input_is(Tick) || input_is(LoseSight))) ;
+  prop stuck_recovery : always ((state == Alert || state == Flee) -> bounded_eventually[4] (state == Patrol || state == Chase || state == Attack || state == Dead)) ;
+
+  # Wake up and start patrolling.
+  transition Idle on Tick { next Patrol; emit PatrolCmd; }
+  # Spot an enemy in range: go alert. Too far: keep patrolling.
+  transition Patrol on SpotEnemy(D(d)) where d <= 5 { priority 1; next Alert; set distance = d; emit AlertCmd; }
+  transition Patrol on SpotEnemy(D(d)) where d > 5 { priority 2; next Patrol; }
+  transition Patrol on Tick { next Patrol; }
+  # Alert: close the distance each tick until in range, then attack.
+  transition Alert on Tick where distance > 1 { priority 1; next Chase; set distance = distance - 1; emit ChaseCmd; }
+  transition Alert on Tick where distance <= 1 { priority 2; next Attack; emit AttackCmd; }
+  # Lost the enemy: recover to patrol (stuck-state recovery).
+  transition Alert on LoseSight { next Patrol; }
+  # Chase: keep closing until in range, then attack.
+  transition Chase on Tick where distance > 1 { priority 1; next Chase; set distance = distance - 1; }
+  transition Chase on Tick where distance <= 1 { priority 2; next Attack; emit AttackCmd; }
+  transition Chase on LoseSight { next Patrol; }
+  # Attack: keep striking while healthy.
+  transition Attack on Tick { next Attack; emit Strike; }
+  # The BEHAVIOR-EXCLUSION guard: damage below the threshold routes to Flee (leaving
+  # Attack), so the AI never attacks and flees at once.
+  transition Attack on TakeDamage(N(n)) where health - n >= 3 { priority 1; next Attack; set health = health - n; emit Strike; }
+  // DEFECT: the behavior-exclusion guard is gone - below the threshold the AI stays in
+  // Attack (still striking) AND emits FleeCmd: two exclusive behaviors at once.
+  transition Attack on TakeDamage(N(n)) where health - n < 3 && health - n > 0 { priority 2; next Attack; set health = health - n; emit Strike; emit FleeCmd; }
+  transition Attack on TakeDamage(N(n)) where health - n == 0 { priority 3; next Dead; set health = 0; }
+  # Patrol/Alert/Chase: the same flee-below-threshold guard applies.
+  transition Patrol on TakeDamage(N(n)) where health - n >= 3 { priority 1; next Patrol; set health = health - n; }
+  transition Patrol on TakeDamage(N(n)) where health - n < 3 && health - n > 0 { priority 2; next Flee; set health = health - n; emit FleeCmd; }
+  transition Patrol on TakeDamage(N(n)) where health - n == 0 { priority 3; next Dead; set health = 0; }
+  transition Alert on TakeDamage(N(n)) where health - n >= 3 { priority 1; next Alert; set health = health - n; }
+  transition Alert on TakeDamage(N(n)) where health - n < 3 && health - n > 0 { priority 2; next Flee; set health = health - n; emit FleeCmd; }
+  transition Alert on TakeDamage(N(n)) where health - n == 0 { priority 3; next Dead; set health = 0; }
+  transition Chase on TakeDamage(N(n)) where health - n >= 3 { priority 1; next Chase; set health = health - n; }
+  transition Chase on TakeDamage(N(n)) where health - n < 3 && health - n > 0 { priority 2; next Flee; set health = health - n; emit FleeCmd; }
+  transition Chase on TakeDamage(N(n)) where health - n == 0 { priority 3; next Dead; set health = 0; }
+  # Flee: recover to patrol once the threat passes (stuck-state recovery).
+  transition Flee on Tick { next Patrol; }
+  # Healing restores health but does not change the current behavior.
+  transition Patrol on Heal(N(a)) { next Patrol; set health = health + a; }
+  transition Alert on Heal(N(a)) { next Alert; set health = health + a; }
+  transition Chase on Heal(N(a)) { next Chase; set health = health + a; }
+  transition Attack on Heal(N(a)) { next Attack; set health = health + a; }
+  transition Flee on Heal(N(a)) { next Flee; set health = health + a; }
+}

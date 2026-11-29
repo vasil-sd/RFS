@@ -1,0 +1,63 @@
+# rfs 1.0
+# update_rollout - FAILING VARIANT (Phase 18 C12): the signature-verify gate is removed, so an image is staged WITHOUT a signature verdict and can be booted unverified. The original spec is pass.rfs. A software-update / deployment-rollout state machine - the a software-update / deployment-rollout state machine -
+# the A/B updater of an embedded device: Idle -> Downloading -> Verifying (the image's
+# signature is checked) -> Staged -> Canary (the new image is trialed) -> Promoted (the
+# good image is booted) or RolledBack (a failed canary reverts to the known-good image).
+# The safety core is the SIGNATURE-VERIFY gate: an image may be staged - and therefore
+# eventually booted - only after its signature verifies; a bad signature aborts the
+# rollout. Rationale: integrity + safe-rollback invariants - "no boot from an unverified
+# (bad-signature) image", "a canary failure triggers rollback (no bad promote)", and the
+# A/B switch is atomic (the rollout ends in exactly one terminal state).
+module update_rollout {
+  enum State { Idle, Downloading, Verifying, Staged, Canary, Promoted, RolledBack }
+  initial Idle
+  terminal Promoted
+  terminal RolledBack
+
+  event StartUpdate
+  # The downloaded image arrives, carrying its claimed hash.
+  event ImageReady(H(hash: bit<4>))
+  event SigOk
+  event SigBad
+  event BeginCanary
+  event CanaryHealthy
+  event CanaryFailed
+  event Tick
+
+  output FetchImage
+  output VerifySig
+  output StageImage
+  output AbortUpdate
+  output BootImage
+  output RollbackBoot
+
+  # The hash of the image under verification (carried from the download).
+  var image_hash: bit<4> init 0
+  # True once the image's signature has verified (the only thing that may be booted).
+  var verified: bool init false
+
+  # Integrity: an image is booted only after its signature verified - no boot from an
+  # unverified (bad-signature) image.
+  prop no_boot_from_unverified : always (output_has(BootImage) -> verified) ;
+
+  # Start a rollout: fetch a new image.
+  transition Idle on StartUpdate { next Downloading; emit FetchImage; }
+  transition Idle on Tick { next Idle; }
+  // DEFECT: the signature-verify gate is gone - the image is staged WITHOUT a signature
+  // verdict (verified stays false), so it can be promoted and booted unverified.
+  transition Downloading on ImageReady(H(h)) { next Staged; set image_hash = h; emit StageImage; }
+  transition Downloading on Tick { next Downloading; }
+  # The SIGNATURE-VERIFY gate: only a verified signature may stage the image.
+  transition Verifying on SigOk { next Staged; set verified = true; emit StageImage; }
+  # A bad signature aborts the rollout (the known-good image stays in place).
+  transition Verifying on SigBad { next Idle; emit AbortUpdate; }
+  transition Verifying on Tick { next Verifying; }
+  # Stage the verified image for canary trial.
+  transition Staged on BeginCanary { next Canary; }
+  transition Staged on Tick { next Staged; }
+  # A healthy canary promotes and boots the new image.
+  transition Canary on CanaryHealthy { next Promoted; emit BootImage; }
+  # A failed canary rolls back to the known-good image (no bad promote).
+  transition Canary on CanaryFailed { next RolledBack; emit RollbackBoot; }
+  transition Canary on Tick { next Canary; }
+}

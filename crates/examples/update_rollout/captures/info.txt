@@ -1,0 +1,28 @@
+module update_rollout
+  initial state: Idle
+  enums:
+    State: Idle, Downloading, Verifying, Staged, Canary, Promoted, RolledBack
+  events:
+    StartUpdate: StartUpdate
+    ImageReady: H(hash: bit<4>)
+    SigOk: SigOk
+    SigBad: SigBad
+    BeginCanary: BeginCanary
+    CanaryHealthy: CanaryHealthy
+    CanaryFailed: CanaryFailed
+    Tick: Tick
+  outputs:
+    FetchImage: FetchImage
+    VerifySig: VerifySig
+    StageImage: StageImage
+    AbortUpdate: AbortUpdate
+    BootImage: BootImage
+    RollbackBoot: RollbackBoot
+  variables:
+    image_hash: bit<4> = 0
+    verified: bool = false
+  transitions: 12
+  properties:
+    no_boot_from_unverified: always (output_has(BootImage) -> verified) - monitored
+  assumptions: (none)
+

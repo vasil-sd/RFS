@@ -1,0 +1,15 @@
+FAIL
+model-check summary: status=fail states=34 transitions=52 max_depth=3 reason=property-violation label=no_boot_from_unverified step=4
+  unexpected terminations: 383
+  first unexpected: config 0 input index 1
+  monitor size: 0 bits
+  memory estimate: 1122 bytes
+property violation: no_boot_from_unverified
+  violation step: 4
+  vars at violation step: Vars { image_hash: 0, verified: false }
+counterexample trace:
+  initial state=State::Idle vars=Vars { image_hash: 0, verified: false }
+  step 0 input=Input::StartUpdate outputs=[Output::FetchImage] from=State::Idle to=State::Downloading vars=Vars { image_hash: 0, verified: false }
+  step 1 input=Input::ImageReady_H { hash: 0 } outputs=[Output::StageImage] from=State::Downloading to=State::Staged vars=Vars { image_hash: 0, verified: false }
+  step 2 input=Input::BeginCanary outputs=[] from=State::Staged to=State::Canary vars=Vars { image_hash: 0, verified: false }
+  step 3 input=Input::CanaryHealthy outputs=[Output::BootImage] from=State::Canary to=State::Promoted vars=Vars { image_hash: 0, verified: false }

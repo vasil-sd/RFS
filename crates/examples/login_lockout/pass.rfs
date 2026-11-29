@@ -1,0 +1,79 @@
+# rfs 1.0
+# login_lockout (Phase 18 C11): an authentication / login-lockout state machine - the
+# discrete auth flow of a PIN-protected device with MFA: Idle -> Authenticating (PIN
+# entry, failures counted) -> MfaPending (the MFA step must complete before success) ->
+# SessionActive (a session with a bounded lifetime that can be refreshed WITHIN the
+# window) -> Expired; three bad PINs (or a failed MFA) engage LOCKOUT, which releases
+# only after the cooldown elapses. The safety core is the SESSION-EXPIRY guard on
+# refresh: a session that has reached the end of its window cannot be refreshed into
+# continued access - it expires. Rationale: auth-state safety + timers - "lockout engages
+# after N failures and releases only after the cooldown", "a session expires and cannot be
+# refreshed past its window (bounded validity)", and "MFA must complete before success".
+module login_lockout {
+  enum State { Idle, Authenticating, MfaPending, SessionActive, Locked, Expired }
+  initial Idle
+  terminal Expired
+
+  event LoginReq
+  event GoodPin
+  event BadPin
+  event MfaOk
+  event MfaFail
+  event RefreshReq
+  event Tick
+
+  output PromptPin
+  output PromptMfa
+  output GrantSession
+  output IssueRefreshedToken
+  output RejectRefresh
+  output LockEngaged
+  output UnlockReady
+
+  # Consecutive bad PINs in the current attempt (lockout engages at the threshold = 3).
+  var failures: bit<2> init 0
+  # Cooldown countdown while locked (release only when it elapses).
+  var lockout: bit<3> init 0
+  # Remaining lifetime of the active session (a refresh rotates it to a fresh full window).
+  var session_ttl: bit<4> init 0
+
+  # Bounded validity: a refresh is honored only WITHIN the window and rotates the token
+  # to a fresh full window - a session that reached the end of its window is Expired,
+  # never refreshed into continued access (an unrotated refresh at any remaining
+  # lifetime, including past expiry, violates this).
+  prop no_refresh_past_expiry : always (output_has(IssueRefreshedToken) -> session_ttl == 7) ;
+  # The session lifetime never exceeds the window (a refresh resets to exactly the
+  # window, it does not extend beyond it).
+  prop session_validity_bounded : always (state == SessionActive -> session_ttl <= 7) ;
+  # The lockout cooldown never exceeds its initial value (it only counts down; release
+  # happens exactly when it has fully elapsed).
+  prop lockout_cooldown_bounded : always (state == Locked -> lockout <= 4) ;
+
+  # Start an authentication attempt.
+  transition Idle on LoginReq { next Authenticating; set failures = 0; emit PromptPin; }
+  transition Idle on Tick { next Idle; }
+  # A good PIN advances to the MFA step (MFA must complete before success).
+  transition Authenticating on GoodPin { next MfaPending; emit PromptMfa; }
+  # Below the threshold: count the failure and keep prompting.
+  transition Authenticating on BadPin where failures + 1 < 3 { priority 1; next Authenticating; set failures = failures + 1; emit PromptPin; }
+  # The failure threshold: engage lockout with a cooldown.
+  transition Authenticating on BadPin where failures + 1 >= 3 { priority 2; next Locked; set lockout = 4; emit LockEngaged; }
+  # An abandoned attempt times out back to idle.
+  transition Authenticating on Tick { next Idle; set failures = 0; }
+  # MFA success grants a session with a bounded lifetime.
+  transition MfaPending on MfaOk { next SessionActive; set session_ttl = 7; emit GrantSession; }
+  # A failed MFA engages lockout as well.
+  transition MfaPending on MfaFail { next Locked; set lockout = 4; emit LockEngaged; }
+  transition MfaPending on Tick { next Idle; set failures = 0; }
+  # The session lifetime counts down; at zero the session EXPIRES.
+  transition SessionActive on Tick where session_ttl > 0 { priority 1; next SessionActive; set session_ttl = session_ttl - 1; }
+  transition SessionActive on Tick where session_ttl == 0 { priority 2; next Expired; }
+  # The SESSION-EXPIRY guard: a refresh is honored only WITHIN the window, and it rotates
+  # the token to a fresh full window (no reuse past expiry).
+  transition SessionActive on RefreshReq where session_ttl > 0 { priority 1; next SessionActive; set session_ttl = 7; emit IssueRefreshedToken; }
+  # A refresh at the end of the window is rejected and the session expires.
+  transition SessionActive on RefreshReq where session_ttl == 0 { priority 2; next Expired; emit RejectRefresh; }
+  # The lockout cooldown counts down; release only when it elapses.
+  transition Locked on Tick where lockout > 0 { priority 1; next Locked; set lockout = lockout - 1; }
+  transition Locked on Tick where lockout == 0 { priority 2; next Idle; emit UnlockReady; }
+}

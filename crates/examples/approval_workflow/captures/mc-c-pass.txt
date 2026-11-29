@@ -1,0 +1,6 @@
+PASS (complete)
+model-check summary: status=pass-complete states=134 transitions=244 max_depth=14
+  unexpected terminations: 246
+  first unexpected: config 0 input index 1
+  monitor size: 0 bits
+  memory estimate: 4556 bytes

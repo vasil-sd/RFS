@@ -1,0 +1,26 @@
+module fw_conntrack
+  initial state: New
+  enums:
+    State: New, Established, Related, Invalid, Reaped
+  events:
+    OutPacket: T(src: bit<4>, dst: bit<4>)
+    InReply: T(src: bit<4>, dst: bit<4>)
+    InNewFlow: InNewFlow
+    RelatedEvt: RelatedEvt
+    Tick: Tick
+  outputs:
+    AllowOut: AllowOut
+    AllowReply: AllowReply
+    DropPacket: DropPacket
+    TrackRelated: TrackRelated
+    ReapEntry: ReapEntry
+  variables:
+    idle: bit<4> = 15
+    outbound_seen: bool = false
+  transitions: 18
+  properties:
+    no_outside_reply_to_new: always ((state == Established) -> outbound_seen) - monitored
+    related_tracked_to_parent: always ((state == Related) -> outbound_seen) - monitored
+    new_flow_resolves: always ((state == New) -> bounded_eventually[17] ((state != New))) - monitored
+  assumptions: (none)
+

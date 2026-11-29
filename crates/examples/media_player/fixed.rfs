@@ -1,0 +1,83 @@
+# rfs 1.0
+# media_player (Phase 18 C13): a media-player UI state machine - Stopped -> Buffering
+# (the buffer is primed) -> Playing (position advances, the buffer drains) -> Paused (the
+# exact position is preserved) -> Seeking (a seek is honored only with buffer headroom) ->
+# Ended; an underrun (the buffer empties while playing) faults to Error, which is always
+# recoverable to Stopped. The safety core is the BUFFER-UNDRUN guard on seek: a seek is
+# honored only when the buffer has headroom - honoring a seek during an underrun would
+# drop the stream mid-frame. Rationale: a familiar UI machine with real invariants - "no
+# seek is honored during a buffer underrun", "a pause preserves the exact position", and
+# "an error is always recoverable to stopped (no dead state)".
+module media_player {
+  enum State { Stopped, Buffering, Playing, Paused, Seeking, Ended, Error }
+  initial Stopped
+  terminal Ended
+
+  event Play
+  event Pause
+  # A seek request carrying the target position.
+  event Seek(S(to: bit<2>))
+  event Eof
+  event StopReq
+  event Recover
+  event Tick
+
+  output StartPlayback
+  output SeekHonored
+  output SeekDeferred
+  output PauseEngaged
+  output ResumePlayback
+  output EndReached
+  output UnderrunFault
+  output Recovered
+
+  # Buffer level (0..7); playback starts once it is primed to the threshold = 4.
+  var buffer: bit<3> init 0
+  # Current play position (the stream is 4 units long).
+  var position: bit<2> init 0
+  # The target of a pending seek.
+  var target: bit<2> init 0
+  # Where the position was when playback paused (the pause-preservation witness).
+  var paused_at: bit<2> init 0
+
+  # No seek is honored during a buffer underrun: an honored seek always had headroom.
+  prop no_seek_during_underrun : always (output_has(SeekHonored) -> buffer >= 2) ;
+  # A pause preserves the exact position: while paused, the position equals where we
+  # paused (nothing moves it).
+  prop pause_preserves_position : always (state == Paused -> position == paused_at) ;
+  # An error is always recoverable to stopped (no dead state): under the assumption that
+  # a recovery arrives, Error leaves within bounded steps.
+  assume recover_arrives : always (state == Error -> bounded_eventually[2] (input_is(Recover))) ;
+  prop error_recoverable : always (state == Error -> bounded_eventually[4] (state == Stopped)) ;
+
+  # Start playback: prime the buffer first.
+  transition Stopped on Play { next Buffering; set buffer = 0; }
+  transition Stopped on Tick { next Stopped; }
+  # Fill the buffer until it is primed, then start playing.
+  transition Buffering on Tick where buffer < 4 { priority 1; next Buffering; set buffer = buffer + 1; }
+  transition Buffering on Tick where buffer >= 4 { priority 2; next Playing; emit StartPlayback; }
+  transition Buffering on StopReq { next Stopped; }
+  # Play: advance the position and drain the buffer.
+  transition Playing on Tick where buffer > 0 { priority 1; next Playing; set position = position + 1; set buffer = buffer - 1; }
+  # An underrun (the buffer empties while playing) faults.
+  transition Playing on Tick where buffer == 0 { priority 2; next Error; emit UnderrunFault; }
+  # The BUFFER-UNDRUN guard: a seek is honored only with buffer headroom.
+  transition Playing on Seek(S(to)) where buffer >= 2 { priority 1; next Seeking; set target = to; emit SeekHonored; }
+  # A seek during low buffer is deferred (the stream keeps playing).
+  transition Playing on Seek(S(to)) where buffer < 2 { priority 2; next Playing; emit SeekDeferred; }
+  # Pause preserves the exact position (nothing moves it while paused).
+  transition Playing on Pause { next Paused; set paused_at = position; emit PauseEngaged; }
+  transition Playing on Eof { next Ended; emit EndReached; }
+  transition Playing on StopReq { next Stopped; }
+  # While paused the position is frozen; resume continues from it.
+  transition Paused on Tick { next Paused; }
+  transition Paused on Play { next Playing; emit ResumePlayback; }
+  transition Paused on Seek(S(to)) { next Paused; emit SeekDeferred; }
+  transition Paused on StopReq { next Stopped; }
+  # A seek completes by jumping to the target.
+  transition Seeking on Tick { next Playing; set position = target; }
+  transition Seeking on StopReq { next Stopped; }
+  # An error is always recoverable to stopped (no dead state).
+  transition Error on Recover { next Stopped; emit Recovered; }
+  transition Error on Tick { next Error; }
+}

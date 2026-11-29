@@ -1,0 +1,77 @@
+# rfs 1.0
+# oauth2_authcode (Phase 18 C9): the OAuth2 (RFC 6749) authorization-code grant as a
+# per-client state machine - Idle -> Authorizing (a redirect is sent carrying a freshly
+# generated state parameter) -> CodeReceived (the authorization server's reply echoed a
+# MATCHING state, so the code is accepted) -> TokenIssued (the code was exchanged for an
+# access token with a bounded lifetime) -> Revoked. The safety core is the STATE-CHECK
+# guard: a token may be issued only after a code reply whose state parameter matches the
+# one we generated - this is what defeats the CSRF / code-injection attack on the grant.
+# Rationale: staged credential exchange with a CSRF/replay invariant - "no token without
+# a valid code AND a matching state", "a refresh rotates the token (no reuse)", and
+# "revocation is honored" (the revoked state is terminal).
+module oauth2_authcode {
+  enum State { Idle, Authorizing, CodeReceived, TokenIssued, Revoked }
+  initial Idle
+  terminal Revoked
+
+  event StartAuth
+  # The authorization server's reply: it echoes the state parameter and carries the code.
+  event CodeReply(R(state: bit<3>, code: bit<3>))
+  event ExchangeReq
+  event RefreshReq
+  event RevokeReq
+  event Tick
+
+  output SendRedirect
+  output RejectCode
+  output IssueToken(Code(code: bit<3>))
+  output IssueRefreshedToken
+  output RejectRefresh
+  output TokenExpired
+  output RevokeAck
+
+  # The state parameter we generated for the current authorization attempt.
+  var expected_state: bit<3> init 0
+  # The authorization code received from a state-matched reply (carried to the exchange).
+  var code: bit<3> init 0
+  # True iff the most recent code reply carried our state parameter (the CSRF witness).
+  var state_matched: bool init false
+  # Remaining lifetime of the issued token (a refresh rotates it to a fresh full window).
+  var token_ttl: bit<3> init 0
+
+  # A token is issued only after a code reply whose state matched (no token without a
+  # valid code AND a matching state - the CSRF safety core).
+  prop no_token_without_matching_state : always (output_has(IssueToken) -> state_matched) ;
+  # Same-step correlation (task 5B binding): a code reply that is REJECTED on the spot
+  # always carried a MISMATCHED state parameter. The bind s is captured by input_is and
+  # used in the same sample; RejectCode is emitted only by the mismatch arm.
+  prop rejected_reply_mismatched : always (input_is(CodeReply(R(s, c))) && output_has(RejectCode) -> s != expected_state) ;
+  # A refresh ROTATES the token: a refreshed token always carries a fresh full window.
+  prop refresh_rotates : always (output_has(IssueRefreshedToken) -> token_ttl == 7) ;
+  # The authorization attempt completes: under the assumption that the server replies,
+  # we leave Authorizing within bounded steps (matched reply -> CodeReceived, mismatched
+  # -> rejected back to Idle).
+  assume server_replies : always (state == Authorizing -> bounded_eventually[4] (input_is(CodeReply))) ;
+  prop auth_completes : always (state == Authorizing -> bounded_eventually[6] (state == CodeReceived || state == Idle)) ;
+
+  # Start the flow: generate a fresh state parameter and send the authorization redirect.
+  transition Idle on StartAuth { next Authorizing; set expected_state = 5; set state_matched = false; emit SendRedirect; }
+  transition Idle on Tick { next Idle; }
+  # The STATE-CHECK guard: accept the code only when the echoed state matches ours.
+  transition Authorizing on CodeReply(R(s, c)) where s == expected_state { priority 1; next CodeReceived; set code = c; set state_matched = true; }
+  # A mismatched state is rejected on the spot and the flow restarts (CSRF defense).
+  transition Authorizing on CodeReply(R(s, c)) where s != expected_state { priority 2; next Idle; emit RejectCode; }
+  transition Authorizing on Tick { next Authorizing; }
+  # Exchange the accepted code for an access token with a bounded lifetime.
+  transition CodeReceived on ExchangeReq { next TokenIssued; set token_ttl = 7; emit IssueToken(Code(code)); }
+  transition CodeReceived on Tick { next CodeReceived; }
+  # A refresh ROTATES the token to a fresh full window (no reuse of the expiring one).
+  transition TokenIssued on RefreshReq where token_ttl > 0 { priority 1; next TokenIssued; set token_ttl = 7; emit IssueRefreshedToken; }
+  # A refresh past the window is rejected (the expired token cannot be revived).
+  transition TokenIssued on RefreshReq where token_ttl == 0 { priority 2; next TokenIssued; emit RejectRefresh; }
+  transition TokenIssued on Tick where token_ttl > 0 { priority 1; next TokenIssued; set token_ttl = token_ttl - 1; }
+  # The token expires: a new authorization flow is required.
+  transition TokenIssued on Tick where token_ttl == 0 { priority 2; next Idle; emit TokenExpired; }
+  # Revocation is honored: the session ends in the terminal Revoked state.
+  transition TokenIssued on RevokeReq { next Revoked; emit RevokeAck; }
+}

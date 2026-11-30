@@ -117,8 +117,16 @@ C mod 2^N) - is the ONLY explicitness mechanism and suppresses R4 diagnostics.
 Bitwise operations on negative constants use the unsigned two's-complement
 representation of the constant (full precision). Comparisons require identical
 types or a constant against a vector (rule R4 applies); logical operators
-require boolean operands. Guard, formula expression atoms, and assignment
-values must type-check as shown above.
+require boolean operands. (R6) assignment values: the value expression's type
+must be IDENTICAL to the target variable's declared type - `bit<N>` with equal
+N, the same enum type, or bool; a constant-expression value is checked by rule
+R4 against that width. A width change is possible ONLY through the explicit
+`bit<N>(...)` cast (R5) - an uncast mismatched assignment is a validation error
+naming the cast escape (task 6A: before this rule, a bare path value skipped
+every typing site, so `set y = x` with `x: bit<3>` and `y: bit<2>` validated,
+and the engines disagreed - ref_mc and production stored the unmasked value,
+the generated MC engines masked it, and SMT-bounded panicked). Guard, formula
+expression atoms, and assignment values must type-check as shown above.
 
 [^c-ub]: Historical divergence, RESOLVED by Phase 6 task 2a (found in the
     Phase 6 task 1 cross-check pass). The RUST backend implements the table
@@ -230,7 +238,9 @@ and a new valuation `v'`. Variable updates are SIMULTANEOUS: every assignment
 right-hand side is evaluated against the OLD valuation `v` (generated code uses
 temporary locals in both backends), then all assignments are applied together.
 There is no sequential dependency between assignments in one transition, and a
-transition may not assign the same variable twice (parse error).
+transition may not assign the same variable twice (parse error). Each
+assignment's value must type-check as IDENTICAL to the target variable's
+declared type (rule R6, section 2.2) - no implicit conversion.
 
 The step relation is:
 

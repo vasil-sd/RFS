@@ -1565,6 +1565,11 @@ fn collect_paths(e: &Expr, out: &mut HashSet<String>) {
             collect_paths(left, out);
             collect_paths(right, out);
         }
+        // Task 6A: a cast wraps its operand - the reference inside still counts
+        // (plan.rs's twin has this arm; without it ref_mc abstracts a field that
+        // is used only through a bit<N>(...) cast, diverging from the generated
+        // engines' state space).
+        Expr::Cast { expr, .. } => collect_paths(expr, out),
         _ => {}
     }
 }

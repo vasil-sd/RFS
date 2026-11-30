@@ -1,0 +1,17 @@
+# Explicit-cast assignment (task 6A): the ONLY way to assign a value of one width to a
+# variable of another is the task-3L `bit<N>(…)` cast - an explicit conversion the user
+# wrote and can see. The counter machine counts down from 7; when it reaches zero it
+# wraps to the low two bits of a wider tick counter via the cast (the implicit-truncation
+# defect class is now impossible: every width change is spelled out).
+module cast_assignment {
+  enum State { Running, Done }
+  initial Running
+  terminal Done
+  event Tick(T(tick: bit<3>))
+  var countdown: bit<3> init 7
+  var low_bits: bit<2> init 0
+  # The countdown never exceeds its width (it only decreases).
+  prop countdown_bounded : always (countdown <= 7) ;
+  transition Running on Tick(T(tick)) where countdown > 0 { priority 1; next Running; set countdown = countdown - 1; set low_bits = bit<2>(tick); }
+  transition Running on Tick(T(tick)) where countdown == 0 { priority 2; next Done; set low_bits = bit<2>(tick); }
+}

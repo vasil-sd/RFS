@@ -285,7 +285,11 @@ set a = b;
 set b = a;   # swap, not "a then a"
 ```
 
-Assigning the same variable twice in one body is a parse error.
+Assigning the same variable twice in one body is a parse error. An assignment's
+value must have the SAME type as the target variable (`bit<N>` with equal N,
+the same enum, or bool) - there is no implicit conversion: `set y = x` with
+`x: bit<3>` and `y: bit<2>` is a validation error naming the cast escape
+(`set y = bit<2>(x);`).
 
 ### Priorities and firing order
 
@@ -396,8 +400,12 @@ Typing rules (explicit - no implicit conversions, no silent precision loss):
 The `bit<N>(expr)` cast is the ONLY way to change a value's width: it
 zero-extends or truncates to the low N bits, and its operand must be a
 bitvector (a constant expression IS a legal operand - the cast is an explicit
-conversion; for any constant C, `bit<N>(C)` = C mod 2^N). Converting a
-constant to a bitvector WITHOUT a cast follows strict rules:
+conversion; for any constant C, `bit<N>(C)` = C mod 2^N). This applies to
+variable initializers AND assignment values: an uncast width change in a `set`
+is rejected (`set y = x` with `x: bit<3>`, `y: bit<2>` errors; `set y =
+bit<2>(x);` is the explicit form). Converting a
+constant to a bitvector WITHOUT a cast follows strict rules (at initializers
+AND assignment sites):
 
 - a POSITIVE constant that does not fit the target width is an ERROR unless
   explicitly cast: `var a: bit<2> init (2 + 2);` is rejected, while

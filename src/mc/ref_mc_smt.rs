@@ -233,16 +233,24 @@ fn se_to_z3(
             }
         }
         // Explicit conversion cast (task 3L): zero-extension / truncation of the
-        // operand to `width` bits.
+        // operand to `width` bits. The inner renders at its NATURAL width for
+        // vars/binaries (the expected override only affects constants), so the
+        // conversion is a no-op, an extract, or a zero-ext depending on the
+        // rendered size (task 6A: the old bvand-mask assumed the inner was
+        // already at `width` bits and panicked on any wider/narrower operand).
         Se::Cast { width, inner } => {
             let c = se_to_z3(inner, spec, sv, class, Some(*width), bool_as_bv);
-            let m = if *width >= 128 {
-                u128::MAX
-            } else {
-                (1u128 << width) - 1
-            };
             match c {
-                SeAst::V(v) => SeAst::V(v.bvand(&BV::from_u64(m as u64, *width))),
+                SeAst::V(v) => {
+                    let w1 = v.get_size();
+                    if *width == w1 {
+                        SeAst::V(v)
+                    } else if *width < w1 {
+                        SeAst::V(v.extract(*width - 1, 0))
+                    } else {
+                        SeAst::V(v.zero_ext(*width - w1))
+                    }
+                }
                 SeAst::B(_) => unreachable!("cast of a bool-typed expression"),
             }
         }

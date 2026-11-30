@@ -239,18 +239,33 @@ fn render_se_rust(
             }
         }
         // Explicit conversion cast (task 3L): zero-extension / truncation of the
-        // operand to `width` bits.
+        // operand to `width` bits. The inner renders at its NATURAL width for
+        // vars/binaries (the expected override only affects constants), so the
+        // conversion is a no-op, an extract, or a zero-ext depending on that
+        // width (task 6A: the old bvand-mask assumed the inner was already at
+        // `width` bits and panicked on any wider/narrower operand).
         Se::Cast { width, inner } => {
             let c = render_se_rust(inner, spec, Some(*width), class, false, step, r);
-            let m = if *width >= 128 {
-                u128::MAX
+            let w1 = if matches!(se_type(inner, spec), SeType::IntLit) {
+                *width
             } else {
-                (1u128 << width) - 1
+                se_type(inner, spec).width()
             };
-            r.push(format!(
-                "let e{}: BV = {c}.bvand(&BV::from_u64({}u64, {width}));",
-                r.n, m as u64
-            ))
+            if w1 == *width {
+                r.push(format!("let e{}: BV = {c};", r.n))
+            } else if w1 > *width {
+                r.push(format!(
+                    "let e{}: BV = {c}.extract({}u32, 0u32);",
+                    r.n,
+                    width - 1
+                ))
+            } else {
+                r.push(format!(
+                    "let e{}: BV = {c}.zero_ext({}u32);",
+                    r.n,
+                    width - w1
+                ))
+            }
         }
         Se::State => r.push(format!("let e{}: BV = {};", r.n, state_leaf(step))),
         Se::Var(j) => {
@@ -1760,18 +1775,33 @@ fn render_se_c(
             }
         }
         // Explicit conversion cast (task 3L): zero-extension / truncation of the
-        // operand to `width` bits.
+        // operand to `width` bits. The inner renders at its NATURAL width for
+        // vars/binaries (the expected override only affects constants), so the
+        // conversion is a no-op, an extract, or a zero-ext depending on that
+        // width (task 6A: the old bvand-mask assumed the inner was already at
+        // `width` bits and panicked on any wider/narrower operand).
         Se::Cast { width, inner } => {
             let c = render_se_c(inner, spec, Some(*width), class, false, step, r);
-            let m = if *width >= 64 {
-                u64::MAX
+            let w1 = if matches!(se_type(inner, spec), SeType::IntLit) {
+                *width
             } else {
-                (1u64 << width) - 1
+                se_type(inner, spec).width()
             };
-            r.push(format!(
-                "Z3_ast e{} = Z3_mk_bvand(c, {c}, z3_num(c, {width}u, {}ull));",
-                r.n, m
-            ))
+            if w1 == *width {
+                r.push(format!("Z3_ast e{} = {c};", r.n))
+            } else if w1 > *width {
+                r.push(format!(
+                    "Z3_ast e{} = Z3_mk_extract(c, {}u, 0u, {c});",
+                    r.n,
+                    width - 1
+                ))
+            } else {
+                r.push(format!(
+                    "Z3_ast e{} = Z3_mk_zero_ext(c, {}u, {c});",
+                    r.n,
+                    width - w1
+                ))
+            }
         }
         Se::State => {
             if base {

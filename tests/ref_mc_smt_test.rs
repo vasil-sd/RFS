@@ -500,6 +500,20 @@ fn task5d_terminal_state_pass_within_bound_all_engines() {
 }
 
 #[test]
+fn task6a_cast_assignments_pass_within_bound_all_engines() {
+    // Task 6A: explicit-cast assignments (`set low_bits = bit<2>(tick)`) and
+    // cast-bearing properties must run on ALL THREE smt-bounded engines with
+    // byte-identical output. Before the Cast-arm fix, every engine panicked in
+    // z3 (bvand across mismatched widths) on exactly these specs - spec 52 has
+    // been latent since task 3L, spec 55 is the new cast-assignment example.
+    for name in ["52_explicit_casts.rfs", "55_cast_assignment.rfs"] {
+        let src = std::fs::read_to_string(root().join("examples/valid").join(name))
+            .unwrap_or_else(|e| panic!("read {name}: {e}"));
+        parity_task1a(&src, name, false, |_| 0);
+    }
+}
+
+#[test]
 fn ref_smt_accepts_assumption_and_on_error_specs() {
     // Task 3C: the old shared rejections are gone - specs with assumptions or
     // on_error blocks now run. The pre-3C error strings must not resurface.

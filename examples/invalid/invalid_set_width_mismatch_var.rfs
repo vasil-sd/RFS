@@ -1,0 +1,13 @@
+# rfs 1.0
+# Assignment width mismatch, plain var-to-var (task 6A): a is bit<3>, b is bit<2>. Proves
+# the gap class is not binding-specific - any value expression whose type differs from the
+# target variable's declared type is rejected. (The fix would be `set b = bit<2>(a);`.)
+module m {
+  enum State { A, B }
+  initial A
+  event E
+  var a: bit<3> init 0 ;
+  var b: bit<2> init 0 ;
+  transition A on E { next B; set a = 7; set b = a; }
+  transition B on E { next A; }
+}

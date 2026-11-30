@@ -91,7 +91,12 @@ and per-transition messages with `transition #<index>`):
      environment's pattern bindings left-to-right, so guards can reference
      them (see the typing section);
    - the guard, if present, type-checks AND is bool (`must_bool`);
-   - each `set` target exists as a module variable and its value type-checks;
+   - each `set` target exists as a module variable, its value type-checks, AND
+     the value's type is IDENTICAL to the target's declared type (equal `bit<N>`
+     width, same enum, or bool; a constant-expression value goes through rule R4)
+     - an uncast width mismatch is an error naming the `bit<N>(...)` cast escape
+     (task 6A: before this, a bare path value skipped every typing site and the
+     engines disagreed on the stored value);
    - each emit conforms to its output constructor
      (`src/lang/validator.rs::validate_output_expr`).
 7. **Priority/ambiguity ladder** (per state, pairwise over transitions):

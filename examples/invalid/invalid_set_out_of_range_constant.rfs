@@ -1,0 +1,14 @@
+# rfs 1.0
+# Rule 4 at a set site (task 6A): the constant 5 does not fit bit<2>, and there is no
+# explicit cast. Rule 4 was enforced at init/compare/arith/shift sites by task 3L but NOT
+# at assignment sites - `set y = 5` on a bit<2> var validated and ref_mc stored the
+# unmasked 5 while the generated MC engines masked it to 1. Now a validation error naming
+# the value, the width, and the cast escape. (The fix would be `set y = bit<2>(5);`.)
+module m {
+  enum State { A, B }
+  initial A
+  event E
+  var y: bit<2> init 0 ;
+  transition A on E { next B; set y = 5; }
+  transition B on E { next A; }
+}

@@ -1,4 +1,4 @@
-<!-- llm-budget: 1551 -->
+<!-- llm-budget: 1560 -->
 # RFS Test Structure - function and type inventory
 
 Complete, dependency-annotated inventory of every function and every data
@@ -873,6 +873,15 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/lang/validator.rs::tests::task5b_type_identity_by_name_is_enforced | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: type identity by name holds at expression uses AND pattern-position constraints; a cross-width use is a type-identity error (no implicit conversion - task 3L cast required) |  |
 | src/lang/validator.rs::tests::task5b_degenerate_same_name_different_group_is_a_warning | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: the degenerate same-name-different-group conjunction is a validator WARNING, not an error (at most one input fires per sample, so the conjunction can never hold) |  |
 | src/lang/validator.rs::tests::task5b_structural_validation_still_holds | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: 4Bs structural validation still holds - a bind must name a real field; arity/unit-struct/fit unchanged |  |
+| src/lang/validator.rs::tests::set_width_mismatch_binding_is_an_error_naming_the_cast |  | Inline unit tests, Validator | behavior pinning | a bit<3> pattern binding assigned to a bit<2> var is a validation error naming the bit<2>(...) cast escape (task 6A) |  |
+| src/lang/validator.rs::tests::set_width_mismatch_plain_var_is_an_error |  | Inline unit tests, Validator | behavior pinning | plain var-to-var width mismatch (bit<3> into bit<2>) is the same error - the gap class is not binding-specific (task 6A) |  |
+| src/lang/validator.rs::tests::set_out_of_range_constant_is_a_rule4_error |  | Inline unit tests, Validator | behavior pinning | set y:bit<2> = 5 is a rule-4 error naming the cast escape - const-fit now applies at set sites, not just init (task 6A) |  |
+| src/lang/validator.rs::tests::set_negative_fitting_constant_is_a_warning_not_an_error |  | Inline unit tests, Validator | behavior pinning | set y:bit<3> = -1 validates with the two's-complement warning surfaced via module_warnings (task 6A) |  |
+| src/lang/validator.rs::tests::set_negative_not_fitting_constant_is_an_error |  | Inline unit tests, Validator | behavior pinning | set y:bit<2> = -3 is a rule-4 error (two's-complement form needs 3 bits) naming the cast escape (task 6A) |  |
+| src/lang/validator.rs::tests::set_explicit_cast_assignment_validates_and_suppresses |  | Inline unit tests, Validator | behavior pinning | bit<2>(x) on a bit<3> binding and bit<2>(5) validate with no error and no warning - the cast is the only explicitness mechanism (task 6A) |  |
+| src/lang/validator.rs::tests::set_equal_width_assignments_still_validate |  | Inline unit tests, Validator | behavior pinning | equal-width path/binding/enum-path/bool assignments and fitting constants still validate - no over-rejection (task 6A) |  |
+| src/lang/validator.rs::tests::set_cross_enum_assignment_is_an_error |  | Inline unit tests, Validator | behavior pinning | assigning one enum type to a var of another is an error (task 6A) |  |
+| src/lang/validator.rs::tests::set_bool_vs_bit_assignment_is_an_error |  | Inline unit tests, Validator | behavior pinning | bool into bit<1> (and the reverse) is a type-mismatch error - no implicit bool/bit conversion (task 6A) |  |
 | src/json/json_rw.rs::tests::writer_escapes_specials | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | quote/backslash and the six control escapes render as \" \\ \b \t \n \f \r. |  |
 | src/json/json_rw.rs::tests::writer_escapes_control_chars_as_u00xx | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | U+0001 and U+001B become \u00XX; DEL (0x7F) stays raw - JSON only mandates escaping U+0000..=U+001F. |  |
 | src/json/json_rw.rs::tests::writer_keeps_non_ascii_raw | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | non-ASCII text (accented, arrow, CJK, emoji) is emitted unescaped. |  |

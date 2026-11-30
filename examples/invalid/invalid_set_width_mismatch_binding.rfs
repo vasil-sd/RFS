@@ -1,0 +1,14 @@
+# rfs 1.0
+# Assignment width mismatch (task 6A): the pattern binding x is bit<3> but the target
+# variable y is bit<2>. A bare path value skips every binary-op typing site, so no check
+# ever ran - ref_mc stored the unmasked value while the generated MC engines masked it
+# (different state spaces), and SMT-bounded panicked. Now a validation error naming the
+# cast escape. (The fix would be `set y = bit<2>(x);`.)
+module m {
+  enum State { A, B }
+  initial A
+  event E(V(x: bit<3>))
+  var y: bit<2> init 0 ;
+  transition A on E(V(x)) { next B; set y = x; }
+  transition B on E(V(x)) { next A; }
+}

@@ -499,7 +499,12 @@ Supported:
 - the explicit conversion cast: `bit<N>(expr)` - zero-extension or high-bit
   truncation of a bitvector (a constant expression is a legal operand - the
   cast IS the explicit conversion); tightest binding, exactly one primary
-  operand (`bit<4> a + b` = `(bit<4> a) + b`; `bit<4> -a` does not parse);
+  operand (`bit<4> a + b` = `(bit<4> a) + b`; `bit<4> -a` does not parse).
+  It is the ONLY width-change mechanism anywhere, including `set` assignments:
+  an assignment value must type-check as IDENTICAL to the target variable's
+  declared type (equal `bit<N>` width, same enum, or bool; constants per rule
+  R4) - an uncast mismatch is a validation error naming the cast escape
+  (task 6A);
 - boolean operators: `!`, `&&`, `||`;
 - equality/inequality: `==`, `!=`;
 - comparisons: `<`, `<=`, `>`, `>=`;

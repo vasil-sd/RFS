@@ -742,6 +742,21 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
+        // Task 6A: the explicit-cast-assignment example. The tick payload is CONCRETE
+        // (used through the bit<2>(tick) cast - the ref_mc collect_paths Cast arm), so
+        // each of the 7 countdown values x 8 ticks enumerates - re-pinned from output.
+        "55_cast_assignment.rfs" => Pinned {
+            exit_code: 0,
+            status: "pass-complete",
+            states: 33,
+            transitions: 232,
+            max_depth: 8,
+            reason: None,
+            label: None,
+            step: None,
+            trigger_step: None,
+            violation_step: None,
+        },
         other => panic!(
             "no pinned exact-mode expectation for {other} - add one (re-pin from actual output)"
         ),
@@ -800,8 +815,9 @@ fn mc_exact_results_match_re_pinned_values() {
     // 47/48/49 are the Phase 6 task 6 benchmark specs: pass-complete; example 51
     // is the Phase 18 task 3I lifted-syntax spec: pass-complete; example 52 is
     // the Phase 18 task 3L explicit-casts spec: pass-complete; example 54 is the
-    // Phase 18 task 5B formula-bindings spec: pass-complete.
-    assert_eq!((n_pass, n_fail), (21, 5), "pass/fail split drifted");
+    // Phase 18 task 5B formula-bindings spec: pass-complete; example 55 is the
+    // Phase 18 task 6A explicit-cast-assignment spec: pass-complete.
+    assert_eq!((n_pass, n_fail), (22, 5), "pass/fail split drifted");
 }
 
 // ---------------------------------------------------------------------------

@@ -252,11 +252,68 @@ pub fn validate_module(module: &Module) -> Vec<ValidationError> {
                     continue;
                 }
             }
-            if let Err(e) = type_expr(&a.value, &env, &mut Vec::new()) {
-                errors.push(ValidationError::new(format!(
-                    "{label}: set '{}': {e}",
-                    a.var
-                )));
+            match type_expr(&a.value, &env, &mut Vec::new()) {
+                Err(e) => {
+                    errors.push(ValidationError::new(format!(
+                        "{label}: set '{}': {e}",
+                        a.var
+                    )));
+                }
+                Ok(ty) => {
+                    // Task 6A: the assignment value's type must equal the target
+                    // variable's declared type - no implicit conversion (task 3L's
+                    // principle, extended to set sites). A bare path value skips every
+                    // binary-op typing site, so without this check a width mismatch
+                    // validated and the engines disagreed (ref_mc/production stored
+                    // unmasked values, generated MC masked, SMT-bounded panicked).
+                    let vty = env.vars.get(&a.var).unwrap().clone();
+                    match (&ty, &vty) {
+                        (ExprType::Bit(n), ExprType::Bit(m)) if n == m => {}
+                        (ExprType::Bit(n), ExprType::Bit(m)) => {
+                            errors.push(ValidationError::new(format!(
+                                "{label}: set '{}': width mismatch: value is bit<{n}>, variable is bit<{m}> - use an explicit cast: set {} = bit<{m}>(...)",
+                                a.var, a.var
+                            )));
+                        }
+                        (ExprType::Enum(x), ExprType::Enum(y)) if x == y => {}
+                        (ExprType::Enum(x), ExprType::Enum(y)) => {
+                            errors.push(ValidationError::new(format!(
+                                "{label}: set '{}': enum mismatch: value is type '{x}', variable is type '{y}'",
+                                a.var
+                            )));
+                        }
+                        (ExprType::Bool, ExprType::Bool) => {}
+                        (ExprType::IntLit, ExprType::Bit(n)) => {
+                            // Rule 4 at set sites (task 3L enforced it at init/
+                            // compare/arith/shift but not assignments): a constant
+                            // must fit the width. The negative-constant WARNING is
+                            // surfaced by module_warnings (validate_module discards
+                            // local warns - the task-3L init-site precedent).
+                            match fold_const(&a.value) {
+                                Ok(c) => {
+                                    if let Err(e) = const_fit(c, *n, &mut Vec::new()) {
+                                        errors.push(ValidationError::new(format!(
+                                            "{label}: set '{}': {e}",
+                                            a.var
+                                        )));
+                                    }
+                                }
+                                Err(e) => errors.push(ValidationError::new(format!(
+                                    "{label}: set '{}': {e}",
+                                    a.var
+                                ))),
+                            }
+                        }
+                        _ => {
+                            errors.push(ValidationError::new(format!(
+                                "{label}: set '{}': type mismatch: value is {}, variable is {}",
+                                a.var,
+                                render_expr_type(&ty),
+                                render_expr_type(&vty)
+                            )));
+                        }
+                    }
+                }
             }
         }
 
@@ -701,6 +758,16 @@ fn resolve_path(path: &[String], env: &Env) -> Result<ExprType, String> {
         return Err(format!("unsupported path length {}", path.len()));
     }
     Ok(ExprType::Enum(enum_name.clone()))
+}
+
+/// Display form of an expression type for diagnostic messages (task 6A).
+fn render_expr_type(ty: &ExprType) -> String {
+    match ty {
+        ExprType::Bool => "bool".to_string(),
+        ExprType::Bit(n) => format!("bit<{n}>"),
+        ExprType::IntLit => "integer literal (full precision)".to_string(),
+        ExprType::Enum(name) => format!("enum '{name}'"),
+    }
 }
 
 fn binary_type(
@@ -1257,7 +1324,19 @@ pub fn module_warnings(module: &Module) -> Vec<String> {
             let _ = type_expr(guard, &env, &mut w);
         }
         for a in &t.assignments {
-            let _ = type_expr(&a.value, &env, &mut w);
+            // Task 6A: a constant-expression assignment is also fit-checked against
+            // the var's declared width (rule 4) - validate_module does the same check
+            // but discards its warnings; this is where the negative-constant warning
+            // surfaces (the task-3L init-site precedent).
+            if let Ok(ExprType::IntLit) = type_expr(&a.value, &env, &mut w) {
+                if let Some(vd) = module.vars.iter().find(|x| x.name == a.var) {
+                    if let Type::Bit { width } = &vd.ty {
+                        if let Ok(c) = fold_const(&a.value) {
+                            let _ = const_fit(c, *width, &mut w);
+                        }
+                    }
+                }
+            }
         }
     }
     for p in module.properties.iter().chain(module.assumptions.iter()) {
@@ -2194,6 +2273,171 @@ mod tests {
                 .message
                 .contains("constant 300 does not fit in bit<8>; use an explicit cast")),
             "comparison must apply rule 4: {errs:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Task 6A: assignment width-check (the set-site gap found by task 6).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn set_width_mismatch_binding_is_an_error_naming_the_cast() {
+        // The task-6 repro: a bit<3> pattern binding assigned to a bit<2> var.
+        let m = module_from(
+            "module m { enum State { A, B } initial A event E(V(x: bit<3>)) output O \
+             var y: bit<2> init 0 \
+             transition A on E(V(x)) { next B; set y = x; emit O; } \
+             transition B on E(V(x)) { next A; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' transition #0: set 'y': width mismatch: value is bit<3>, variable is bit<2> - use an explicit cast: set y = bit<2>(...)"),
+            "pinned 6A binding error expected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn set_width_mismatch_plain_var_is_an_error() {
+        // The gap class is not binding-specific: plain var-to-var mismatch too.
+        let m = module_from(
+            "module m { enum State { A, B } initial A event E output O \
+             var a: bit<3> init 0 var b: bit<2> init 0 \
+             transition A on E { next B; set a = 7; set b = a; emit O; } \
+             transition B on E { next A; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' transition #0: set 'b': width mismatch: value is bit<3>, variable is bit<2> - use an explicit cast: set b = bit<2>(...)"),
+            "pinned 6A var error expected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn set_out_of_range_constant_is_a_rule4_error() {
+        // Rule 4 at set sites (task 3L enforced it everywhere else): `set y = 5`
+        // on a bit<2> var is an error naming the cast escape.
+        let m = module_from(
+            "module m { enum State { A, B } initial A event E output O \
+             var y: bit<2> init 0 \
+             transition A on E { next B; set y = 5; emit O; } \
+             transition B on E { next A; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' transition #0: set 'y': constant 5 does not fit in bit<2>; use an explicit cast, e.g. bit<2>(...)"),
+            "pinned 6A rule-4 set error expected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn set_negative_fitting_constant_is_a_warning_not_an_error() {
+        // -1 fits bit<3> in two's complement (becomes 7): WARNING, not an error,
+        // surfaced by module_warnings (the task-3L init-site precedent).
+        let m = module_from(
+            "module m { enum State { A, B } initial A event E output O \
+             var y: bit<3> init 0 \
+             transition A on E { next B; set y = -1; emit O; } \
+             transition B on E { next A; } }",
+        );
+        assert!(
+            validate_module(&m).is_empty(),
+            "fitting negative must validate"
+        );
+        let warns = module_warnings(&m);
+        assert!(
+            warns.iter().any(|w| w
+                == "implicit conversion of negative constant to unsigned bit-vector: -1 becomes 7 (two's complement in bit<3>)"),
+            "pinned 6A set warning expected: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn set_negative_not_fitting_constant_is_an_error() {
+        // -3 does not fit bit<2> (its two's-complement form needs 3 bits).
+        let m = module_from(
+            "module m { enum State { A, B } initial A event E output O \
+             var y: bit<2> init 0 \
+             transition A on E { next B; set y = -3; emit O; } \
+             transition B on E { next A; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' transition #0: set 'y': constant -3 does not fit in bit<2> (its two's-complement form needs 3 bits); use an explicit cast, e.g. bit<2>(...)"),
+            "pinned 6A negative error expected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn set_explicit_cast_assignment_validates_and_suppresses() {
+        // The cast is the only explicitness mechanism: a width-changing assignment
+        // spelled with bit<N>(...) validates with no error and no warning.
+        for src in [
+            "module m { enum State { A, B } initial A event E(V(x: bit<3>)) output O var y: bit<2> init 0 transition A on E(V(x)) { next B; set y = bit<2>(x); emit O; } transition B on E(V(x)) { next A; } }",
+            "module m { enum State { A, B } initial A event E output O var y: bit<2> init 0 transition A on E { next B; set y = bit<2>(5); emit O; } transition B on E { next A; } }",
+            "module m { enum State { A, B } initial A event E output O var y: bit<3> init 0 transition A on E { next B; set y = bit<3>(-1); emit O; } transition B on E { next A; } }",
+        ] {
+            let m = module_from(src);
+            assert!(validate_module(&m).is_empty(), "cast must validate: {src}");
+            assert!(
+                !module_warnings(&m)
+                    .iter()
+                    .any(|w| w.contains("implicit conversion")),
+                "cast must suppress the warning: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_equal_width_assignments_still_validate() {
+        // No over-rejection: equal-width path / binding / enum / bool assignments
+        // and fitting constants all still validate.
+        let m = module_from(
+            "module m { enum Mode { Run, Stop } enum State { A, B, C } initial A \
+             event E(V(x: bit<2>)) output O \
+             var a: bit<2> init 0 var b: bool init false var md: Mode init Mode::Run \
+             transition A on E(V(x)) { next B; set a = x; set b = true; set md = Mode::Stop; emit O; } \
+             transition B on E(V(x)) { next C; set a = 3; emit O; } \
+             transition C on E(V(x)) { next A; } }",
+        );
+        assert!(validate_module(&m).is_empty(), "equal-width must validate");
+    }
+
+    #[test]
+    fn set_cross_enum_assignment_is_an_error() {
+        // Cross-enum assignment is the same gap class (untyped today): rejected.
+        let m = module_from(
+            "module m { enum Mode { Run, Stop } enum Other { X, Y } enum State { A, B } initial A \
+             event E output O var md: Mode init Mode::Run var od: Other init Other::X \
+             transition A on E { next B; set md = od; emit O; } \
+             transition B on E { next A; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' transition #0: set 'md': enum mismatch: value is type 'Other', variable is type 'Mode'"),
+            "pinned 6A cross-enum error expected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn set_bool_vs_bit_assignment_is_an_error() {
+        // Bool and bit<1> are distinct types (task 3L's explicit typing): a
+        // bit<1> value assigned to a bool var is rejected, not coerced.
+        let m = module_from(
+            "module m { enum State { A, B } initial A event E output O \
+             var b: bool init false var x: bit<1> init 0 \
+             transition A on E { next B; set b = x; emit O; } \
+             transition B on E { next A; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' transition #0: set 'b': type mismatch: value is bit<1>, variable is bool"),
+            "pinned 6A bool-vs-bit error expected: {errs:?}"
         );
     }
 

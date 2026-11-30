@@ -151,3 +151,10 @@ TEST_STRUCTURE.md row per new test fn in the same commit.
 ## Non-goals
 - No changes to the three FSMs' plain-dir examples (those stay from tasks 1/3/5).
 - No new RFS features - the crates exercise the EXISTING adapter/monitor/no_std surface.
+
+## Task corrections
+
+| Correction | Description + rationale |
+|------------|-------------------------|
+| bms_protection generates from the ONE-DEFECT variant (fail.rfs), not pass.rfs | The planned "reuse their pass.rfs content" makes the exit criterion unreachable: with pass.rfs's over-voltage guard (`Charging on Tick where cell_v < 42` + the `cell_v >= 42 -> Full` exit), `never_above_vmax : always (state == Charging -> cell_v <= 42)` holds on EVERY reachable path, so no over-voltage violation could ever be injected through the step API - the generated FSM only follows enabled transitions. The crate's build.rs therefore generates from the checked-in `fail.rfs` (the guard removed: charging continues past VMAX). A correct session then charges to exactly VMAX (cell_v = 42 still satisfies `<= 42`) and stays quiet; one more Tick crosses to 43 and the debug-gated monitor surfaces `never_above_vmax` at the step API. The plain-dir example is untouched (the crate reads its fail.rfs in place). |
+| tcp_full_states drivers interleave Ticks (env_tick assumption) | The spec carries `assume env_tick : always (bounded_eventually[3] (input_is(Tick)))`, and generated production FSMs enforce assumptions at runtime - a starved window panics with "RFS assumption violated: env_tick" (debug builds). The first session draft (RecvSyn, RecvAck, Tick, LocalClose, ...) ran three non-Tick inputs in a row and failed six of nine tests. Every driver (the SESSION constant, the reactive callback closure) now interleaves Ticks so no run exceeds two non-Tick inputs; the step-limit test's three steps (RecvSyn, Tick, RecvAck) also satisfy the window. |

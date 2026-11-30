@@ -447,6 +447,64 @@ fn callback_minimal_adapters_exercises_both_adapters() {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 18 task 7: the three REAL-protocol WORKSPACE-MEMBER integration crates
+// (the full TCP state machine over all four rfs-adapters, the BMS protection
+// machine with property monitors, the UART/I2C line in a genuinely no_std
+// crate). Same nested-cargo convention as Phase 17 task 7; bms_protection
+// additionally runs its RELEASE suite (the zero-cost claim, pinned
+// mechanically).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tcp_full_states_drives_the_session_over_all_four_adapters() {
+    cargo_member(&["build", "-q", "-p", "tcp_full_states"]);
+    let out = cargo_member(&["test", "-p", "tcp_full_states"]);
+    assert!(
+        out.contains("channel_session_round_trips_in_order ... ok"),
+        "pinned channel ordering test missing:\n{out}"
+    );
+    assert!(
+        out.contains("async_stream_orders_pending_and_close ... ok"),
+        "pinned async stream test missing:\n{out}"
+    );
+    assert!(
+        out.contains("callback_completion_walks_the_full_session ... ok"),
+        "pinned callback completion test missing:\n{out}"
+    );
+    assert!(
+        out.contains("minimal_composes_with_the_callback_driver ... ok"),
+        "pinned minimal composition test missing:\n{out}"
+    );
+}
+
+#[test]
+fn bms_protection_tests_debug_violation_and_release_quiet() {
+    cargo_member(&["build", "-q", "-p", "bms_protection"]);
+    let debug = cargo_member(&["test", "-p", "bms_protection"]);
+    assert!(
+        debug.contains("overcharged_session_surfaces_over_voltage_violation ... ok"),
+        "pinned debug violation test missing:\n{debug}"
+    );
+    // Release: the monitors are compiled out - the same over-charged sequence
+    // steps all Ok.
+    let release = cargo_member(&["test", "-p", "bms_protection", "--release"]);
+    assert!(
+        release.contains("release_build_compiles_monitors_out ... ok"),
+        "pinned release zero-cost test missing:\n{release}"
+    );
+}
+
+#[test]
+fn uart_i2c_line_tests_the_nostd_frame_session() {
+    cargo_member(&["build", "-q", "-p", "uart_i2c_line"]);
+    let out = cargo_member(&["test", "-p", "uart_i2c_line"]);
+    assert!(
+        out.contains("full_frame_session_through_nostd_artifact ... ok"),
+        "pinned no_std frame session test missing:\n{out}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Phase 17 task 8: the four PLAIN-DIR example projects (script-driven, NOT
 // workspace members - the c_sync_handler / fuzz_c convention). Each leg runs
 // the example's real script/Makefile and asserts PINNED excerpts from the real

@@ -18,6 +18,12 @@ members = [
     "crates/examples/no_std_fsm",
     "crates/examples/monitors_production",
     "crates/examples/callback_minimal_adapters",
+    # Phase 18 task 7: the three REAL-protocol integration crates (the full TCP
+    # state machine over all four rfs-adapters, the BMS protection machine with
+    # property monitors, the UART/I2C line in a genuinely no_std crate).
+    "crates/examples/tcp_full_states",
+    "crates/examples/bms_protection",
+    "crates/examples/uart_i2c_line",
     # Phase 12 task 1: LLM-assistant maintenance tooling (binary `rfs-dev`).
     # Operates on the repo's sources/docs as data; nothing in the rfs
     # build/test path invokes it.

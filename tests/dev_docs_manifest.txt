@@ -10,6 +10,8 @@
 crates/examples/async_handler/build.rs
 crates/examples/async_handler/src/lib.rs
 crates/examples/async_handler/src/main.rs
+crates/examples/bms_protection/build.rs
+crates/examples/bms_protection/src/lib.rs
 crates/examples/callback_minimal_adapters/build.rs
 crates/examples/callback_minimal_adapters/src/lib.rs
 crates/examples/fuzz_rust/build.rs
@@ -21,6 +23,10 @@ crates/examples/no_std_fsm/src/lib.rs
 crates/examples/sync_handler/build.rs
 crates/examples/sync_handler/src/lib.rs
 crates/examples/sync_handler/src/main.rs
+crates/examples/tcp_full_states/build.rs
+crates/examples/tcp_full_states/src/lib.rs
+crates/examples/uart_i2c_line/build.rs
+crates/examples/uart_i2c_line/src/lib.rs
 crates/rfs-adapters/src/async_adapter.rs
 crates/rfs-adapters/src/callback.rs
 crates/rfs-adapters/src/channel.rs

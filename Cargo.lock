@@ -48,6 +48,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bms_protection"
+version = "0.1.0"
+dependencies = [
+ "rfs-build",
+]
+
+[[package]]
 name = "callback_minimal_adapters"
 version = "0.1.0"
 dependencies = [
@@ -866,6 +873,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcp_full_states"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "rfs-adapters",
+ "rfs-build",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -925,6 +941,13 @@ name = "typed-arena"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
+
+[[package]]
+name = "uart_i2c_line"
+version = "0.1.0"
+dependencies = [
+ "rfs-build",
+]
 
 [[package]]
 name = "ucd-trie"

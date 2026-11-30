@@ -1,0 +1,21 @@
+# Phase 18 task 7.2 example: production codegen with --with-property-monitors
+# on a REAL controller (the BMS protection machine, Phase 18 B2) - the
+# real-protocol analog of Phase 17's monitors_production. The generated spec
+# carries online monitors for all four safety properties; in debug builds an
+# over-charged session crosses VMAX and the violation surfaces at the step API
+# (StepError::PropertyViolation), and in release builds the monitor code is
+# compiled out entirely (zero runtime cost). No rfs-adapters dependency: the
+# drivers use the artifact's inherent Fsm::new()/step() API.
+#
+# The generated spec is the crate's checked-in ONE-DEFECT variant (fail.rfs,
+# Phase 18 task correction): with pass.rfs's over-voltage guard every property
+# holds on every reachable path, so no violation could ever be injected through
+# the step API. With the guard removed, a correct short-charge session keeps
+# the monitors quiet and an over-charged session crosses VMAX.
+[package]
+name = "bms_protection"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+rfs-build = { path = "../../rfs-build" }

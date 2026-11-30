@@ -1,0 +1,14 @@
+# Phase 18 task 7.3 example: production codegen with --no-std on a REAL
+# bit-level protocol (the UART receive line + I2C ack handler, Phase 18 C7) -
+# the real-protocol analog of Phase 17's no_std_fsm. The crate lib is
+# #![no_std] + extern crate alloc and includes the generated artifact
+# byte-identically; a test drives a full frame session through it, proving the
+# no_std build exposes the identical public API. No rfs-adapters dependency:
+# the driver uses the artifact's inherent Fsm::new()/step() API directly.
+[package]
+name = "uart_i2c_line"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+rfs-build = { path = "../../rfs-build" }

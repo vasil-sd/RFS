@@ -3244,3 +3244,17 @@ PHASE 8 IS NOW COMPLETE.
 - Docs: SEMANTICS.md + LANGUAGE.md rule R6 (assignment type identity) and set-site notes; DESIGN.md; dev/validator.md; V1_R_R_AUDIT.md V10 row extended. Inventories: SRC_STRUCTURE +1 row (render_expr_type, 1878->1879), TEST_STRUCTURE +9 rows (1551->1560).
 - Verification: cargo test --lib 1560 passed / 0 failed; full suite 34 ok binaries / 0 FAILED; SMT feature suite green (ref_mc_smt_test 27, smt_bounded_test 18); three-engine parity identical on specs 52+55 at all bounds (Z3, Bitwuzla, Boolector); corpus 55/25 all pinned.
 - Status: docs/roadmap/phase_18/tasks/PHASE_18_TASK_6A_STATUS.md. Next executable task: 7.
+
+## 2026-11-30 12:43 — Phase 18 task 7 (complete): three REAL-protocol workspace-member integration crates (adapters / property-monitors / no_std)
+
+### Interpretation & plan
+
+- Requested: execute Phase 18 task 7 per `docs/roadmap/phase_18/tasks/PHASE_18_TASK_7.md` - promote three Phase 18 FSMs to WORKSPACE-MEMBER crates demonstrating production codegen AND integration on real machines: `tcp_full_states` over all four rfs-adapters, `bms_protection` with property monitors, `uart_i2c_line` in a genuinely `#![no_std]` crate. Follow the Phase 17 cargo-member pattern exactly; nested-cargo test legs + same-commit inventory rows.
+
+### Report
+
+- Three new workspace-member crates (Cargo.toml + build.rs + src/lib.rs each, inside their existing plain-dir example dirs - the plain-dir examples stay untouched): `tcp_full_states` (`.with_protocol_fsm(true)`, a full TCP session driven over channel/async/callback/minimal adapters - ordering, error survival, Pending-until-close, completion/failure/step-limit, forwarding + composition), `bms_protection` (`.with_property_monitors(true)` from the ONE-DEFECT variant - correct session quiet, over-charged session surfaces `never_above_vmax` in debug, release twin zero-cost), `uart_i2c_line` (`.no_std(true)`, genuinely `#![no_std]` + alloc lib, full frame session with identical public API). Root Cargo.toml members +3.
+- Task corrections (recorded in the task file): (1) bms_protection generates from fail.rfs, not pass.rfs - with the over-voltage guard no violation is reachable through the step API; (2) every tcp_full_states driver interleaves Ticks - the spec's `env_tick` assumption is enforced at runtime by the generated FSM (a starved window panics).
+- Tests: 3 nested-cargo legs in example_projects_test.rs (suite 64 -> 67); 13 inline tests across the crates; inventory +18 SRC fn rows + 2 type rows, +16 TEST rows (incl. the task-6A SMT parity row the audit found missing); dev_docs_manifest +6; TASK_MAP.md Examples row + file list cover the six new files.
+- Verification: `cargo test --workspace --no-fail-fast` 70 suites all ok (example_projects 67/67 in 2200 s, all three crates' inline suites green); dev_docs_test 9/9 (after manifest + TASK_MAP additions); clippy --all-targets 0 errors with zero warnings in the new crates; fmt clean.
+- Status: docs/roadmap/phase_18/tasks/PHASE_18_TASK_7_STATUS.md. Next executable task: 8.

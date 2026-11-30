@@ -1,0 +1,17 @@
+# Phase 18 task 7.1 example: the FULL TCP state machine (RFC 793/9293, Phase 18
+# A1) driven through ALL FOUR rfs-adapters - the real-protocol analog of Phase
+# 17's callback_minimal_adapters. The spec is generated at build time via
+# rfs-build with `.with_protocol_fsm(true)` so the generated `Fsm` implements
+# `rfs_adapters::ProtocolFsm`; the channel and async adapters need their
+# features (std is default, async is opt-in).
+[package]
+name = "tcp_full_states"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rfs-adapters = { path = "../../rfs-adapters", features = ["async"] }
+futures = "0.3"
+
+[build-dependencies]
+rfs-build = { path = "../../rfs-build" }

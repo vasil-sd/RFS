@@ -18,6 +18,8 @@ the toolchain enforces each kind. Normative semantics:
 8. [Assumptions and handler policies](#8-assumptions-and-handler-policies)
 9. [Strong vs weak liveness, and fairness](#9-strong-vs-weak-liveness-and-fairness)
 10. [Worked examples: specs 13, 15, 16, 42](#10-worked-examples-specs-13-15-16-42)
+11. [Temporal operators, visualized](#11-temporal-operators-visualized)
+12. [Pattern language reference: bindings, constraints, wildcards](#12-pattern-language-reference-bindings-constraints-wildcards)
 
 ## 1. Properties vs assumptions
 
@@ -375,3 +377,775 @@ not a deadlock - no self-loop arms are needed. The monitors themselves (packed
 monitor state in the configuration encoding) are exercised by the generated
 test/mc artifacts and the differential suites. Before task 5D this spec
 deadlocked at `Done`; declaring it `terminal` is what makes it pass complete.
+
+For trace-by-trace visualizations of these operators - hold cases AND violation
+cases on a discrete time axis - see [section 11](#11-temporal-operators-visualized).
+
+## 11. Temporal operators, visualized
+
+This section builds intuition for the temporal operators the way the classic
+LTL teaching material does: a formula on top, a discrete time axis below,
+per-sample truth values, and clearly marked regions where the formula HOLDS and
+where it is VIOLATED. The core idea being taught: **temporal operators are
+statements about WINDOWS of the trace, not about single states.**
+
+Rendering note: binary images are prohibited in this documentation set, so each
+visualization is an annotated ASCII timeline in a code fence - a header row of
+sample indices `t0..tN`, one row per relevant proposition/state/atom with T/F
+marks, and a final row marking the formula's verdict per sample. Every VIOLATION
+timeline below is backed by a REAL `rfs mc-ref` counterexample (quoted verbatim,
+re-verified byte-for-byte against a fresh run of the referenced spec); every
+HOLD timeline is constructed from the spec's transition table and marked as an
+illustrative walk-through, because mc-ref only prints FAIL traces.
+
+**The teaching set** (selected so that each example covers a temporal concept no
+other selected example covers):
+
+| # | Example | Formula (abridged) | Concept it uniquely teaches |
+|---|---------|--------------------|------------------------------|
+| 11.1 | [coap_retransmit](../../crates/examples/coap_retransmit/README.md) `ack_or_abort` | `always (state == AwaitingAck -> bounded_eventually[16] (...))` | the REACTIVE bounded obligation: re-armed at every anchor sample, earliest deadline wins |
+| 11.2 | [coap_retransmit](../../crates/examples/coap_retransmit/README.md) `env_timeout` | `assume always (bounded_eventually[3] (input_is(Timeout)))` | the assumption/property distinction made visual: what an assumption PRUNES vs what a property CHECKS |
+| 11.3 | [vending_machine](../../crates/examples/vending_machine/README.md) `jam_resets_to_idle` | `always (input_is(Jam) -> next (state == Idle))` | the `next`-form step semantic, including WEAK-AT-TRACE-DEATH |
+| 11.4 | [vending_machine](../../crates/examples/vending_machine/README.md) `no_dispense_underpaid` | `always (output_has(Dispense) -> money >= price)` | the `output_has` anchoring atom: a property anchored on what the machine EMITTED |
+| 11.5 | [uav_flight_modes](../../crates/examples/uav_flight_modes/README.md) `geofence_held` | `always (input_is(GeoBreach) -> state == Rtl \|\| state == Failsafe)` | the `input_is` anchoring atom + the POST-TRANSITION sampling rule made concrete |
+| 11.6 | [watchdog_reset](../../crates/examples/watchdog_reset/README.md) `window_enforced` | `always (input_is(Feed) && last_feed_rem > 5 -> state == WindowViolation)` | the WITNESS variable: making an otherwise-unobservable pre-step fact checkable |
+| 11.7 | [spec 43](../../examples/valid/43_sliding_window.rfs) `bounded_until_done` + a scratch one-shot spec | `(next_seq - acked <= 4) until (state == Done)`; `bounded_eventually[4] (state == Done)` at top level | weak `until` (MC-only liveness, the two hold branches) and the ONE-SHOT top-level obligation (no corpus spec uses it - a genuine coverage gap) |
+
+Operator coverage across the set: `always` (11.1-11.6), `next` (11.3),
+`bounded_eventually[N]` reactive (11.1, 11.2) and one-shot (11.7), `until`
+(11.7), the `input_is` / `output_has` anchoring atoms (11.2, 11.4, 11.5, 11.6),
+and assumptions as a first-class citizen (11.2).
+
+### 11.1 coap_retransmit `ack_or_abort` - the reactive bounded obligation
+
+[coap_retransmit/pass.rfs](../../crates/examples/coap_retransmit/pass.rfs):
+
+```rfs
+prop ack_or_abort : always (state == AwaitingAck -> bounded_eventually[16] (state == Idle || state == Aborted)) ;
+```
+
+Read it as: **at every sample where the machine is waiting for an ACK, an
+obligation is armed that expires 16 samples later** - by then the exchange must
+have ended (Idle after an ACK, or Aborted after the retry cap). The `always`
+makes this the REACTIVE form (section 5): every AwaitingAck sample re-arms the
+countdown. A re-trigger while an obligation is already pending is IGNORED - the
+pending obligation keeps its earliest deadline. The body is temporal-operator-
+free, as R2 requires.
+
+**HOLD case** (illustrative walk-through from the transition table - a successful
+exchange with two retransmissions):
+
+```text
+sample:         t0        t1         t2         t3         t4
+input:          -         Request    Timeout    Timeout    Ack(token match)
+state (after):  Idle      AwaitingAck AwaitingAck AwaitingAck Idle
+retries:        0         1          2          3          3
+trigger (AwaitingAck): F       T          T          T          F
+obligation:     -         armed @t1, deadline t16  pending    pending    CLEARED at t4
+formula:        HOLD      HOLD       HOLD       HOLD       HOLD
+```
+
+Walk: at `t0` the machine is Idle - trigger false, nothing to check. At `t1`
+Request is consumed and the machine enters AwaitingAck with retries=1 - trigger
+TRUE, obligation armed with deadline `t1+15 = t16`. At `t2`/`t3` the Timeout
+retransmissions keep it in AwaitingAck - body false, countdown running (far from
+the deadline). At `t4` the matching Ack arrives and the machine returns to Idle
+- body TRUE, obligation cleared 12 samples before its deadline. Every other
+sample has trigger false, so the implication holds vacuously there.
+
+Real output of `rfs mc-ref pass.rfs` (exact mode; byte-identical to a fresh run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=13058 transitions=3355906 max_depth=12
+  unexpected terminations: 3342848
+  first unexpected: config 0 input index 256
+  monitor size: 9 bits
+  memory estimate: 457030 bytes
+```
+
+**VIOLATION case** (REAL pinned counterexample -
+[fail.rfs](../../crates/examples/coap_retransmit/fail.rfs) removes the retry cap,
+so a lost ACK loops forever):
+
+```text
+sample:         t0        t1         t2   ...   t15        t16
+input:          -         Request    Timeout ...  Request    Request
+state (after):  Idle      AwaitingAck Await... AwaitAck     AwaitAck
+retries:        0         1          2   ...   6          6
+trigger:        F         T          T   ...   T          T
+obligation:     -         armed @t1, deadline t16  pending ... CONFIRMED at t16
+formula:        HOLD      HOLD       HOLD ...  HOLD       VIOLATED
+```
+
+Walk: the obligation arms at `t1` (first AwaitingAck sample) with deadline
+`t16`. The environment never sends a matching Ack - only Timeouts (retransmit,
+countdown continues) and mismatched Requests (RESET, still AwaitingAck). At
+`t16` the body is still false when the deadline arrives - violation CONFIRMED.
+Note `retries` at the violation step: 6 - the counter grew but never reached the
+cap that would have aborted the exchange, because the cap transition was removed.
+
+Real output of `rfs mc-ref fail.rfs` (pinned in
+`crates/examples/coap_retransmit/captures/mcref-fail.txt`, re-verified against a
+fresh run):
+
+```text
+FAIL
+model-check summary: status=fail states=56064 transitions=12763649 max_depth=15 reason=property-violation label=ack_or_abort step=16
+  unexpected terminations: 12713985
+  first unexpected: config 0 input index 256
+  monitor size: 9 bits
+  memory estimate: 1962240 bytes
+property violation: ack_or_abort
+  trigger step: 1
+  vars at trigger step: Vars { token: 0, retries: 1 }
+  violation step: 16
+  vars at violation step: Vars { token: 0, retries: 6 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { token: 0, retries: 0 }
+  step 0 input=Input::Request_T { token: 0 } outputs=[Output::SendCon] from=State::Idle to=State::AwaitingAck vars=Vars { token: 0, retries: 1 }
+  step 1 input=Input::Timeout outputs=[Output::SendCon] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 2 }
+  step 2 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 2 }
+  step 3 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 2 }
+  step 4 input=Input::Timeout outputs=[Output::SendCon] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 3 }
+  step 5 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 3 }
+  step 6 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 3 }
+  step 7 input=Input::Timeout outputs=[Output::SendCon] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 4 }
+  step 8 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 4 }
+  step 9 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 4 }
+  step 10 input=Input::Timeout outputs=[Output::SendCon] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 5 }
+  step 11 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 5 }
+  step 12 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 5 }
+  step 13 input=Input::Timeout outputs=[Output::SendCon] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 6 }
+  step 14 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 6 }
+  step 15 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 6 }
+```
+
+The fix restores the cap transition (`Timeout where retries >= 4 -> Aborted`);
+`rfs mc-ref fixed.rfs` returns to `PASS (complete)` with the identical summary
+line as the pass run above.
+
+### 11.2 coap_retransmit `env_timeout` - what an assumption prunes
+
+The same spec carries the environment contract:
+
+```rfs
+assume env_timeout : always (bounded_eventually[3] (input_is(Timeout))) ;
+```
+
+"A Timeout arrives within every 3 samples." An assumption is NOT a claim about
+the machine - it is a restriction on which input sequences are CONSIDERED. In
+model checking, a successor that violates an active assumption is PRUNED from
+exploration (never reported as a violation); in generated code it is routed
+through the assumption handler (section 8). Same language as properties,
+different role - section 1's distinction made visual.
+
+**SATISFYING trace** (illustrative - Timeouts arrive inside every window):
+
+```text
+sample:         t0        t1        t2        t3        t4        t5
+input:          -         Request   Timeout   Ack       Timeout   Request
+samples since last Timeout:  -        1         0(reset) 1         0(reset) 1
+window (deadline 3):         ok       ok        ok       ok        ok       ok
+assumption:     HOLD      HOLD      HOLD      HOLD      HOLD      HOLD
+```
+
+**PRUNED trace** (illustrative - four non-Timeout inputs in a row):
+
+```text
+sample:         t0        t1        t2        t3        t4
+input:          -         Request   Request   Request   Request
+samples since last Timeout:  -        1         2         3(deadline) 4 > deadline
+assumption:     HOLD      HOLD      HOLD      HOLD      PRUNED (with assumption)
+                                                        VIOLATED (without it)
+```
+
+With the assumption active, the t4 successor simply does not exist in the
+explored state space. The real contrast - run the SAME spec with and without
+the assumption:
+
+```text
+# rfs mc-ref pass.rfs            (default: --assumes all)
+PASS (complete)
+model-check summary: status=pass-complete states=13058 transitions=3355906 max_depth=12
+  unexpected terminations: 3342848
+  first unexpected: config 0 input index 256
+  monitor size: 9 bits
+  memory estimate: 457030 bytes
+
+# rfs mc-ref pass.rfs --assumes none
+FAIL
+model-check summary: status=fail states=15105 transitions=3618818 max_depth=15 reason=property-violation label=ack_or_abort step=16
+  unexpected terminations: 3604737
+  first unexpected: config 0 input index 256
+  monitor size: 6 bits
+  memory estimate: 528675 bytes
+property violation: ack_or_abort
+  trigger step: 1
+  vars at trigger step: Vars { token: 0, retries: 1 }
+  violation step: 16
+  vars at violation step: Vars { token: 0, retries: 1 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { token: 0, retries: 0 }
+  step 0 input=Input::Request_T { token: 0 } outputs=[Output::SendCon] from=State::Idle to=State::AwaitingAck vars=Vars { token: 0, retries: 1 }
+  step 1 input=Input::Request_T { token: 1 } outputs=[Output::SendReset] from=State::AwaitingAck to=State::AwaitingAck vars=Vars { token: 0, retries: 1 }
+  ... (mismatched Requests forever - Timeout is starved)
+```
+
+Read the two reports together: without the assumption, the environment may send
+mismatched Requests forever and never a Timeout - `retries` stays frozen at 1
+(no retransmission ever happens), the exchange sits in AwaitingAck past its
+deadline, and `ack_or_abort` fails at step 16. The machine did nothing wrong;
+the starving environment is exactly what the assumption excludes. That is the
+whole point of the property/assumption split: **the assumption does not make
+the machine better - it removes impossible environments from consideration.**
+
+### 11.3 vending_machine `jam_resets_to_idle` - the next form, weak at trace death
+
+[vending_machine/pass.rfs](../../crates/examples/vending_machine/pass.rfs):
+
+```rfs
+prop jam_resets_to_idle : always (input_is(Jam) -> next (state == Idle)) ;
+```
+
+"The sample AFTER every Jam is in Idle." `next` shifts the check one sample to
+the right: at a sample that consumes a Jam, the obligation is not about THIS
+sample's state but about the NEXT one. The structural reason it holds here:
+Jam fires only from Dispensing and lands in the Jam state, whose ONLY exit is
+`Reset -> Idle`. So after a Jam sample the next input is either Reset (next
+sample: Idle - obligation met) or something unhandled (the path TERMINATES -
+there is no next sample).
+
+**HOLD case, branch 1** (illustrative - the reset path):
+
+```text
+sample:         t0          t1        t2
+input:          -           Jam       Reset
+state (after):  Dispensing  Jam       Idle
+input_is(Jam):  F           T         F
+next-obligation:-           armed @t1 CLEARED at t2 (Idle)
+formula:        HOLD        HOLD      HOLD
+```
+
+**HOLD case, branch 2 - WEAK AT TRACE DEATH** (illustrative - an unhandled input
+after the Jam):
+
+```text
+sample:         t0          t1           t2
+input:          -           Jam          Coin (unhandled in Jam)
+state (after):  Dispensing  Jam          (path terminates - no successor)
+input_is(Jam):  F           T            -
+next-obligation:-           armed @t1    VACUOUS (no next sample exists)
+formula:        HOLD        HOLD         HOLD
+```
+
+This is the weak-at-trace-death behavior of `next` (SEMANTICS section 8.3):
+an obligation whose check point lies past the end of a dead path cannot fail.
+It is exactly the form that FALSE-FAILED under smt-bounded before task 3A's
+liveness gate (an intervening unhandled input froze the Jam configuration and
+the old engine checked `next(state == Idle)` against the frozen artifact).
+
+Real output of `rfs mc-ref pass.rfs` (byte-identical to a fresh run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=6465 transitions=239467 max_depth=15
+  unexpected terminations: 219548
+  first unexpected: config 0 input index 64
+  monitor size: 1 bits
+  memory estimate: 232740 bytes
+```
+
+**VIOLATION case** (REAL - a scratch teaching spec fenced here, where Jam's only
+exit goes to Stuck instead of Idle):
+
+```rfs
+module jam_next_bad {
+  enum State { Idle, Jam, Stuck }
+  initial Idle
+
+  event Jam
+  event Reset
+
+  prop jam_resets_to_idle : always (input_is(Jam) -> next (state == Idle)) ;
+
+  transition Idle on Jam { next Jam; }
+  # DEFECT: Jam's only exit goes to Stuck, not Idle.
+  transition Jam on Reset { next Stuck; }
+}
+```
+
+```text
+sample:         t0        t1        t2
+input:          -         Jam       Reset
+state (after):  Idle      Jam       Stuck
+input_is(Jam):  F         T         F
+next-obligation:-         armed @t1 VIOLATED at t2 (Stuck, not Idle)
+formula:        HOLD      HOLD      VIOLATED
+```
+
+Real output of `rfs mc-ref` on that spec (pinned verbatim):
+
+```text
+FAIL
+model-check summary: status=fail states=2 transitions=2 max_depth=1 reason=property-violation label=jam_resets_to_idle step=2
+  unexpected terminations: 2
+  first unexpected: config 0 input index 1
+  monitor size: 1 bits
+  memory estimate: 66 bytes
+property violation: jam_resets_to_idle
+  violation step: 2
+  vars at violation step: Vars
+counterexample trace:
+  initial state=State::Idle vars=Vars
+  step 0 input=Input::Jam outputs=[] from=State::Idle to=State::Jam vars=Vars
+  step 1 input=Input::Reset outputs=[] from=State::Jam to=State::Stuck vars=Vars
+```
+
+### 11.4 vending_machine `no_dispense_underpaid` - the output_has anchor
+
+The same spec anchors a property on what the machine EMITTED rather than what
+it received:
+
+```rfs
+prop no_dispense_underpaid : always (output_has(Dispense) -> money >= price) ;
+```
+
+`output_has(Dispense)` is true at a sample iff AT LEAST ONE output emitted on
+the transition just taken matches the pattern - `Dispense` is a unit output, so
+this simply means "a Dispense went out this step". The implication then checks
+the POST-step values: after the dispense step, the held money must cover the
+price.
+
+**HOLD case** (illustrative - full payment, then dispense):
+
+```text
+sample:         t0        t1          t2           t3
+input:          -         Coin(50)    Select       DispenseCmd
+state (after):  Idle      CoinInserted ProductSelected Dispensing
+money:          0         50          50           50
+output_has(Dispense): F     F           F            T
+formula:        HOLD      HOLD        HOLD           HOLD (50 >= 50)
+```
+
+**VIOLATION case** (REAL pinned counterexample -
+[fail.rfs](../../crates/examples/vending_machine/fail.rfs) removes the
+full-payment guard, so a product is dispensed on partial payment):
+
+```text
+sample:         t0        t1          t2           t3
+input:          -         Coin(0)    Select       DispenseCmd
+state (after):  Idle      CoinInserted ProductSelected Dispensing
+money:          0         0           0            0
+output_has(Dispense): F     F           F            T
+formula:        HOLD      HOLD        HOLD           VIOLATED (0 >= 50 is false)
+```
+
+Real output of `rfs mc-ref fail.rfs` (pinned in
+`crates/examples/vending_machine/captures/mcref-fail.txt`, re-verified against a
+fresh run):
+
+```text
+FAIL
+model-check summary: status=fail states=129 transitions=4226 max_depth=2 reason=property-violation label=no_dispense_underpaid step=3
+  unexpected terminations: 455
+  first unexpected: config 0 input index 64
+  monitor size: 0 bits
+  memory estimate: 4644 bytes
+property violation: no_dispense_underpaid
+  violation step: 3
+  vars at violation step: Vars { money: 0, price: 50, stock: 3, owed: 14, change_out: 14 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { money: 0, price: 50, stock: 3, owed: 0, change_out: 0 }
+  step 0 input=Input::Coin_C { amt: 0 } outputs=[] from=State::Idle to=State::CoinInserted vars=Vars { money: 0, price: 50, stock: 3, owed: 0, change_out: 0 }
+  step 1 input=Input::Select outputs=[] from=State::CoinInserted to=State::ProductSelected vars=Vars { money: 0, price: 50, stock: 3, owed: 0, change_out: 0 }
+  step 2 input=Input::DispenseCmd outputs=[Output::Dispense] from=State::ProductSelected to=State::Dispensing vars=Vars { money: 0, price: 50, stock: 3, owed: 14, change_out: 14 }
+```
+
+Two things to notice in the report. First, the violation is anchored on the
+EMITTING step (step 2 emits Dispense; the check runs at that same sample with
+post-step values). Second, `owed: 14` - the dispense computed `money - price =
+0 - 50`, which wraps to 14 in bit<6> unsigned arithmetic. The guard's absence
+lets the machine dispense for free AND record a nonsense debt; the property
+catches the first half, and the sibling invariant `correct_change`
+(`output_has(ReturnChange) -> change_out == owed`) would catch the second.
+
+### 11.5 uav_flight_modes `geofence_held` - input_is anchoring + post-transition sampling
+
+[uav_flight_modes/pass.rfs](../../crates/examples/uav_flight_modes/pass.rfs):
+
+```rfs
+prop geofence_held : always (input_is(GeoBreach) -> state == Rtl || state == Failsafe) ;
+```
+
+This makes the POST-TRANSITION sampling rule (section 2) concrete. At a sample
+that consumes GeoBreach, `state` is already the TARGET state of that step - so
+the property says "the very transition that reacts to a geofence breach lands
+in Rtl or Failsafe", not "at some later point the machine will be in Rtl".
+Every GeoBreach arm in the spec (`Takeoff/Hover/Mission on GeoBreach -> Rtl`,
+`Rtl on GeoBreach -> Rtl`) satisfies that by construction.
+
+**HOLD case** (illustrative - a breach while hovering):
+
+```text
+sample:         t0          t1            t2
+input:          -           GeoBreach     HomeReached
+state (after):  Hover       Rtl           Landing
+input_is(GeoBreach): F        T             F
+formula:        HOLD        HOLD (Rtl)    HOLD
+```
+
+**VIOLATION case** (REAL - a scratch teaching spec fenced here, where the breach
+is ignored while hovering):
+
+```rfs
+module geofence_bad {
+  enum State { Hover, Rtl, Failsafe }
+  initial Hover
+
+  event GeoBreach
+  event Land
+
+  prop geofence_held : always (input_is(GeoBreach) -> state == Rtl || state == Failsafe) ;
+
+  # DEFECT: the breach is ignored while hovering.
+  transition Hover on GeoBreach { next Hover; }
+  transition Hover on Land { next Rtl; }
+  transition Rtl on GeoBreach { next Rtl; }
+}
+```
+
+```text
+sample:         t0          t1
+input:          -           GeoBreach
+state (after):  Hover       Hover
+input_is(GeoBreach): F        T
+formula:        HOLD        VIOLATED (Hover is neither Rtl nor Failsafe)
+```
+
+Real output of `rfs mc-ref` on that spec (pinned verbatim):
+
+```text
+FAIL
+model-check summary: status=fail states=1 transitions=1 max_depth=0 reason=property-violation label=geofence_held step=1
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 33 bytes
+property violation: geofence_held
+  violation step: 1
+  vars at violation step: Vars
+counterexample trace:
+  initial state=State::Hover vars=Vars
+  step 0 input=Input::GeoBreach outputs=[] from=State::Hover to=State::Hover vars=Vars
+```
+
+The counterexample is a single step: the breach is consumed, the machine stays
+in Hover, and the post-step check fails immediately. Contrast with 11.3's
+`next` form - there the check point is one sample LATER; here it is the SAME
+sample as the anchoring input.
+
+### 11.6 watchdog_reset `window_enforced` - the witness variable
+
+[watchdog_reset/pass.rfs](../../crates/examples/watchdog_reset/pass.rfs):
+
+```rfs
+prop window_enforced : always (input_is(Feed) && last_feed_rem > 5 -> state == WindowViolation) ;
+```
+
+The watchdog re-arms its countdown to 8 on every accepted feed; a feed that
+arrives with more than 5 ticks still remaining is TOO EARLY and must fault. The
+difficulty: after the transition runs, `remaining` has already been overwritten
+by the re-arm - "the feed was too early" would be unobservable. The spec solves
+this with a WITNESS variable:
+
+```rfs
+var last_feed_rem: bit<8> init 8   # the countdown captured at the last Feed (before any re-arm)
+```
+
+The too-early arm captures `last_feed_rem = remaining` BEFORE faulting; the
+in-window arm captures it before re-arming. The property then reads the witness
+at the post-step sample: a Feed whose captured countdown was above 5 must have
+landed in WindowViolation.
+
+**HOLD case, branch 1** (illustrative - a too-early feed faults):
+
+```text
+sample:         t0          t1          t2
+input:          -           Tick        Feed
+remaining (pre-step): 8       7          7  (> 5: too early)
+last_feed_rem:    8           8          7  (captured pre-arm)
+state (after):  Running     Running     WindowViolation
+antecedent (Feed && last_feed_rem > 5): F      F          T
+formula:        HOLD        HOLD        HOLD (WindowViolation)
+```
+
+**HOLD case, branch 2** (illustrative - an in-window feed re-arms without faulting):
+
+```text
+sample:         t0   ...   t6          t7
+input:          -    ...   Tick        Feed
+remaining (pre-step): 8   ...   5          5  (<= 5: in window)
+last_feed_rem:    8   ...   8          5  (captured pre-arm)
+state (after):  Running ...  Running    Running
+antecedent:       F   ...   F          F  (5 > 5 is false - antecedent never true)
+formula:        HOLD  ...   HOLD       HOLD (vacuously)
+```
+
+**VIOLATION case** (REAL pinned counterexample -
+[fail.rfs](../../crates/examples/watchdog_reset/fail.rfs) widens the window
+guard, so a too-early feed is petted through instead of faulting):
+
+```text
+sample:         t0          t1          t2
+input:          -           Tick        Feed
+remaining (pre-step): 8       7          7  (> 7 is false: accepted!)
+last_feed_rem:    8           8          7  (captured - the witness still records it)
+state (after):  Running     Running     Running
+antecedent (Feed && last_feed_rem > 5): F      F          T
+formula:        HOLD        HOLD        VIOLATED (Running, not WindowViolation)
+```
+
+The witness is what makes the violation PROVABLE at all: without `last_feed_rem`,
+the post-step sample would show `remaining = 8` (freshly re-armed) and there
+would be no trace that the feed arrived too early.
+
+Real output of `rfs mc-ref fail.rfs` (pinned in
+`crates/examples/watchdog_reset/captures/mcref-fail.txt`, re-verified against a
+fresh run):
+
+```text
+FAIL
+model-check summary: status=fail states=67 transitions=69 max_depth=2 reason=property-violation label=window_enforced step=2
+  unexpected terminations: 192
+  first unexpected: config 0 input index 66
+  monitor size: 0 bits
+  memory estimate: 2345 bytes
+property violation: window_enforced
+  violation step: 2
+  vars at violation step: Vars { remaining: 8, vdd: 33, last_feed_rem: 7 }
+counterexample trace:
+  initial state=State::Running vars=Vars { remaining: 8, vdd: 33, last_feed_rem: 8 }
+  step 0 input=Input::Tick outputs=[] from=State::Running to=State::Running vars=Vars { remaining: 7, vdd: 33, last_feed_rem: 8 }
+  step 1 input=Input::Feed outputs=[] from=State::Running to=State::Running vars=Vars { remaining: 8, vdd: 33, last_feed_rem: 7 }
+```
+
+### 11.7 spec 43 `bounded_until_done` + the one-shot obligation - until and top-level bounded_eventually
+
+[43_sliding_window.rfs](../../examples/valid/43_sliding_window.rfs) carries the
+corpus's only `until` property:
+
+```rfs
+prop bounded_until_done : (next_seq - acked <= 4) until (state == Done) ;
+```
+
+RFS `until` is WEAK until (section 6): it holds on a path if EITHER (a) the
+right side (`state == Done`) eventually holds and the left side (the window
+bound) held at every sample before it - OR (b) the right side never holds and
+the left side holds forever. It is MC-only liveness: monitors skip it with the
+identical warning in every backend (section 7), only the model checker checks
+it, and a violation is reported as a LASSO (prefix + cycle).
+
+**HOLD case, branch (a)** (illustrative from spec 43's transition table - the
+protocol completes):
+
+```text
+sample:         t0     t1     t2    ...   tN      tN+1
+state:          Idle   Active Active ...  Active  Done
+window (next_seq - acked): 0     1     2    ...   <=4     -
+p = window <= 4:           T     T     T    ...   T       (q holds here)
+q = state == Done:         F     F     F    ...   F       T
+until:              HOLD   HOLD  HOLD   ...  HOLD    CLEARED via branch (a)
+```
+
+**HOLD case, branch (b)** (illustrative - the protocol never finishes but the
+window bound holds on every sample of the infinite path): weak until does NOT
+force progress toward Done; that is what the sibling `terminates :
+eventually (state == Done)` property adds.
+
+Real output of `rfs mc-ref 43_sliding_window.rfs` (byte-identical to a fresh
+run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=90 transitions=178 max_depth=21
+  unexpected terminations: 0
+  monitor size: 4 bits
+  memory estimate: 3060 bytes
+```
+
+**VIOLATION case for until** (REAL - a scratch teaching spec fenced here, where
+the machine leaves Work and loops in Idle forever: p stops holding while q never
+does):
+
+```rfs
+module until_fail {
+  enum State { Work, Idle, Never }
+  initial Work
+
+  event Pause
+
+  prop work_until_done : (state == Work) until (state == Never) ;
+
+  transition Work on Pause { next Idle; }
+  # DEFECT: an idle loop - p stops holding, q never does.
+  transition Idle on Pause { next Idle; }
+}
+```
+
+```text
+sample:         t0      t1      t2      t3 ...
+state:          Work    Idle    Idle    Idle ...
+p = state == Work:   T       F       F       F ...
+q = state == Never:  F       F       F       F ...
+until:            HOLD    VIOLATED (lasso from t1: p failed, q never held)
+```
+
+Real output of `rfs mc-ref` on that spec (pinned verbatim):
+
+```text
+FAIL
+model-check summary: status=fail states=2 transitions=2 max_depth=1 reason=liveness-violation label=work_until_done step=1
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 66 bytes
+liveness violation: work_until_done
+  formula: state == Work until state == Never
+  violation step: 1
+  cycle length: 1
+  note: until left fails at step 1 without right holding
+counterexample trace:
+  initial state=State::Work vars=Vars
+  step 0 input=Input::Pause outputs=[] from=State::Work to=State::Idle vars=Vars
+  step 1 input=Input::Pause outputs=[] from=State::Idle to=State::Idle vars=Vars
+```
+
+The report names the lasso directly: violation at step 1, cycle length 1 (the
+Idle self-loop), and the note explains WHICH until branch failed - the left side
+stopped holding without the right side ever holding. A passing twin of the same
+shape (`Work --Finish--> Done`, `Done` declared terminal) returns
+`PASS (complete)` with the identical summary shape.
+
+**The one-shot top-level obligation.** No spec in the corpus uses a
+top-level `bounded_eventually[N]` WITHOUT an enclosing `always` - the one-shot
+form of section 5 (pending from sample 0; only `p(0)` can start the countdown).
+Two scratch teaching specs fenced here close that gap.
+
+HOLD (`oneshot_pass`):
+
+```rfs
+module oneshot_pass {
+  enum State { Wait, Done }
+  initial Wait
+  terminal Done
+
+  event Finish
+
+  prop must_finish : bounded_eventually[4] (state == Done) ;
+
+  transition Wait on Finish { next Done; }
+}
+```
+
+```text
+sample:         t0      t1
+state:          Wait    Done
+body (Done):    F       T -> obligation CLEARED at t1, well before deadline t3
+formula:        HOLD    HOLD
+```
+
+Real output of `rfs mc-ref` on that spec (pinned verbatim):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=2 transitions=1 max_depth=1
+  unexpected terminations: 0
+  monitor size: 4 bits
+  memory estimate: 66 bytes
+```
+
+VIOLATE (`oneshot_fail` - a stall loop keeps the machine in Wait forever):
+
+```rfs
+module oneshot_fail {
+  enum State { Wait }
+  initial Wait
+
+  event Stall
+
+  prop must_finish : bounded_eventually[4] (state != Wait) ;
+
+  # DEFECT: a stall loop keeps the machine in Wait forever.
+  transition Wait on Stall { next Wait; }
+}
+```
+
+```text
+sample:         t0      t1      t2      t3
+state:          Wait    Wait    Wait    Wait
+body (!Wait):   F       F       F       F -> deadline passes, CONFIRMED at t3 (= N-1)
+formula:        HOLD    HOLD    HOLD    VIOLATED
+```
+
+Real output of `rfs mc-ref` on that spec (pinned verbatim):
+
+```text
+FAIL
+model-check summary: status=fail states=3 transitions=3 max_depth=2 reason=property-violation label=must_finish step=3
+  unexpected terminations: 0
+  monitor size: 4 bits
+  memory estimate: 99 bytes
+property violation: must_finish
+  trigger step: 0
+  vars at trigger step: Vars
+  violation step: 3
+  vars at violation step: Vars
+counterexample trace:
+  initial state=State::Wait vars=Vars
+  step 0 input=Input::Stall outputs=[] from=State::Wait to=State::Wait vars=Vars
+  step 1 input=Input::Stall outputs=[] from=State::Wait to=State::Wait vars=Vars
+  step 2 input=Input::Stall outputs=[] from=State::Wait to=State::Wait vars=Vars
+```
+
+The report shows the one-shot shape exactly: `trigger step: 0` (the obligation
+armed at sample 0, not at some later anchor) and `violation step: 3` (confirmed
+at N-1 = 4-1). Compare with 11.1's reactive form, where the trigger step is the
+first AwaitingAck sample (step 1) and re-arming can happen at every subsequent
+anchor.
+
+## 12. Pattern language reference: bindings, constraints, wildcards
+
+Event and output patterns are the vocabulary that `input_is(...)` /
+`output_has(...)` (formula surface) and `on ...` (transition surface) share.
+ONE grammar serves both surfaces - `group_pattern` -> `pattern_field_list` ->
+`pattern_field` - and the matchers agree field-for-field. This section is the
+complete reference: every pattern class, what it MATCHES, and - the part a user
+cannot infer from the syntax alone - what a NAMED field does on each surface:
+binds a usable variable (transition), captures same-sample (formula `input_is`),
+or constrains an already-bound name (formula `output_has`).
+
+**The post-4B validation rule first:** since Phase 18 task 4B, a formula pattern
+is validated EXACTLY like an `on`-pattern - unknown group or variant, wrong
+field count, unit/struct shape mismatch, and a non-fitting literal are all
+rejected up front with the same error texts on both surfaces. Before 4B, formula
+patterns were entirely unvalidated and a structurally-bad pattern would parse,
+validate, and then silently NEVER match (the failure class behind the `Group(_)`
+false-deadlock incident). The structural rules are now shared; what still differs
+between the surfaces is ONLY what a named field does - the table below.
+
+| Pattern name | Examples | Explanation with detailed information |
+|---|---|---|
+| Bare group `Group` | `input_is(Wake)` / `on Wake` (e.g. [03_timeout_retry.rfs](../../examples/valid/03_timeout_retry.rfs) `on Send`, `on Ack`, `on Tick`; hundreds of formula uses across the corpus) | Matches **every** variant of the group - no variant name, no fields: the group identity is the only constraint. This is THE payload-agnostic form and it works identically on both surfaces. If you want "any input of this event", this is the idiom - do NOT write `Group(_)` for it (see the last row). |
+| Unit variant `Group(V)` | `input_is(Recv(Syn))` / `on Recv(Syn)` ([04_tcp_handshake_like.rfs](../../examples/valid/04_tcp_handshake_like.rfs), [41_property_monitors.rfs](../../examples/valid/41_property_monitors.rfs)) | Matches only the unit variant named V - a specific payload-less variant. The matcher compares the variant name exactly. |
+| Struct, `_` wildcard fields `Group(V(_, ...))` | `input_is(E(V(_, _, 1, _)))` (test-suite form; transitions use the same field grammar) | Matches struct variant V with the `_` positions unconstrained - `_` means "any value here". Name the variant, wildcard the fields you do not care about: the constrained-any-value tier between a bare group and a fully-specified pattern. |
+| Struct, named binds `Group(V(x, y))` | transition: `on Temp(T(n))`, `on Wake(W(src))` (the dominant payload form); formula: `input_is(Job(J(n)))` ([51_lifted_syntax.rfs](../../examples/valid/51_lifted_syntax.rfs)), `input_is(M06(M(t)))` ([cnc_tool_change](../../crates/examples/cnc_tool_change/README.md)) | A bare identifier in field position. **Transition surface:** the name BINDS a usable variable - `on Temp(T(n))` makes `n` hold that field's value, referenceable in the guard (`where n > 30`), in `set` assignments, and in `emit` payloads. **Formula `input_is` surface (since task 5B):** the SAME name CAPTURES the field value into the formula body's scope - same-sample only, under evaluation-order dominance: a use is legal only at a position every left-to-right short-circuit path reaches after the binding atom has matched (`input_is(Job(J(n))) && n == 5` validates; `n == 5 && input_is(Job(J(n)))` and `input_is(Job(J(n))) || n == 5` do not). A temporal use of the capture is rejected with a diagnostic naming Phase 18 task 8B (the cross-sample half). Type identity by name: every use must have the bind-site field's type, or require the explicit `bit<N>(...)` cast. **Formula `output_has` surface:** a named field CONSTRAINS an already-bound name (the matching output's field must equal the captured value); a not-yet-bound name is a validation error naming task 8B - capture in `output_has` is not supported yet because a sample can emit a VECTOR of outputs and "which instance captures" needs a determinism rule. |
+| Struct, integer / boolean literal constraints `Group(V(5))`, `Group(V(_, false))` | `input_is(E(V(1, _)))`, `input_is(Go(F(_, false)))` (test-suite forms) | Constrains a numeric or boolean field to an exact value. The V8a fit rule applies on BOTH surfaces since 4B: the literal must fit the field's bit width - `input_is(E(V(5)))` on a `bit<2>` field is rejected with `field 'a': literal 5 does not fit bit<2>`, exactly as the transition-side check says it. An integer literal cannot match a bool or enum field, and vice versa. |
+| Struct, `Enum::Variant` path constraints `Group(V(Color::Red))` | `output_has(Painted(P(Color::Red)))`, `input_is(Go(G(Color::Green)))` (test-suite forms) | A qualified `Type::Variant` path constrains an enum field to that variant WITHOUT binding it - the matcher compares the whole qualified value. Names the variant rather than its declaration-order index, which is what witness display prints too. |
+| Struct, named `name: <pattern>` fields `Group(V(x: 5))`, `Group(V(x: _))` | no corpus or test use found - documented for completeness | The grammar's `:` arm binds a name AND constrains it to `<pattern>` (which may itself be `_`, an int/bool literal, or an enum path) in one token. The only form that both names and constrains a field; in practice subsumed by a separate bind plus a literal constraint. |
+| Struct, empty field list `Group(V())` | `output_has(O0(S0()))` ([specgen_mutation_loop](../../crates/examples/specgen_mutation_loop/README.md), all specgen-generated) | A struct variant with zero fields; matches only variant V. Degenerate - equivalent to a unit match on V. |
+| The `Group(_)` trap - now rejected | `input_is(E(_))` where no `_` variant is declared | In FORMULAS, `_` in VARIANT position used to parse as a unit-variant name literally named `_` - the matcher then looked for a variant named `_`, found none, and NEVER matched: under a requiring assumption that was an unsatisfiable obligation (a false deadlock), under a property a vacuous truth. TRANSITIONS always rejected the same form at validation (`unknown event variant '_' in group '...'`). Since task 4B the formula surface runs the SAME check, so `input_is(E(_))` is now a validation error on BOTH surfaces unless a `_` variant is genuinely declared - and `event E(_)` IS legal (it generates input `Input::E__`) and is then matched by both `on E(_)` and `input_is(E(_))`. The trap is closed by rejection, not reinterpretation. |
+
+**The one-sentence summary of the two surfaces:** transitions bind named fields
+into usable variables; formula `input_is` captures them for same-sample use under
+evaluation-order dominance; formula `output_has` constrains with them but cannot
+capture. Everything else - the pattern classes, the matchers, and (since 4B) the
+structural validation - is shared.

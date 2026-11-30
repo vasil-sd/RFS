@@ -84,3 +84,9 @@ must resolve and any mermaid in EXAMPLES.md must parse. Fix any broken link befo
 ## Non-goals
 - No changes to the example projects themselves (tasks 1-7).
 - No restructuring of the existing EXAMPLES.md walkthroughs - the new section is additive.
+
+## Task corrections
+
+| Correction | Description + rationale |
+|------------|-------------------------|
+| Section heading follows the document's numbered convention | The planned action said "a new `## Other examples` section"; the implemented heading is `## 12. Other examples - the real-world FSM catalogue` with a matching TOC entry, because every existing section of EXAMPLES.md is numbered and listed in its table of contents (1-11) - an unnumbered heading would break the file's own convention and leave the TOC incomplete. The title still carries "Other examples" verbatim; the exit criteria (section exists with exactly 50 rows, every README link resolving, each row carrying description + rationale) are met unchanged. No other deviation: the table format, link pattern (`../../crates/examples/<fsm_title>/README.md`), row order (A1-A20, B1-B15, C1-C15) and the README.md pointer all follow the task file exactly. |

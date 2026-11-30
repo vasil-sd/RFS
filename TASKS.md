@@ -3258,3 +3258,19 @@ PHASE 8 IS NOW COMPLETE.
 - Tests: 3 nested-cargo legs in example_projects_test.rs (suite 64 -> 67); 13 inline tests across the crates; inventory +18 SRC fn rows + 2 type rows, +16 TEST rows (incl. the task-6A SMT parity row the audit found missing); dev_docs_manifest +6; TASK_MAP.md Examples row + file list cover the six new files.
 - Verification: `cargo test --workspace --no-fail-fast` 70 suites all ok (example_projects 67/67 in 2200 s, all three crates' inline suites green); dev_docs_test 9/9 (after manifest + TASK_MAP additions); clippy --all-targets 0 errors with zero warnings in the new crates; fmt clean.
 - Status: docs/roadmap/phase_18/tasks/PHASE_18_TASK_7_STATUS.md. Next executable task: 8.
+
+## 2026-11-30 18:41 — Phase 18 task 8: "Other examples" section in docs/user/EXAMPLES.md (50-row catalogue table)
+
+### Interpretation & plan
+
+- Requested: read the session-opening set (START/TOOLCHAIN/roadmap docs), verify tool availability (esp. mmdc + puppeteer cache + headless browser per TASKS.md/BUILD.md history), read Phase 18 task 8 thoroughly, then execute it.
+- Plan: (1) repair the known mmdc/puppeteer environment gap; (2) write the new "Other examples" section in `docs/user/EXAMPLES.md` - intro + 50-row table (title | description + rationale | README link), one row per FSM in catalogue order; (3) pointer in `docs/user/README.md`; (4) verify with docs_md_test + full checklist; (5) status file + TASKS.md entry + commit.
+
+### Report
+
+- Environment: cargo/rustc 1.99.0 project-local OK; gcc/clang/dot/plantuml/mmdc/make/node/npm present; z3 5.3.1 at /workspace/host/z3; rfs-dev built + working. mmdc was PRESENT but NOT WORKING (the documented gotcha): ~/.cache/puppeteer missing in the ephemeral sandbox HOME -> fixed with the TOOLCHAIN.md §6.4 symlink to the persistent /workspace/host/.cache/puppeteer cache (chrome + chrome-headless-shell 156/157); live render verified end-to-end (valid SVG).
+- `docs/user/EXAMPLES.md`: new section 12 "Other examples - the real-world FSM catalogue" (numbered per the file's own convention + TOC entry): intro paragraph (real-world FSMs modelling the full RFS workflow, complementing examples/valid/ and the Phase 17 integration examples) + exactly 50 rows in catalogue order A1-A20 / B1-B15 / C1-C15; each row = title | short description + rationale (the machine, its standard/industrial area, the RFS functionality it showcases - derived from PHASE_18.md's per-FSM Description + usage scenarios) | `[README](../../crates/examples/<name>/README.md)`; the five large-state-space `full.rfs` twins and the three workspace-member integration crates are called out.
+- `docs/user/README.md`: the "Which doc for which question?" EXAMPLES.md row now also links to the new section (anchor) - the README indexes EXAMPLES.md content at doc level, so the task file's pointer condition applies.
+- Task bookkeeping: "Task corrections" entry appended to PHASE_18_TASK_8.md (numbered-heading decision); PHASE_18_TASK_8_STATUS.md written per FORMATTING.md §6.2.
+- Verification: `cargo test --test docs_md_test` 5/5 (all 50 new README links resolve; mermaid parses); full checklist green - cargo build OK, `cargo test --no-fail-fast` 34 suites / 706 passed / 0 failed (example_projects 67 legs in 2210 s), clippy --all-targets 0 errors (baseline warnings only), fmt clean.
+- Noted (not fixed, per the established handling): mc_walkthrough's `fail-rust.json` capture drifted on `peak_rss_kb` only (2400 -> 2532) during the test run - a known run-dependent metric its leg does not assert; reverted to keep the tree clean.

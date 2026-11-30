@@ -22,7 +22,7 @@ sampling them.
 | Model-check your spec: modes, every flag, statuses, reading reports | [MODEL_CHECKING.md](MODEL_CHECKING.md) |
 | Run any CLI command with confidence: every pattern, option, generated artifact and error | [USAGE.md](USAGE.md) |
 | Integrate generated code: build.rs, adapters, C Makefiles, no_std, CI | [INTEGRATION.md](INTEGRATION.md) |
-| Learn from concrete protocol examples (with state diagrams + real MC results) | [EXAMPLES.md](EXAMPLES.md) |
+| Learn from concrete protocol examples (with state diagrams + real MC results), or browse the 50 real-world FSM catalogue ([Other examples](EXAMPLES.md#12-other-examples---the-real-world-fsm-catalogue)) | [EXAMPLES.md](EXAMPLES.md) |
 | Understand abstraction/assumptions, deadlock failures, limits, migration | [FAQ.md](FAQ.md) |
 | Know what is stable across versions and how to migrate | [MIGRATION.md](MIGRATION.md) |
 | Read the NORMATIVE formal semantics (what every rule above means precisely) | [docs/SEMANTICS.md](../SEMANTICS.md) |

@@ -2169,3 +2169,350 @@ fn ref_smt_sample0_negative_controls() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 8B.6 - cross-sample binding (V2) parity pins: the seven-item list from
+// the task file's Context, across ref exact + ref SMT + both generated SMT
+// runtimes (the generated exact test-monitor legs ride on the corpus examples
+// 56/57/58 via backend_parity_test + the generated-code suite).
+// ---------------------------------------------------------------------------
+
+/// The flagship correlation (example 58): an Evt(x,y) must be followed within
+/// 5 steps by an Evt2(y,x). The machine's Await state accepts exactly that
+/// swapped payload, so every trace satisfies it.
+const T8B6_FLAGSHIP_PASS_SRC: &str = r#"
+module flagship_pass {
+  enum State { Wait, Await } initial Wait
+  event Evt(Payload(x: bit<4>, y: bit<4>))
+  event Evt2(Payload2(a: bit<4>, b: bit<4>))
+  var sx: bit<4> init 0
+  var sy: bit<4> init 0
+  transition Wait on Evt(Payload(x, y)) { next Await; set sx = x; set sy = y; }
+  transition Await on Evt2(Payload2(a, b)) where a == sy && b == sx { next Wait; }
+  prop corr : always (input_is(Evt(Payload(x, y))) -> bounded_eventually[5](input_is(Evt2(Payload2(y, x))))) ;
+}
+"#;
+
+/// The flagship FAIL twin: the Await state accepts Evt2(x,y) - the UNSWAPPED
+/// payload - so a trigger with x != y starts an obligation the machine can
+/// never satisfy.
+const T8B6_FLAGSHIP_FAIL_SRC: &str = r#"
+module flagship_fail {
+  enum State { Wait, Await } initial Wait
+  event Evt(Payload(x: bit<4>, y: bit<4>))
+  event Evt2(Payload2(a: bit<4>, b: bit<4>))
+  var sx: bit<4> init 0
+  var sy: bit<4> init 0
+  transition Wait on Evt(Payload(x, y)) { next Await; set sx = x; set sy = y; }
+  transition Await on Evt2(Payload2(a, b)) where a == sx && b == sy { next Wait; }
+  prop corr : always (input_is(Evt(Payload(x, y))) -> bounded_eventually[5](input_is(Evt2(Payload2(y, x))))) ;
+}
+"#;
+
+/// Trace-death weak pair (3A/D2): the path dies at the terminal Await state
+/// before the deadline - the obligation is unconfirmable, not a violation.
+/// nocap: wildcard pattern (no capture); cap: the captured payload is used in
+/// the body (the capture exists but the window crosses path death).
+const T8B6_DEADPATH_NOCAP_SRC: &str = r#"
+module be_deadpath_nocap {
+  enum State { Wait, Await } initial Wait
+  terminal Await
+  event Evt(Payload(x: bit<4>, y: bit<4>))
+  event Evt2(Payload2(a: bit<4>, b: bit<4>))
+  transition Wait on Evt(Payload(x, y)) { next Await; }
+  prop corr : always (input_is(Evt(Payload(_, _))) -> bounded_eventually[5](input_is(Evt2(Payload2(1, 0))))) ;
+}
+"#;
+const T8B6_DEADPATH_CAP_SRC: &str = r#"
+module be_deadpath_cap {
+  enum State { Wait, Await } initial Wait
+  terminal Await
+  event Evt(Payload(x: bit<4>, y: bit<4>))
+  event Evt2(Payload2(a: bit<4>, b: bit<4>))
+  transition Wait on Evt(Payload(x, y)) { next Await; }
+  prop corr : always (input_is(Evt(Payload(x, y))) -> bounded_eventually[5](input_is(Evt2(Payload2(y, x))))) ;
+}
+"#;
+
+/// Sample-0 vacuity (3M): a bind-dependent assumption is false at sample 0
+/// (no input consumed) - the unified sample-0 violation error, byte-identical
+/// across all three SMT engines.
+const T8B6_S0_ASSUME_SRC: &str = r#"
+module s0_assume {
+  enum State { A } initial A
+  event E(V(x: bit<4>))
+  transition A on E(V(x)) { next A; }
+  prop p : always (state == A) ;
+  assume force : input_is(E(V(x))) && x == 5 ;
+}
+"#;
+
+/// on_error-step capture (3C): the transition admits only x == 5, so any other
+/// E payload is consumed by the fallback - and STILL establishes the input
+/// capture. The obligation then fails against the captured value; the witness
+/// marks the fallback steps [on_error].
+const T8B6_OE_INCAP_SRC: &str = r#"
+module oe_incap {
+  enum State { A } initial A
+  event E(V(x: bit<4>))
+  transition A on E(V(x)) where x == 5 { next A; }
+  prop five_next : always (input_is(E(V(x))) -> next (x == 5)) ;
+  on_error { next A; }
+}
+"#;
+
+/// Enum-payload capture (3D): the captured variant is compared at the next
+/// sample; the witness prints the variant NAME, not the index. Three variants
+/// in a 2-bit field - value 3 is a phantom the domain constraint excludes.
+const T8B6_ENUM_CAP_SRC: &str = r#"
+module enum_cap {
+  enum State { A } initial A
+  enum Color { Red, Green, Blue }
+  event E(C(c: Color))
+  event Noop
+  transition A on E(C(c)) { next A; }
+  transition A on Noop { next A; }
+  prop red_next : always (input_is(E(C(c))) -> next (c == Color::Red)) ;
+}
+"#;
+
+/// Persistent always-consequent, top-level form: ONE-SHOT (the trigger is
+/// checked at sample 0 only - SEMANTICS 5.5) - no input at sample 0, so the
+/// check never activates: PASS.
+const T8B6_PERSIST_ONESHOT_SRC: &str = r#"
+module persist_fail {
+  enum State { A } initial A
+  event E(V(x: bit<4>))
+  transition A on E(V(x)) { next A; }
+  prop five_forever : input_is(E(V(x))) -> always (x == 5) ;
+}
+"#;
+
+/// Persistent always-consequent, always-wrapped form: REACTIVE - at every
+/// sample where the trigger fires, x must stay 5 until trace end. The solver
+/// picks a non-5 payload: FAIL.
+const T8B6_PERSIST_REACTIVE_SRC: &str = r#"
+module persist2_fail {
+  enum State { A } initial A
+  event E(V(x: bit<4>))
+  transition A on E(V(x)) { next A; }
+  prop five_forever : always (input_is(E(V(x))) -> always (x == 5)) ;
+}
+"#;
+
+/// Four-surface SMT parity driver for PASS verdicts: ref in-process vs BOTH
+/// generated backends - exit code + full stdout byte-comparison (a PASS prints
+/// no witness, so the output is deterministic across solver versions).
+fn parity_t8b6_pass(src: &str, tag: &str, bound: usize, full_properties: bool) {
+    let note = version_note();
+    let (ref_code, ref_out, _warnings) = ref_smt(src, bound, full_properties, false, "all");
+    assert_eq!(ref_code, 0, "ref exit {note}");
+    for backend in ["rust", "c"] {
+        let bin = smt_binary(backend, src, tag);
+        let bound_s = bound.to_string();
+        let mut args: Vec<&str> = vec!["--bound", &bound_s];
+        if full_properties {
+            args.push("--full-properties");
+        }
+        let (gen_code, gen_out) = run_bin(&bin, &args);
+        assert_eq!(ref_code, gen_code, "{backend} exit mismatch {note}");
+        assert_eq!(
+            ref_out, gen_out,
+            "{backend} stdout mismatch {note}\n--- ref ---\n{ref_out}\n--- {backend} ---\n{gen_out}"
+        );
+    }
+}
+
+/// Four-surface SMT parity driver for FAIL verdicts: exit-code parity across
+/// all four engines + the pinned label fragment in the ref summary. The
+/// witness payload values are solver-model-dependent (the in-process and
+/// generated engines link different z3 versions), so only the deterministic
+/// parts are pinned - the same convention as task 3D's exit-only driver.
+fn parity_t8b6_fail(src: &str, tag: &str, bound: usize, full_properties: bool, label: &str) {
+    let note = version_note();
+    let (ref_code, ref_out, _warnings) = ref_smt(src, bound, full_properties, false, "all");
+    assert_eq!(ref_code, 1, "ref exit {note}");
+    assert!(
+        ref_out.contains(&format!("reason=property-violation label={label}")),
+        "pinned FAIL summary missing {note}:\n{ref_out}"
+    );
+    for backend in ["rust", "c"] {
+        let bin = smt_binary(backend, src, tag);
+        let bound_s = bound.to_string();
+        let mut args: Vec<&str> = vec!["--bound", &bound_s];
+        if full_properties {
+            args.push("--full-properties");
+        }
+        let (gen_code, _gen_out) = run_bin(&bin, &args);
+        assert_eq!(ref_code, gen_code, "{backend} exit mismatch {note}");
+    }
+}
+
+/// Item 1: the flagship correlation - PASS variant (exact pass-complete; SMT
+/// pass-within-bound, four-surface parity) + FAIL variant (exact fail with the
+/// pinned CE step; SMT fail, four-surface parity).
+#[test]
+fn task8b6_flagship_correlation_parity() {
+    let ir = rfs::parse_source(T8B6_FLAGSHIP_PASS_SRC).expect("parses");
+    let exact = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
+        .expect("exact mode runs");
+    assert_eq!(
+        exact.status,
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "flagship PASS variant must be pass-complete"
+    );
+    for &bound in &[3usize, 5] {
+        parity_t8b6_pass(T8B6_FLAGSHIP_PASS_SRC, "t8b6_flag_pass", bound, true);
+    }
+
+    let ir = rfs::parse_source(T8B6_FLAGSHIP_FAIL_SRC).expect("parses");
+    let exact = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
+        .expect("exact mode runs");
+    assert_eq!(exact.status, rfs::codegen::mc_concepts::ExactStatus::Fail);
+    // Pinned CE: the obligation triggered at step 1 (the first Evt) is
+    // unsatisfiable - the machine only accepts the unswapped payload.
+    assert_eq!(
+        exact.fail.as_ref().map(|f| (f.1.as_str(), f.2)),
+        Some(("corr", 5)),
+        "pinned flagship FAIL CE (label, step)"
+    );
+    parity_t8b6_fail(T8B6_FLAGSHIP_FAIL_SRC, "t8b6_flag_fail", 6, true, "corr");
+}
+
+/// Item 2: trace-death weak pair - both death variants PASS within bound
+/// (unconfirmable obligations are not violations); the alive twin (the
+/// flagship FAIL variant) FAILS at the same bound.
+#[test]
+fn task8b6_trace_death_weak_pair() {
+    parity_t8b6_pass(T8B6_DEADPATH_NOCAP_SRC, "t8b6_dead_nocap", 6, true);
+    parity_t8b6_pass(T8B6_DEADPATH_CAP_SRC, "t8b6_dead_cap", 6, true);
+    // The alive twin: the same machine WITHOUT the terminal declaration - the
+    // path survives past the deadline and the obligation is confirmable.
+    parity_t8b6_fail(T8B6_FLAGSHIP_FAIL_SRC, "t8b6_alive_twin", 6, true, "corr");
+}
+
+/// Item 3: sample-0 bind-dependent assumption - the unified violation error,
+/// byte-identical across all three SMT engines, exit 1.
+#[test]
+fn task8b6_sample0_bind_assumption_error() {
+    let note = version_note();
+    // A bind-dependent assumption (`input_is(E(V(x))) && x == 5`) is false at
+    // sample 0 - no input has been consumed, so the trigger cannot hold. The
+    // unified sample-0 violation error (task 3M) fires identically for it.
+    const ERR: &str = "assumption 'force' violated at initial configuration (sample 0)";
+    let ir = rfs::parse_source(T8B6_S0_ASSUME_SRC).expect("parses");
+    let err = rfs::mc::ref_mc::run_smt(&ir.modules[0], 3, false, false, "all")
+        .expect_err("a sample-0-violating bind-dependent assumption must be rejected");
+    assert_eq!(err, ERR, "in-process error line {note}");
+    for backend in ["rust", "c"] {
+        let bin = smt_binary(backend, T8B6_S0_ASSUME_SRC, "t8b6_s0");
+        let (code, out, err_out) = run_bin_full(&bin, &["--bound", "3"]);
+        assert_eq!(code, 1, "{backend} exit {note}");
+        assert_eq!(out, "", "{backend} stdout must be empty:\n{out}");
+        assert_eq!(
+            err_out,
+            format!("error: {ERR}\n"),
+            "{backend} stderr {note}"
+        );
+    }
+}
+
+/// Item 4: on_error-step input capture - the fallback-consumed input still
+/// establishes the capture; the obligation fails against it and the witness
+/// marks the fallback steps [on_error].
+#[test]
+fn task8b6_on_error_step_capture() {
+    let note = version_note();
+    parity_t8b6_fail(T8B6_OE_INCAP_SRC, "t8b6_oe", 4, false, "five_next");
+    // Every violating model consumes a non-5 E payload through the fallback
+    // (the guard admits only x == 5), so the witness MUST carry an [on_error]
+    // marker - stable across solver versions even though the step is not.
+    let (_code, out, _w) = ref_smt(T8B6_OE_INCAP_SRC, 4, false, false, "all");
+    assert!(
+        out.contains("[on_error]"),
+        "the witness must mark the fallback steps {note}:\n{out}"
+    );
+}
+
+/// Item 5: enum-payload capture - the captured variant is compared at the next
+/// sample; the witness prints the variant NAME (3D's display rule), and the
+/// domain constraint keeps the solver off phantom values.
+#[test]
+fn task8b6_enum_capture_display() {
+    let note = version_note();
+    parity_t8b6_fail(T8B6_ENUM_CAP_SRC, "t8b6_enum", 4, false, "red_next");
+    // The violating trigger is a non-Red capture - Green or Blue (model-
+    // dependent which), but it must print by VARIANT NAME, never as a raw
+    // index (3D's display rule).
+    let (_code, out, _w) = ref_smt(T8B6_ENUM_CAP_SRC, 4, false, false, "all");
+    assert!(
+        out.contains("c=Green") || out.contains("c=Blue"),
+        "the captured enum must print by variant name {note}:\n{out}"
+    );
+}
+
+/// Item 6: persistent always-consequent - the top-level form is ONE-SHOT
+/// (PASS: no trigger at sample 0); the always-wrapped form is reactive
+/// (FAIL: a non-5 payload violates the carried check).
+#[test]
+fn task8b6_persistent_consequent_pair() {
+    // Exact-mode legs: the one-shot form never activates (no trigger at
+    // sample 0) -> pass-complete; the reactive form fails on a non-5 payload.
+    let ir = rfs::parse_source(T8B6_PERSIST_ONESHOT_SRC).expect("parses");
+    let exact = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
+        .expect("exact mode runs");
+    assert_eq!(
+        exact.status,
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "one-shot persistent consequent must be pass-complete"
+    );
+    let ir = rfs::parse_source(T8B6_PERSIST_REACTIVE_SRC).expect("parses");
+    let exact = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
+        .expect("exact mode runs");
+    assert_eq!(exact.status, rfs::codegen::mc_concepts::ExactStatus::Fail);
+    assert_eq!(
+        exact.fail.as_ref().map(|f| f.1.as_str()),
+        Some("five_forever"),
+        "pinned reactive-persistent FAIL label"
+    );
+    parity_t8b6_pass(T8B6_PERSIST_ONESHOT_SRC, "t8b6_persist_oneshot", 5, true);
+    parity_t8b6_fail(
+        T8B6_PERSIST_REACTIVE_SRC,
+        "t8b6_persist_reactive",
+        5,
+        true,
+        "five_forever",
+    );
+}
+
+/// Item 7: negative controls - the three invalid shapes are rejected at
+/// validation with their pinned diagnostics (inside-out escape,
+/// use-before-trigger, cross-sample type mismatch).
+#[test]
+fn task8b6_negative_controls_rejected() {
+    let cases = [
+        (
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (bounded_eventually[5](input_is(E(V(x))) && x == 5) -> x == 7) ; }",
+            "unknown identifier 'x'",
+            "inside-out escape",
+        ),
+        (
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (next (x == 5) && input_is(E(V(x)))) ; }",
+            "unknown identifier 'x'",
+            "use-before-trigger",
+        ),
+        (
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O(W(y: bit<16>)) prop p : always (input_is(E(V(x))) -> next (output_has(O(W(x))))) ; }",
+            "bound names require identical types",
+            "cross-sample type mismatch",
+        ),
+    ];
+    for (src, diag, what) in cases {
+        let ir = rfs::parse_source(src).expect("parses");
+        let err = rfs::lang::validator::validate_ir(&ir).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.message.contains(diag)),
+            "{what} must be rejected with the pinned diagnostic, got: {err:?}"
+        );
+    }
+}

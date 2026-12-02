@@ -303,11 +303,13 @@ fn exact_codegen(
         for n in &m.nodes {
             let base = format!("{}.mon_{}", agg, snake(&m.label));
             let nb = m.offset_bits;
+            let mut off = n.offset_bits;
             if n.pending_bits > 0 {
                 s.push_str(&format!(
                     "    put_bits(&mut buf, {}, if {}.n{}_pending {{ 1u64 }} else {{ 0u64 }}, {});\n",
-                    nb + n.offset_bits, base, n.node_id, n.pending_bits
+                    nb + off, base, n.node_id, n.pending_bits
                 ));
+                off += n.pending_bits;
             }
             if n.remaining_bits > 0 {
                 // ref_mc's key encoding (mon_key_node): the remaining value is
@@ -315,19 +317,41 @@ fn exact_codegen(
                 // config identity matches ref_mc's CfgKey byte-for-byte.
                 s.push_str(&format!(
                     "    put_bits(&mut buf, {}, if {}.n{}_pending {{ {}.n{}_remaining as u64 }} else {{ 0u64 }}, {});\n",
-                    nb + n.offset_bits + n.pending_bits,
+                    nb + off,
                     base,
                     n.node_id,
                     base,
                     n.node_id,
                     n.remaining_bits
                 ));
+                off += n.remaining_bits;
             }
             if n.antecedent_bits > 0 {
                 s.push_str(&format!(
                     "    put_bits(&mut buf, {}, if {}.n{}_prev_antecedent {{ 1u64 }} else {{ 0u64 }}, {});\n",
-                    nb + n.offset_bits + n.pending_bits + n.remaining_bits, base, n.node_id, n.antecedent_bits
+                    nb + off, base, n.node_id, n.antecedent_bits
                 ));
+                off += n.antecedent_bits;
+            }
+            if n.activated_bits > 0 {
+                s.push_str(&format!(
+                    "    put_bits(&mut buf, {}, if {}.n{}_activated {{ 1u64 }} else {{ 0u64 }}, {});\n",
+                    nb + off, base, n.node_id, n.activated_bits
+                ));
+                off += n.activated_bits;
+            }
+            // Task 8B: carried captures - the snapshot values are part of the
+            // configuration identity (the body checks against them).
+            for (name, width) in &n.cap_fields {
+                s.push_str(&format!(
+                    "    put_bits(&mut buf, {}, {}.n{}_cap_{} as u64, {});\n",
+                    nb + off,
+                    base,
+                    n.node_id,
+                    name,
+                    width
+                ));
+                off += width;
             }
         }
     }
@@ -1911,6 +1935,19 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
         ),
         ("{ANY_FIRE_EARLY}", None),
         (
+            "{FIRES_OE_PUSH}",
+            Some(
+                "            fires_steps.push(fires.to_vec());\n            oe_steps.push(Bool::from_bool(false));\n",
+            ),
+        ),
+        ("{CAP_ROW_PUSH}", None),
+        (
+            "{CAP_STEPS_DECL}",
+            Some(
+                "        let mut cap_steps: Vec<Vec<BV>> = vec![Vec::new()];\n",
+            ),
+        ),
+        (
             "{II_ROW_PUSH}",
             if has_on_error {
                 Some("                ii_row.push(build_input_atom_ev(a, i, ev_vars.as_deref(), &fld_vars));")
@@ -1963,7 +2000,7 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
             "{ASSUME_CONSTRAINTS}",
             if has_assumptions {
                 Some(
-                    "        // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n        // Each SELECTED assumption's formula is asserted at every sample it\n        // covers (always[N] clips), alive-gated: a dead sample does not exist\n        // in exact mode (the path terminated), so the obligation is weak there.\n        let assume_fns = assume_fns();\n        let mut active_assumes: Vec<usize> = Vec::new();\n        let mut aomitted = 0usize;\n        for a in 0..ASSUME_NAMES.len() {\n            if !selected_assumes.iter().any(|x| x == ASSUME_NAMES[a]) { continue; }\n            if ASSUME_FULL[a] && !full_assumptions {\n                eprintln!(\"warning: smt-bounded mode omits assumption '{}' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\", ASSUME_NAMES[a]);\n                aomitted += 1;\n                continue;\n            }\n            active_assumes.push(a);\n        }\n        for &a in &active_assumes {\n            // always[N] clips at N; next_depth drops the trailing anchors whose\n            // shifted horizon does not exist (same clipping as properties).\n            let hi = k\n                .min(if ASSUME_BOUNDS[a] == 0 { k } else { ASSUME_BOUNDS[a] })\n                .min(k.saturating_sub(ASSUME_NEXT_DEPTH[a]));\n            if hi == 0 {\n                continue; // no evaluable anchor within the bound\n            }\n            for i in 0..hi {\n                base.push(b_or(&alive[i].not(), &assume_fns[a](i, k, &alive, &ii_steps, &oh_steps)));\n            }\n        }\n\n",
+                    "        // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n        // Each SELECTED assumption's formula is asserted at every sample it\n        // covers (always[N] clips), alive-gated: a dead sample does not exist\n        // in exact mode (the path terminated), so the obligation is weak there.\n        let assume_fns = assume_fns();\n        let mut active_assumes: Vec<usize> = Vec::new();\n        let mut aomitted = 0usize;\n        for a in 0..ASSUME_NAMES.len() {\n            if !selected_assumes.iter().any(|x| x == ASSUME_NAMES[a]) { continue; }\n            if ASSUME_FULL[a] && !full_assumptions {\n                eprintln!(\"warning: smt-bounded mode omits assumption '{}' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\", ASSUME_NAMES[a]);\n                aomitted += 1;\n                continue;\n            }\n            active_assumes.push(a);\n        }\n        for &a in &active_assumes {\n            // always[N] clips at N; next_depth drops the trailing anchors whose\n            // shifted horizon does not exist (same clipping as properties).\n            let hi = k\n                .min(if ASSUME_BOUNDS[a] == 0 { k } else { ASSUME_BOUNDS[a] })\n                .min(k.saturating_sub(ASSUME_NEXT_DEPTH[a]));\n            if hi == 0 {\n                continue; // no evaluable anchor within the bound\n            }\n            for i in 0..hi {\n                base.push(b_or(&alive[i].not(), &assume_fns[a](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps)));\n            }\n        }\n\n",
                 )
             } else {
                 None
@@ -1985,9 +2022,29 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
     .collect();
     // The on_error variant computes any_fire EARLY (before the atom rows -
     // the oh row needs on_error_fire); the plain variant keeps it late.
+    if !spec.capture_atoms.is_empty() {
+        if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{CAP_STEPS_DECL}") {
+            e.1 = "        let mut cap_steps: Vec<Vec<BV>> = vec![CAP_WIDTHS.iter().map(|&w| BV::from_u64(0, w)).collect()];\n".to_string();
+        }
+        if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{CAP_ROW_PUSH}") {
+            e.1 = "            let mut cap_row: Vec<BV> = Vec::new();\n            for d in 0..N_CAPTURE_ATOMS {\n                cap_row.push(build_capture_atom(d, i, &fires, &fld_vars));\n            }\n            cap_steps.push(cap_row);\n".to_string();
+        }
+    }
     if has_on_error {
         if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{ANY_FIRE_EARLY}") {
             e.1 = early_on_error;
+        }
+        // Task 8B.5: with a fallback the per-step on_error fire predicate IS
+        // the early-computed on_error_fire (the plain variant pushes false).
+        if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{FIRES_OE_PUSH}") {
+            e.1 = "            fires_steps.push(fires.to_vec());\n            oe_steps.push(on_error_fire.clone());\n".to_string();
+        }
+        // The capture builder gains the on_error argument (its signature is
+        // emitted with the matching parameter) - only when captures exist.
+        if !spec.capture_atoms.is_empty() {
+            if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{CAP_ROW_PUSH}") {
+                e.1 = "            let mut cap_row: Vec<BV> = Vec::new();\n            for d in 0..N_CAPTURE_ATOMS {\n                cap_row.push(build_capture_atom(d, i, &fires, &fld_vars, &on_error_fire));\n            }\n            cap_steps.push(cap_row);\n".to_string();
+            }
         }
     }
     out
@@ -2093,6 +2150,17 @@ fn run_smt() -> i32 {
         for j in 0..VAR_WIDTHS.len() {
             base.push(v_vars[0][j].eq(&BV::from_u64(VAR_INITS[j], VAR_WIDTHS[j])));
         }
+        // Task 8B.6: enum payload fields are encoded in bit<ceil_log2(N)> -
+        // constrain every enum field to its variant domain at every step so
+        // the solver cannot take a phantom value (exact mode enumerates only
+        // real variants; without this, capture equalities could be dodged).
+        for i in 0..k {
+            for g in 0..FIELD_WIDTHS.len() {
+                if let Some(n) = FIELD_ENUM_N[g] {
+                    base.push(fld_vars[i][g].bvult(&BV::from_u64(n as u64, FIELD_WIDTHS[g])));
+                }
+            }
+        }
         let guards = guard_fns();
         let asgns = asgn_fns();
         let mut alive: Vec<Bool> = vec![Bool::from_bool(true)];
@@ -2102,6 +2170,11 @@ fn run_smt() -> i32 {
         // i+1 is built from step i's fires in the loop below.
         let mut ii_steps: Vec<Vec<Bool>> = vec![vec![Bool::from_bool(false); N_INPUT_ATOMS]];
         let mut oh_steps: Vec<Vec<Bool>> = vec![vec![Bool::from_bool(false); N_OUTPUT_ATOMS]];
+        // Task 8B.5: per-step fire predicates + on_error fires + capture
+        // storage (row 0 all-zero: no input/output at the initial sample).
+        let mut fires_steps: Vec<Vec<Bool>> = Vec::new();
+        let mut oe_steps: Vec<Bool> = Vec::new();
+{CAP_STEPS_DECL}
 {OE_FIRES_DECL}        for i in 0..k - 1 {
             // enabled_t = state match ∧ class match ∧ guard (firing order).
             let mut enableds: Vec<Bool> = Vec::new();
@@ -2138,7 +2211,7 @@ fn run_smt() -> i32 {
                 fires.push(fire);
                 prefix_or = Some(new_prefix);
             }
-{ANY_FIRE_EARLY}            // input_is/output_has atoms for sample i+1 (the transition fired
+{ANY_FIRE_EARLY}{FIRES_OE_PUSH}            // input_is/output_has atoms for sample i+1 (the transition fired
             // at step i is that sample's consumed input / emitted outputs).
             let mut ii_row: Vec<Bool> = Vec::new();
             for a in 0..N_INPUT_ATOMS {
@@ -2150,7 +2223,7 @@ fn run_smt() -> i32 {
 {OH_ROW_PUSH}
             }
             oh_steps.push(oh_row);
-{ANY_FIRE_LATE}{ALIVE_PUSH}
+{CAP_ROW_PUSH}{ANY_FIRE_LATE}{ALIVE_PUSH}
             if TRANS.is_empty() {
                 // No transitions: deadlocked from step 0; state/vars frozen.
 {EMPTY_STATE_PUSH}
@@ -2209,10 +2282,14 @@ fn run_smt() -> i32 {
                     let hi = k
                         .min(if PROP_BOUNDS[p] == 0 { k } else { PROP_BOUNDS[p] })
                         .min(k.saturating_sub(PROP_NEXT_DEPTH[p]));
+                    // Task 8B.6: a top-level implication with a temporal
+                    // consequent is ONE-SHOT (exact mode anchors the trigger at
+                    // sample 0 only - SEMANTICS 5.5).
+                    let hi = if PROP_ONESHOT[p] { hi.min(1) } else { hi };
                     if hi == 0 { continue; }
                     let mut viol: Option<Bool> = None;
                     for i in 0..hi {
-                        let phi = props[p](i, k, &alive, &ii_steps, &oh_steps);
+                        let phi = props[p](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps);
                         let bad = b_and(&alive[i], &phi.not());
                         viol = Some(match viol { Some(v) => b_or(&v, &bad), None => bad });
                     }
@@ -2225,7 +2302,7 @@ fn run_smt() -> i32 {
                             let mut vstep = 0usize;
                             for i in 0..hi {
                                 if smt_read_bool(&m, &alive[i])
-                                    && !smt_read_bool(&m, &props[p](i, k, &alive, &ii_steps, &oh_steps)) {
+                                    && !smt_read_bool(&m, &props[p](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps)) {
                                     vstep = i;
                                     break;
                                 }
@@ -2251,7 +2328,7 @@ fn run_smt() -> i32 {
                     if hi == 0 { continue; }
                     let mut never: Option<Bool> = None;
                     for i in 0..hi {
-                        let phi = props[p](i, k, &alive, &ii_steps, &oh_steps);
+                        let phi = props[p](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps);
                         let n = b_and(&alive[i], &phi).not();
                         never = Some(match never { Some(v) => b_and(&v, &n), None => n });
                     }
@@ -2309,7 +2386,7 @@ fn run_smt() -> i32 {
                     // a window that exceeds the horizon (or is next-clipped
                     // short of it) is still pending - no violation claim.
                     if PROP_BE_BOUND[p] > k.saturating_sub(PROP_NEXT_DEPTH[p]) { continue; }
-                    let phi = expands[p](0, k, &alive, &ii_steps, &oh_steps);
+                    let phi = expands[p](0, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps);
                     let solver = Solver::new();
                     for b in &base { solver.assert(b); }
                     // D2 fix: a violation requires the path to survive to the
@@ -2341,7 +2418,7 @@ fn run_smt() -> i32 {
                 _ => {
                     // until (full class): weak until over the horizon; a
                     // violation needs an infinite path (cycle) witness.
-                    let phi = expands[p](0, k, &alive, &ii_steps, &oh_steps);
+                    let phi = expands[p](0, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps);
                     let mut cyc: Option<Bool> = None;
                     for a in 0..k {
                         for b in (a + 1)..k {

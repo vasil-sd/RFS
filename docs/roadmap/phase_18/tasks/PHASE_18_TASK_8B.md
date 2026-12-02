@@ -373,9 +373,16 @@ snippets + aggregate, and re-pin their test legs.
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| 8B.6 anchored-BE weak-at-trace-death fix (pre-existing gap) | The task file's Context assumed the SMT encoding of anchored `bounded_eventually[N]` obligations was already sound; execution found it was NOT on HEAD: the emitter's synthetic top-level wrapper rendered a plain horizon-clipped OR, and nested (anchored) BE bodies had no deadline-alive disjunct at all - an obligation whose window crossed path death false-FAILED (the solver satisfied the violation by killing the path before the deadline). Fixed with an `anchored: bool` flag on `Sf::BoundedEventually`: anchored nodes render bound=0 as the body at the trigger sample, a window exceeding the horizon as PENDING (true), and otherwise the OR-loop plus `NOT alive[deadline]` (alive is monotone-decreasing, so one gate suffices). The top-level synthetic wrapper keeps the pre-fix rendering byte-identically (its check site applies the deadline gate + pending guard itself - task 3A D2). All four engines (in-process sf_to_z3, both emitter renderers) + the `sf_uses_alive` walker that names the generated fns' alive parameter. Parity-pinned by task8b6_trace_death_weak_pair (death variants PASS, alive twin FAILs). |
+| 8B.6 enum domain constraint (pre-existing gap) | Enum payload fields encode as variant indices in bit<ceil_log2(N)>; when N is not a power of two, width values naming no variant (N=3 -> value 3) are PHANTOM - the solver could take one for an unconstrained field, dodging cross-sample capture equalities (false FAILs) and panicking the witness display (index out of range). Fixed by asserting `fld < N` per enum field per step in all four engines, emitted ONLY when phantom values exist (N < 2^w): when N is exactly a power of two every width value names a variant and the literal N would not fit in w bits (it truncates to 0, making `fld < 0` UNSAT and vacuously passing every property - found and fixed while pinning). FIELD_ENUM_N tables emitted by both emitters (Rust Option<usize>, C 0-sentinel). Parity-pinned by task8b6_enum_capture_display. |
+| 8B.6 top-level one-shot for temporal consequents (pre-existing gap) | Exact mode anchors a top-level implication with a temporal consequent (`p -> bounded_eventually[N](q)` / `p -> always(q)`) at sample 0 ONLY (SEMANTICS 5.5's one-shot rule); the task-3G Always-wrapping normalization made such properties REACTIVE in SMT mode (checked at every anchor) - a pre-existing divergence that false-FAILED one-shot specs. Fixed with `SmtProp.one_shot` (detected on the ORIGINAL top form before wrapping: Implies whose right is BoundedEventually or Always) clamping the anchor range to {0} in all four engines; PROP_ONESHOT tables emitted by both emitters. `p -> next(q)` needs no fix (exact mode's Delayed monitor is reactive per SEMANTICS 5.3, and SMT's per-anchor next-shift checks the same set). Parity-pinned by task8b6_persistent_consequent_pair + the toplevel one-shot PASS pins. |
+| 8B.6 PSL evaluator weak-at-trace-death fix (pre-existing gap) | The independent PSL translation evaluator (`tests/psl_translation_test.rs`) clipped BE deadlines to the trace end and CONFIRMED violations for obligations still pending at end-of-trace - contradicting SEMANTICS 5.5's unconfirmable rule that every engine implements. Example 58's seeded random trace (Evt fires, path dies on a non-matching input before the deadline) exposed it: evaluator reported a violation the generated monitor correctly withheld. Fixed `scan_obligation` + `one_shot_obligation` to return no violation when the deadline sample does not exist in the trace. |
+| 8B.6 C BoundedAlways usize::MAX rendering fix (pre-existing latent) | The C renderer formatted an unbounded always' bound (usize::MAX) as a decimal literal that overflows a C `unsigned` - a gcc -Wall warning no existing spec triggered (the persistent-always specs are the first to nest an unbounded always under an implication). Now renders the horizon-only loop condition when bound == usize::MAX. |
+| 8B.6 degenerate cross-group warning barrier suppression | 5B's same-name-different-group warning false-positived on the flagship pattern itself: a capture established by input group A and constrained by input group B INSIDE a temporal body is evaluated at a LATER sample - the groups never co-occur, so there is no degeneracy. `BoundInfo` gains `barriered: bool`, set on all inherited bindings when the dominance walk enters any temporal body (Next/Always/BoundedAlways/Eventually/BoundedEventually/Until); the warning fires only for same-sample cross-group pairs. The flagship now validates warning-free. |
+| 8B.6 C1/C5 witness-var rewrite: SKIPPED | The optional C1 (`raft_election_log` `append_advanced`) / C5 (`cache_writeback` `dirty_data_held`) rewrite was decided AGAINST at execution: both witnesses capture a VARIABLE's pre-step value (or an unbounded-history fact), which formula binding - payload-only, trigger-time - cannot express; the analysis and the `prev(expr)` extension proposal are recorded in `INEXPRESSIBLE.md` (project root) as the durable input for future language-design decisions. Rewriting would move byte-pinned captures + 4 training categories for a property that stays witness-based either way. |
 
 ### Changes in design decisions (optional)
-- (the 8B.1 determinism decision lands here at execution)
+- **8B.1 output-capture determinism rule: FIRST-MATCH-IN-EMISSION-ORDER (option a).** A named field in an `output_has` pattern that is not yet in scope CAPTURES the field value of the FIRST output in the sample's emission order that matches the pattern; the atom's truth condition is unchanged by the capture (`output_has(P(x))` is true exactly when `output_has(P(_))` is - at least one output matches). Chosen over (b) all-matching-must-agree because: (1) truth-preservation - naming a field never changes the atom's boolean value, so the same pattern shape cannot behave differently based on whether a field is named; (2) fails loudly - a step emitting two matching outputs with different field values still triggers the obligation (with the first match's value) and FAILs if only one is honored, surfacing the ambiguity in the CE instead of silently skipping the step as (b) would; (3) cheap encoding everywhere - exact mode walks the outputs vector for the first match; SMT uses an ite-chain over the bounded per-step output vector selecting the first match's field var (no pairwise-agreement quantification). Recorded 2026-12-01 at execution start, before any implementation.
 
 ## Other information
 - This file's Context section is the durable record of the task-5B design discussion's V2
@@ -384,3 +391,115 @@ snippets + aggregate, and re-pin their test legs.
   determinism question, and the witness-var retirement scope. If any detail here conflicts
   with the executed 5B, 5B's committed state wins and this file is corrected via the Task
   corrections table before execution starts.
+
+## Execution progress (2026-12-01, session 1 of 2)
+
+**Done and parity-verified (full `cargo test` green, 12/12 backend-parity, gcc -Wall clean):**
+- **8B.1** determinism rule recorded above (first-match-in-emission-order).
+- **8B.2** validator: V1 co-evaluation gate deleted; outside-in temporal uses validate;
+  inside-out barrier kept; `output_has` constrain-only error removed (captures per the
+  8B.1 rule); cross-sample type identity enforced. Inline pins in `src/lang/validator.rs`.
+- **8B.3** exact mode (`src/mc/ref_mc.rs`): `Mon::Obligation` / `Mon::Delayed` /
+  `Mon::Persistent` carry per-trigger capture snapshots (`bind_names` /
+  `bind_field_types` / `bind_enum_variants`), filtered by the body's used-names
+  (`filter_used`, mirroring the generated renderers' discipline); `mon_key_node`
+  encodes captures into the configuration key; `Mon::Persistent` added to the monitor
+  IR (`src/codegen/monitor.rs`) with its step semantics (activate-on-trigger, inner
+  steps only once activated, terminal failure).
+- **8B.4** generated exact test monitors, BOTH backends:
+  - Rust (`src/codegen/backends/rust/fsm.rs`): per-node `n{id}_cap_<name>` fields +
+    `cap_{sig}(&mut self, s)` snapshot methods (flag-gated stores); sig functions are
+    now `&self` methods so bodies read captures; `render_signal_fused` takes
+    `caps: &[(String, String, ExprType)]` + `store_prefix`; first-provider discipline
+    (a later atom naming an already-captured bind is a constraint, never a re-capture);
+    `bind_used_elsewhere` drops dead capture locals; carried names pre-seed
+    `first_provider` with a sentinel so no atom of the signal "provides" them;
+    `MonNode::Persistent` arm renders activation block -> gated inner (gate composes
+    under nested Persistent) -> failure block; Obligation/DelayedCheck bodies get
+    merged caps (own captures shadow outer).
+  - C (`src/codegen/backends/c/fsm.rs`): fused check functions take a `mon_<m>_t* m`
+    parameter when they read/write captures; input capture switch + output capture
+    loops (first match in emission order, literal guards); establishing output atoms
+    render as their matched flag (constraint atoms keep the `__oh_i` precompute);
+    `input_is_constraint_expr_c` for carried-constraint input atoms; sig wrappers
+    carry `(void)m`.
+  - Config identity (`src/mc/plan.rs`): `MonitorNodeState.cap_fields` +
+    `activated_bits`; captures filtered by body/subtree usage exactly like the
+    reference key (`sig_used_names` / `mon_used_names`); both config-bytes generators
+    emit the bits. Without this, generated MCs under-counted states vs the reference
+    (printer_thermal regression caught it: 255990 vs 8765).
+- **Examples**: `examples/valid/56_formula_output_capture.rfs` (output capture +
+  next-body use) and `57_formula_temporal_bind_use.rfs` (input capture + next-body
+  use) added, pinned in `tests/backend_parity_test.rs` (both FAIL with pinned CEs;
+  pass/fail split now 22/7). Retired (now valid under V2):
+  `invalid_formula_output_has_capture.rfs`, `invalid_formula_temporal_bind_use.rfs`.
+  Corpus-count pins updated (57 valid / 23 invalid in test_plan.rs, codegen_test.rs,
+  info_format_test.rs).
+
+**Done (2026-12-01, session 2 of 2) - 8B.5 SMT mode:**
+- **Conversion (`src/mc/smt_plan.rs`)**: bind aliases are now `Se::FieldAt`
+  (input capture at the establishing atom's sample - the engine reads the field
+  at `step_expr - 1`, saturating) and `Se::FirstMatch` (output capture - first
+  matching output in emission order, the recorded determinism rule). Aliases
+  carry a canonical step expression over the anchor `i` + conversion-assigned
+  loop variables (`StepExpr`); temporal nodes carry outer aliases into bodies
+  (outside-in) and discard inner extensions (inside-out barrier). Until's left
+  operand is converted TWICE (prefix + forever renderings, separate loop vars);
+  capture definitions deduplicate by identity across the double conversion.
+  `SmtCaptureAtom` (group/variant/pos/width/lit+bind constraints) feeds the
+  per-step capture storage; `SmtProp.top_loop_var` carries the top-level BE
+  body's loop name to the emitters' synthetic wrapper.
+- **In-process engine (`src/mc/ref_mc_smt.rs`)**: `sf_to_z3` threads
+  (step, anchor, env) - atoms evaluate at `step`, aliases resolve against
+  `anchor` + the loop-variable environment; InputIs conjuncts its cross-step
+  bind equalities onto the precomputed row; OutputHas with cross constraints
+  evaluates inline over emit pairs (fires/oe/cap storage in `SfCtx`);
+  `cap_steps` built per sample as a reverse-order ite chain so the FIRST match
+  wins. Top-level BE bodies evaluate at anchor 0 with env[loop_var]=j.
+- **Emitters (`src/mc/smt_emit.rs`, both backends)**: renderers emit FieldAt as
+  named field constants at the producing step and FirstMatch from the per-step
+  capture storage; temporal arms bind the conversion-assigned loop variables;
+  cross atoms inline the emit-pair iteration (Rust) / named-constant arg
+  functions (C); capture tables + `build_capture_atom` emitted for both
+  backends. **Routing fix (pre-existing bug exposed by 8B.5)**: only top-level
+  BE/until (kinds 2/3) route to expand_p - FULL-class always/eventually
+  properties are checked per-anchor through expr_p (they previously got dummy
+  bodies and vacuous PASSes); expr_p names `k` when the body uses the horizon.
+- **Generated runtimes (`src/codegen/backends/{rust,c}/mc.rs`)**: unrolling
+  loops build `cap_steps`/`fires_steps`/`oe_steps`; property/assumption/
+  expansion fns take the new storage (underscore-discipline for unused).
+- **Tests**: `smt_bounded_task8b_temporal_captures` (examples 56/57 + same-step
+  correlation FAIL + pass-shape, both generated backends byte-identical, gcc
+  -Wall clean) and `smt_bounded_task8b_full_class_captures` (until + BE with
+  captures). Full suite green (586 passed; one flaky clang test passes in
+  isolation). NOTE: exact mode has a pre-existing gap on always(until) WITHOUT
+  captures (0-bit trivially-true monitor -> pass-complete where SMT correctly
+  FAILs per SEMANTICS 6.1) - out of scope for 8B.5, needs its own task.
+- **Pre-existing 8B.4 gaps fixed along the way** (both failed on HEAD+session-1,
+   verified by stash):
+   - PSL translation evaluator (`tests/psl_translation_test.rs`) still used V1
+     semantics: output_has never captured (capture=false), fresh bind maps per
+     sample in next-bodies and obligation bodies, and re-naming a bound field
+     overwrote instead of constraining. Now: first-match capture with rollback
+     on non-matching outputs, trigger-time snapshots flow into next/obligation
+     bodies (b2 = b1.clone(), ob = tb.clone()), and an already-bound name is a
+     constraint (first-provider discipline) in both input and output patterns.
+   - Monitor-size statistic parity: ref's mon_bits counted captures at key-word
+     width (2-bit tag + 64) while the plan's config encoding stores them at the
+     establishing field's type width - example 57 reported 67 vs 9 bits.
+     capture_bits now uses bind_field_types (bool 1, bit<N> N, enum
+     ceil_log2(variants)), matching trigger_capture_fields/type_bits.
+  `target/debug/rfs-smt` was stale again - rebuilt (`cp target/debug/rfs
+  target/debug/rfs-smt`) before the example-project legs.
+
+**Remaining:**
+- **8B.6** the seven-item parity + pin list across all five surfaces (items 1-7 in
+  Context; exact/generated-monitor legs for items 1, 6 partially covered by examples
+  56/57 - the flagship correlation property with a pinned CE showing the missing step
+  is still to add); negative-control invalid examples (inside-out escape,
+  use-before-trigger, cross-width without cast - check which already exist from 5B);
+  corpus sweep; docs sync (SEMANTICS.md, PROPERTIES.md, MODEL_CHECKING.md,
+  LANGUAGE.md, KB.md section 7); inventory rows (TEST_STRUCTURE.md, SRC_STRUCTURE.md)
+  + `rfs-dev inventory audit` EXACT; optional C1/C5 witness-var rewrite (decide then).
+- BUILD.md baseline numbers are stale (measured after tasks 1-3C); re-measure at the
+  task-10 close-out.

@@ -116,6 +116,17 @@ pub enum MonNode {
         body: SignalExpr,
         range: AnchorRange,
     },
+    /// Task 8B: `trigger -> always inner` - once the trigger fires at sample i
+    /// (snapshotting its captures into carried state), `inner` is checked at
+    /// every sample j >= i until trace end or failure. The anchor rule matches
+    /// the obligation arm: a bare top-level form is one-shot (only sample 0 can
+    /// trigger - vacuous for input-triggered forms); under an Always ancestor it
+    /// is reactive (per-trigger persistent captures).
+    Persistent {
+        trigger: SignalExpr,
+        inner: Box<MonNode>,
+        range: AnchorRange,
+    },
     /// Formula conjunction: fails when ANY child has failed.
     And(Vec<MonNode>),
     /// Formula disjunction: fails when ALL children have failed (each child's
@@ -223,6 +234,29 @@ fn compile_check(f: &Formula, range: AnchorRange, in_temporal: bool) -> Result<M
                     antecedent,
                     consequent,
                     range: range.shifted(),
+                })
+            }
+            // Task 8B: `p -> always q` - persistent consequent. The anchor rule
+            // matches the obligation arm (one-shot at top level, reactive under
+            // an Always ancestor); the inner check is compiled in-temporal so a
+            // bounded_eventually consequent re-anchors at every sample after
+            // activation.
+            Formula::Always { inner } => {
+                let trigger = compile_signal(left).ok_or_else(|| {
+                    "implication antecedent must be temporal-operator-free".to_string()
+                })?;
+                let anchor = if in_temporal {
+                    range
+                } else {
+                    AnchorRange {
+                        from: 0,
+                        to: Some(0),
+                    }
+                };
+                Ok(MonNode::Persistent {
+                    trigger,
+                    inner: Box::new(compile_check(inner, range, true)?),
+                    range: anchor,
                 })
             }
             _ => {
@@ -358,6 +392,24 @@ pub fn collect_establishing(
                 }
             }
         }
+        // Task 8B: an output_has with bind fields ESTABLISHES captures too - the
+        // first matching output in emission order provides the values (the same
+        // determinism rule exact mode implements).
+        SignalExpr::Atom(SignalAtom::OutputHas(p)) => {
+            if let Some(PatternVariant::Struct { name, fields }) = &p.variant {
+                let binds: Vec<(String, usize)> = fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, pf)| match &pf.pattern {
+                        PatternExpr::Bind { name } => Some((name.clone(), i)),
+                        _ => None,
+                    })
+                    .collect();
+                if !binds.is_empty() {
+                    out.push((p.group.clone(), name.clone(), binds));
+                }
+            }
+        }
         SignalExpr::Atom(_) => {}
         SignalExpr::Not(i) => collect_establishing(i, out),
         SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
@@ -386,6 +438,73 @@ pub fn needs_fused_rendering(sig: &SignalExpr) -> bool {
     collect_used_bind_names(sig, &mut used);
     used.retain(|n| established.contains(n));
     !used.is_empty()
+}
+
+/// Task 8B: whether a bound name is referenced anywhere OTHER than its own
+/// establishing bind position (the atom at `provider_idx`). A name with no
+/// such reference needs no local - capturing it would be a dead store (the
+/// antecedent of a cross-sample property captures for the CONSEQUENT's check,
+/// which lives in another function/monitor state, not this signal).
+pub fn bind_used_elsewhere(sig: &SignalExpr, name: &str, provider_idx: usize) -> bool {
+    let mut found = false;
+    fn walk(e: &SignalExpr, name: &str, provider_idx: usize, est: &mut usize, found: &mut bool) {
+        use crate::lang::ir::{PatternExpr, PatternVariant};
+        match e {
+            SignalExpr::Atom(SignalAtom::VarExpr(expr)) => {
+                let mut names = std::collections::HashSet::new();
+                crate::lang::validator::collect_names(expr, &mut names);
+                if names.contains(name) {
+                    *found = true;
+                }
+            }
+            SignalExpr::Atom(SignalAtom::InputIs(p)) => {
+                if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                    for pf in fields {
+                        // A named literal/enum constraint renders against the
+                        // local - a use.
+                        if !matches!(pf.pattern, PatternExpr::Bind { .. } | PatternExpr::Wildcard)
+                            && pf.name.as_deref() == Some(name)
+                        {
+                            *found = true;
+                        }
+                    }
+                    if fields
+                        .iter()
+                        .any(|f| matches!(f.pattern, PatternExpr::Bind { .. }))
+                    {
+                        *est += 1;
+                    }
+                }
+            }
+            SignalExpr::Atom(SignalAtom::OutputHas(p)) => {
+                let has_binds = matches!(&p.variant, Some(PatternVariant::Struct { fields, .. }) if fields.iter().any(|f| matches!(f.pattern, PatternExpr::Bind { .. })));
+                let my_idx = *est;
+                if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                    for pf in fields {
+                        if let PatternExpr::Bind { name: bn } = &pf.pattern {
+                            // A bind at the PROVIDER atom's own position is the
+                            // capture, not a use; anywhere else it constrains.
+                            if bn == name && my_idx != provider_idx {
+                                *found = true;
+                            }
+                        }
+                    }
+                }
+                if has_binds {
+                    *est += 1;
+                }
+            }
+            SignalExpr::Atom(_) => {}
+            SignalExpr::Not(i) => walk(i, name, provider_idx, est, found),
+            SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
+                walk(l, name, provider_idx, est, found);
+                walk(r, name, provider_idx, est, found);
+            }
+        }
+    }
+    let mut est = 0usize;
+    walk(sig, name, provider_idx, &mut est, &mut found);
+    found
 }
 
 /// Task 5B: the bound names a fused renderer must actually CAPTURE as locals -
@@ -456,6 +575,16 @@ pub enum MonState {
         failed: bool,
         trigger_step: i64,
     },
+    /// Task 8B: persistent consequent - once activated (the trigger held at
+    /// some sample), the inner node is stepped at every later sample until it
+    /// fails. Bind-free in this oracle (capture threading is pinned by the
+    /// generated-code execution parity, not here).
+    Persistent {
+        activated: bool,
+        failed: bool,
+        trigger_step: i64,
+        inner: Box<MonState>,
+    },
     And {
         children: Vec<MonState>,
         failed: bool,
@@ -473,6 +602,7 @@ impl MonState {
         match self {
             MonState::DelayedCheck { failed, .. } | MonState::RangeCheck { failed } => *failed,
             MonState::Obligation { failed, .. }
+            | MonState::Persistent { failed, .. }
             | MonState::And { failed, .. }
             | MonState::Or { failed, .. } => *failed,
         }
@@ -482,6 +612,7 @@ impl MonState {
         match self {
             MonState::DelayedCheck { .. } | MonState::RangeCheck { .. } => -1,
             MonState::Obligation { trigger_step, .. }
+            | MonState::Persistent { trigger_step, .. }
             | MonState::And { trigger_step, .. }
             | MonState::Or { trigger_step, .. } => *trigger_step,
         }
@@ -491,6 +622,12 @@ impl MonState {
 /// Build the initial state tree for a plan (before sample 0).
 pub fn initial_state(root: &MonNode) -> MonState {
     match root {
+        MonNode::Persistent { inner, .. } => MonState::Persistent {
+            activated: false,
+            failed: false,
+            trigger_step: -1,
+            inner: Box::new(initial_state(inner)),
+        },
         MonNode::DelayedCheck { .. } => MonState::DelayedCheck {
             prev_antecedent: false,
             failed: false,
@@ -626,6 +763,31 @@ fn step_node(
             }
             // Obligation failures are terminal: once confirmed, the node is
             // failing at every later sample.
+            *failed
+        }
+        (
+            MonState::Persistent {
+                activated,
+                failed,
+                trigger_step,
+                inner,
+            },
+            MonNode::Persistent {
+                trigger,
+                inner: ispec,
+                range,
+            },
+        ) => {
+            if !*failed {
+                if !*activated && range.contains(s) && eval(trigger) {
+                    *activated = true;
+                    *trigger_step = s as i64;
+                }
+                if *activated && step_node(inner, ispec, s, eval) {
+                    *failed = true;
+                }
+            }
+            // Persistent failures are terminal (the inner check never recovers).
             *failed
         }
         (
@@ -941,8 +1103,12 @@ mod tests {
         assert!(plan_err(
             "next (bounded_eventually[3] (output_has(Send(Ack))))"
         ));
-        // Implication with temporal consequent other than be[N].
-        assert!(plan_err("state == A -> always (state == B)"));
+        // Task 8B: an implication with an always consequent now COMPILES - the
+        // persistent-consequent node (previously rejected as outside the
+        // monitor subset).
+        let plan = compile_formula("p", false, &formula("state == A -> always (state == B)"))
+            .expect("persistent always-consequent compiles");
+        assert!(matches!(plan.root, MonNode::Persistent { .. }));
     }
 
     #[test]

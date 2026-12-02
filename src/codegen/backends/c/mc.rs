@@ -681,14 +681,16 @@ fn exact_codegen_c(
         for n in &m.nodes {
             let base = format!("{}->mon_{}", agg, crate::codegen::ident::snake(&m.label));
             let nb = m.offset_bits;
+            let mut off = n.offset_bits;
             if n.pending_bits > 0 {
                 s.push_str(&format!(
                     "    put_bits(buf, {}, {}.n{}_pending ? 1ULL : 0ULL, {});\n",
-                    nb + n.offset_bits,
+                    nb + off,
                     base,
                     n.node_id,
                     n.pending_bits
                 ));
+                off += n.pending_bits;
             }
             if n.remaining_bits > 0 {
                 // ref_mc's key encoding (mon_key_node): the remaining value is
@@ -696,22 +698,46 @@ fn exact_codegen_c(
                 // config identity matches ref_mc's CfgKey byte-for-byte.
                 s.push_str(&format!(
                     "    put_bits(buf, {}, {}.n{}_pending ? (uint64_t)({}.n{}_remaining) : 0ULL, {});\n",
-                    nb + n.offset_bits + n.pending_bits,
+                    nb + off,
                     base,
                     n.node_id,
                     base,
                     n.node_id,
                     n.remaining_bits
                 ));
+                off += n.remaining_bits;
             }
             if n.antecedent_bits > 0 {
                 s.push_str(&format!(
                     "    put_bits(buf, {}, {}.n{}_prev_antecedent ? 1ULL : 0ULL, {});\n",
-                    nb + n.offset_bits + n.pending_bits + n.remaining_bits,
+                    nb + off,
                     base,
                     n.node_id,
                     n.antecedent_bits
                 ));
+                off += n.antecedent_bits;
+            }
+            if n.activated_bits > 0 {
+                s.push_str(&format!(
+                    "    put_bits(buf, {}, {}.n{}_activated ? 1ULL : 0ULL, {});\n",
+                    nb + off,
+                    base,
+                    n.node_id,
+                    n.activated_bits
+                ));
+                off += n.activated_bits;
+            }
+            // Task 8B: carried captures - the snapshot values are part of the
+            // configuration identity (the body checks against them).
+            for (name, width) in &n.cap_fields {
+                s.push_str(&format!(
+                    "    put_bits(buf, {}, (uint64_t)({}.n{}_cap_{name}), {});\n",
+                    nb + off,
+                    base,
+                    n.node_id,
+                    width
+                ));
+                off += width;
             }
         }
     }
@@ -2720,6 +2746,14 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
         ),
         ("{ANY_FIRE_EARLY}", None),
         (
+            "{FIRES_OE_PUSH}",
+            Some(
+                "        for (unsigned t2 = 0; t2 < N_TRANS; t2++) fires_flat[(size_t)i * N_TRANS + t2] = fires[t2];\n",
+            ),
+        ),
+        ("{CAPS_ROW0}", None),
+        ("{CAP_ROW_PUSH}", None),
+        (
             "{II_ROW_PUSH}",
             if has_on_error {
                 Some("            ii_flat[(size_t)(i + 1) * N_INPUT_ATOMS + a] = build_input_atom_ev(c, a, i, ev_vars, fldi);")
@@ -2772,7 +2806,7 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
             "{ASSUME_CONSTRAINTS}",
             if has_assumptions {
                 Some(
-                    "    // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n    int active_assumes[N_ASSUME];\n    int n_active = 0;\n    unsigned aomitted = 0;\n    for (unsigned a = 0; a < N_ASSUME; a++) {\n        int sel = 0;\n        for (int s2 = 0; s2 < n_selected; s2++) if (strcmp(selected_assumes[s2], ASSUME_NAMES[a]) == 0) sel = 1;\n        if (!sel) continue;\n        if (ASSUME_FULL[a] && !full_assumptions) {\n            fprintf(stderr, \"warning: smt-bounded mode omits assumption '%s' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\\n\", ASSUME_NAMES[a]);\n            aomitted++;\n            continue;\n        }\n        active_assumes[n_active++] = (int)a;\n    }\n    for (int ai2 = 0; ai2 < n_active; ai2++) {\n        unsigned a = (unsigned)active_assumes[ai2];\n        // always[N] clips at N; next_depth drops the trailing anchors whose\n        // shifted horizon does not exist (same clipping as properties).\n        unsigned hi = k;\n        if (ASSUME_BOUNDS[a] != 0 && ASSUME_BOUNDS[a] < hi) hi = ASSUME_BOUNDS[a];\n        if (ASSUME_NEXT_DEPTH[a] < hi) hi -= ASSUME_NEXT_DEPTH[a]; else hi = 0;\n        if (hi == 0) continue; // no evaluable anchor within the bound\n        for (unsigned i = 0; i < hi; i++) {\n            const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];\n            const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];\n            Z3_ast phi = ASSUME_FNS[a](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat);\n            Z3_ast gate[2] = { Z3_mk_not(c, alive[i]), phi };\n            BASE_PUSH(Z3_mk_or(c, 2, gate));\n        }\n    }\n\n",
+                    "    // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n    int active_assumes[N_ASSUME];\n    int n_active = 0;\n    unsigned aomitted = 0;\n    for (unsigned a = 0; a < N_ASSUME; a++) {\n        int sel = 0;\n        for (int s2 = 0; s2 < n_selected; s2++) if (strcmp(selected_assumes[s2], ASSUME_NAMES[a]) == 0) sel = 1;\n        if (!sel) continue;\n        if (ASSUME_FULL[a] && !full_assumptions) {\n            fprintf(stderr, \"warning: smt-bounded mode omits assumption '%s' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\\n\", ASSUME_NAMES[a]);\n            aomitted++;\n            continue;\n        }\n        active_assumes[n_active++] = (int)a;\n    }\n    for (int ai2 = 0; ai2 < n_active; ai2++) {\n        unsigned a = (unsigned)active_assumes[ai2];\n        // always[N] clips at N; next_depth drops the trailing anchors whose\n        // shifted horizon does not exist (same clipping as properties).\n        unsigned hi = k;\n        if (ASSUME_BOUNDS[a] != 0 && ASSUME_BOUNDS[a] < hi) hi = ASSUME_BOUNDS[a];\n        if (ASSUME_NEXT_DEPTH[a] < hi) hi -= ASSUME_NEXT_DEPTH[a]; else hi = 0;\n        if (hi == 0) continue; // no evaluable anchor within the bound\n        for (unsigned i = 0; i < hi; i++) {\n            const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];\n            const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];\n            Z3_ast phi = ASSUME_FNS[a](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);\n            Z3_ast gate[2] = { Z3_mk_not(c, alive[i]), phi };\n            BASE_PUSH(Z3_mk_or(c, 2, gate));\n        }\n    }\n\n",
                 )
             } else {
                 None
@@ -2797,6 +2831,29 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
     if has_on_error {
         if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{ANY_FIRE_EARLY}") {
             e.1 = early_on_error;
+        }
+        // Task 8B.5: with a fallback the per-step on_error fire predicate IS
+        // the early-computed on_error_fire (the plain variant keeps false).
+        if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{FIRES_OE_PUSH}") {
+            e.1 = format!("{}        oe_flat[i] = on_error_fire;\n", e.1);
+        }
+    }
+    // Task 8B.5: capture storage row-0 init + per-sample row build (only when
+    // the spec has capture definitions - otherwise the tables do not exist).
+    if !spec.capture_atoms.is_empty() {
+        if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{CAPS_ROW0}") {
+            e.1 = "    for (unsigned d2 = 0; d2 < N_CAPTURE_ATOMS; d2++) caps_flat[d2] = z3_num(c, CAP_WIDTHS[d2], 0ull);\n".to_string();
+        }
+        // Without a fallback the builder's on_error predicate is false.
+        let oe_arg = if has_on_error {
+            "on_error_fire"
+        } else {
+            "Z3_mk_false(c)"
+        };
+        if let Some(e) = out.iter_mut().find(|(ph, _)| *ph == "{CAP_ROW_PUSH}") {
+            e.1 = format!(
+                "        for (unsigned d2 = 0; d2 < N_CAPTURE_ATOMS; d2++) caps_flat[(size_t)(i + 1) * N_CAPTURE_ATOMS + d2] = build_capture_atom(c, d2, i, vi, fires, fldi, {oe_arg});\n"
+            );
         }
     }
     out
@@ -2926,6 +2983,17 @@ static int run_smt(int argc, char **argv) {
     for (unsigned j = 0; j < N_VARS; j++) {
         BASE_PUSH(Z3_mk_eq(c, v_vars[j], z3_num(c, VAR_WIDTHS[j], VAR_INITS[j])));
     }
+    /* Task 8B.6: enum payload fields are encoded in bit<ceil_log2(N)> -
+     * constrain every enum field to its variant domain at every step so the
+     * solver cannot take a phantom value (exact mode enumerates only real
+     * variants; without this, capture equalities could be dodged). */
+    for (unsigned i = 0; i < k; i++) {
+        for (unsigned g = 0; g < N_FIELDS; g++) {
+            if (FIELD_ENUM_N[g] > 0u) {
+                BASE_PUSH(Z3_mk_bvult(c, fld_vars[(size_t)i * N_FIELDS + g], z3_num(c, FIELD_WIDTHS[g], (uint64_t)FIELD_ENUM_N[g])));
+            }
+        }
+    }
 
     Z3_ast *alive = malloc(k * sizeof(Z3_ast));
     // Per-step atom storage, flattened (k x N_ATOMS) - explicit, not
@@ -2936,6 +3004,13 @@ static int run_smt(int argc, char **argv) {
     Z3_ast *oh_flat = malloc((size_t)(k * (N_OUTPUT_ATOMS ? N_OUTPUT_ATOMS : 1)) * sizeof(Z3_ast));
     for (unsigned a = 0; a < N_INPUT_ATOMS; a++) ii_flat[a] = Z3_mk_false(c);
     for (unsigned a = 0; a < N_OUTPUT_ATOMS; a++) oh_flat[a] = Z3_mk_false(c);
+    // Task 8B.5: per-step fire predicates + on_error fires + capture storage
+    // (row 0 all-zero: no input/output at the initial sample).
+    Z3_ast *fires_flat = malloc((size_t)(k * (N_TRANS ? N_TRANS : 1)) * sizeof(Z3_ast));
+    Z3_ast *oe_flat = malloc((k > 0 ? k : 1) * sizeof(Z3_ast));
+    for (unsigned i2 = 0; i2 < k; i2++) oe_flat[i2] = Z3_mk_false(c);
+    Z3_ast *caps_flat = malloc((size_t)(k * (N_CAPTURE_ATOMS ? N_CAPTURE_ATOMS : 1)) * sizeof(Z3_ast));
+{CAPS_ROW0}
     alive[0] = Z3_mk_true(c);
 {OE_FIRES_DECL}    int ret = 0;
     for (unsigned i = 0; i + 1 < k; i++) {
@@ -2982,7 +3057,7 @@ static int run_smt(int argc, char **argv) {
                 prefix = Z3_mk_and(c, 2, pair);
             }
         }
-{ANY_FIRE_EARLY}        // input_is/output_has atoms for sample i+1 (the transition fired at
+{ANY_FIRE_EARLY}{FIRES_OE_PUSH}        // input_is/output_has atoms for sample i+1 (the transition fired at
         // step i is that sample's consumed input / emitted outputs).
         for (unsigned a = 0; a < N_INPUT_ATOMS; a++) {
 {II_ROW_PUSH}
@@ -2990,7 +3065,7 @@ static int run_smt(int argc, char **argv) {
         for (unsigned a = 0; a < N_OUTPUT_ATOMS; a++) {
 {OH_ROW_PUSH}
         }
-{ANY_FIRE_LATE}{ALIVE_PUSH}
+{CAP_ROW_PUSH}{ANY_FIRE_LATE}{ALIVE_PUSH}
         if (N_TRANS == 0) {
             // No transitions: deadlocked from step 0; state/vars frozen.
 {EMPTY_STATE_PUSH}
@@ -3057,12 +3132,16 @@ static int run_smt(int argc, char **argv) {
             unsigned hi = k;
             if (PROP_BOUNDS[p] != 0 && PROP_BOUNDS[p] < hi) hi = PROP_BOUNDS[p];
             hi = (PROP_NEXT_DEPTH[p] < hi) ? hi - PROP_NEXT_DEPTH[p] : 0;
+            /* Task 8B.6: a top-level implication with a temporal consequent
+             * is ONE-SHOT (exact mode anchors the trigger at sample 0 only -
+             * SEMANTICS 5.5). */
+            if (PROP_ONESHOT[p] && hi > 1) hi = 1;
             if (hi == 0) continue;
             Z3_ast viol = 0;
             for (unsigned i = 0; i < hi; i++) {
                 const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];
                 const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];
-                Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat);
+                Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);
                 Z3_ast pair[2] = { alive[i], Z3_mk_not(c, phi) };
                 Z3_ast bad = Z3_mk_and(c, 2, pair);
                 if (viol) {
@@ -3082,7 +3161,7 @@ static int run_smt(int argc, char **argv) {
                 for (unsigned i = 0; i < hi; i++) {
                     const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];
                     const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];
-                    Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat);
+                    Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);
                     if (smt_read_bool(c, m, alive[i]) && !smt_read_bool(c, m, phi)) { vstep = i; break; }
                 }
                 printf("FAIL\n");
@@ -3109,7 +3188,7 @@ static int run_smt(int argc, char **argv) {
             for (unsigned i = 0; i < hi; i++) {
                 const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];
                 const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];
-                Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat);
+                Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);
                 Z3_ast pair[2] = { alive[i], phi };
                 Z3_ast n = Z3_mk_not(c, Z3_mk_and(c, 2, pair));
                 if (never) {
@@ -3178,7 +3257,7 @@ static int run_smt(int argc, char **argv) {
             if (PROP_BE_BOUND[p] > clip) continue;
             const Z3_ast *v0 = &v_vars[0];
             const Z3_ast *fld0 = &fld_vars[0];
-            Z3_ast phi = EXPAND_FNS[p](c, 0, k, s_vars[0], v0, fld0, alive, ii_flat, oh_flat);
+            Z3_ast phi = EXPAND_FNS[p](c, 0, k, s_vars[0], v0, fld0, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);
             Z3_solver solver = Z3_mk_solver(c);
             for (size_t bi = 0; bi < base_n; bi++) Z3_solver_assert(c, solver, base[bi]);
             // D2 fix: a violation requires the path to survive to the deadline
@@ -3211,7 +3290,7 @@ static int run_smt(int argc, char **argv) {
             // needs an infinite path (cycle) witness.
             const Z3_ast *v0 = &v_vars[0];
             const Z3_ast *fld0 = &fld_vars[0];
-            Z3_ast phi = EXPAND_FNS[p](c, 0, k, s_vars[0], v0, fld0, alive, ii_flat, oh_flat);
+            Z3_ast phi = EXPAND_FNS[p](c, 0, k, s_vars[0], v0, fld0, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);
             Z3_ast cyc = 0;
             for (unsigned a = 0; a < k; a++) {
                 for (unsigned b = a + 1; b < k; b++) {
@@ -3278,6 +3357,9 @@ done:
     free(alive);
     free(ii_flat);
     free(oh_flat);
+    free(fires_flat);
+    free(oe_flat);
+    free(caps_flat);
     Z3_del_context(c);
     return ret;
 }

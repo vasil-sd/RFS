@@ -1,1 +1,0 @@
-module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) -> next (x == 5)) ; }

@@ -1,4 +1,4 @@
-<!-- llm-budget: 1577 -->
+<!-- llm-budget: 1602 -->
 # RFS Test Structure - function and type inventory
 
 Complete, dependency-annotated inventory of every function and every data
@@ -501,6 +501,8 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | tests/smt_bounded_test.rs::smt_bounded_task3d_enum_and_wildcards | tests/smt_bounded_test.rs::rust_e2e_project, tests/smt_bounded_test.rs::root, tests/smt_bounded_test.rs::generate, tests/smt_bounded_test.rs::compile_c, tests/smt_bounded_test.rs::build_rust, tests/smt_bounded_test.rs::run_bin | MC benchmark/liveness/SMT suites, SMT plan + emitter, MC plan, Rust backend, C backend | parity pinning | task 3D: enum var/field, multi-variant wildcard and enum-pattern specs run in BOTH generated backends - rust/c stdout byte-parity, pinned exit codes and the variant names in the witness traces (color=Green, Go_G(c=Blue), event=Msg_Bad(), Go_G(c=Green)); C output must be gcc -Wall clean |  |
 | tests/smt_bounded_test.rs::smt_bounded_task3f_3h_lifted_restrictions |  |  |  | task 3I: end-to-end parity leg for all three 3F-3H lifts. |  |
 | tests/smt_bounded_test.rs::smt_bounded_task3m_sample0_violated_assumption | tests/smt_bounded_test.rs::rust_e2e_project, tests/smt_bounded_test.rs::root, tests/smt_bounded_test.rs::generate, tests/smt_bounded_test.rs::compile_c, tests/smt_bounded_test.rs::build_rust, tests/smt_bounded_test.rs::run_bin_full | SMT bounded end-to-end suite | model-checking | task 3M generated-backends leg: both backends run the sample-0-violating spec - identical error line + exit 1, C output gcc -Wall clean |  |
+| tests/smt_bounded_test.rs::smt_bounded_task8b_full_class_captures |  |  |  |  |  |
+| tests/smt_bounded_test.rs::smt_bounded_task8b_temporal_captures |  |  |  |  |  |
 | tests/ref_mc_sweep_test.rs::prep | src/lang/parser.rs::parse_file, src/lang/validator.rs::validate_ir, src/mc/ref_mc.rs::RefConfig, src/mc/ref_mc.rs::run, src/mc/ref_mc.rs::render_text, src/mc/ref_mc.rs::to_json_report, src/codegen/mod.rs::get_backend, src/codegen/mod.rs::BackendOptions, tests/ref_mc_sweep_test.rs::Prep | Ref-MC soundness suites, Reference MC, Shared MC concepts, Rust backend | differential soundness | all in-process phases for one sample (parse, validate, ref_mc run, text+JSON rendering, Rust MC codegen); runs in a watchdog thread so a stuck ref_mc cannot stall the suite. |  |
 | tests/ref_mc_sweep_test.rs::wait_watchdog | tests/ref_mc_sweep_test.rs::SampleErr, tests/ref_mc_sweep_test.rs::Prep | Ref-MC soundness suites, Reference MC, Shared MC concepts, Rust backend | differential soundness | wait for the watchdog result, honoring stop + deadline in 50ms ticks. |  |
 | tests/ref_mc_sweep_test.rs::run_bounded | tests/ref_mc_sweep_test.rs::SampleErr | Ref-MC soundness suites, Reference MC, Shared MC concepts, Rust backend | differential soundness | run a subprocess with stdout/stderr captured, bounded by a deadline; the child is killed on timeout or when stop is observed. |  |
@@ -870,9 +872,7 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/lang/validator.rs::tests::task5b_valid_dominance_forms_validate | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: the valid dominance forms validate - bind && use, left-associative And chains, guards-first implications, multiple binds in one chain, negated conjunctions, and a temporal operator dominating both bind and use |  |
 | src/lang/validator.rs::tests::task5b_use_before_bind_is_rejected | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: a use reached before the bind (left-to-right) is rejected with unknown identifier - x is not yet in scope |  |
 | src/lang/validator.rs::tests::task5b_bind_or_use_is_rejected | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: bind \|\| use is rejected - the use is reached only when the bind FAILED (no dominating path) |  |
-| src/lang/validator.rs::tests::task5b_temporal_use_of_outer_bind_names_8b | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: the V1 co-evaluation gate - a use of a bound name inside a temporal operator whose establishing input_is is outside it is rejected with a diagnostic naming task 8B |  |
 | src/lang/validator.rs::tests::task5b_output_has_bound_name_constrains | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: a bound name in an output_has pattern constrains (type identity by name) and validates |  |
-| src/lang/validator.rs::tests::task5b_output_has_unbound_name_names_8b | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: an unbound name in an output_has pattern is a capture attempt - rejected with a diagnostic naming task 8B |  |
 | src/lang/validator.rs::tests::task5b_type_identity_by_name_is_enforced | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: type identity by name holds at expression uses AND pattern-position constraints; a cross-width use is a type-identity error (no implicit conversion - task 3L cast required) |  |
 | src/lang/validator.rs::tests::task5b_degenerate_same_name_different_group_is_a_warning | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: the degenerate same-name-different-group conjunction is a validator WARNING, not an error (at most one input fires per sample, so the conjunction can never hold) |  |
 | src/lang/validator.rs::tests::task5b_structural_validation_still_holds | src/lang/validator.rs::validate_module, src/lang/ir.rs::Module | Inline unit tests, Validator | behavior pinning | Task 5B: 4Bs structural validation still holds - a bind must name a real field; arity/unit-struct/fit unchanged |  |
@@ -885,6 +885,11 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/lang/validator.rs::tests::set_equal_width_assignments_still_validate |  | Inline unit tests, Validator | behavior pinning | equal-width path/binding/enum-path/bool assignments and fitting constants still validate - no over-rejection (task 6A) |  |
 | src/lang/validator.rs::tests::set_cross_enum_assignment_is_an_error |  | Inline unit tests, Validator | behavior pinning | assigning one enum type to a var of another is an error (task 6A) |  |
 | src/lang/validator.rs::tests::set_bool_vs_bit_assignment_is_an_error |  | Inline unit tests, Validator | behavior pinning | bool into bit<1> (and the reverse) is a type-mismatch error - no implicit bool/bit conversion (task 6A) |  |
+| src/lang/validator.rs::tests::task8b_cross_sample_type_identity_enforced |  |  |  |  |  |
+| src/lang/validator.rs::tests::task8b_degenerate_warning_only_for_input_is_pairs |  |  |  |  |  |
+| src/lang/validator.rs::tests::task8b_inside_out_escape_still_rejected |  |  |  |  |  |
+| src/lang/validator.rs::tests::task8b_output_has_capture_accepted |  |  |  |  |  |
+| src/lang/validator.rs::tests::task8b_outside_in_temporal_uses_validate |  |  |  |  |  |
 | src/json/json_rw.rs::tests::writer_escapes_specials | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | quote/backslash and the six control escapes render as \" \\ \b \t \n \f \r. |  |
 | src/json/json_rw.rs::tests::writer_escapes_control_chars_as_u00xx | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | U+0001 and U+001B become \u00XX; DEL (0x7F) stays raw - JSON only mandates escaping U+0000..=U+001F. |  |
 | src/json/json_rw.rs::tests::writer_keeps_non_ascii_raw | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | non-ASCII text (accented, arrow, CJK, emoji) is emitted unescaped. |  |
@@ -1071,6 +1076,17 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/mc/ref_mc.rs::tests::typing_equivalence_validator_vs_ref_mc |  | Inline unit tests, Reference MC | behavior pinning | the validator's type_expr and ref_mc's expr_type agree word-for-word on a 27-expression corpus (constants, rule-4 fits, shifts incl. the refinement, casts, bool/enum) - drift is a bug (task 3L) |  |
 | src/mc/ref_mc.rs::tests::formula_bind_expression_use_keeps_field_concrete | src/mc/ref_mc.rs::all_inputs, src/mc/ref_mc.rs::Val, src/lang/ir.rs::Module | Inline unit tests, Reference MC | behavior pinning | Task 5B: a field bound by input_is is CONCRETE when its bound name is used in an expression - even when no transition references the payload; without this the violating input would never be enumerated and the property would vacuously pass |  |
 | src/mc/ref_mc.rs::tests::formula_bind_output_constraint_keeps_field_concrete | src/mc/ref_mc.rs::all_inputs, src/lang/ir.rs::Module | Inline unit tests, Reference MC | behavior pinning | Task 5B: an output_has constraint on a bound name also keeps the establishing field concrete (the property depends on the captured value) |  |
+| src/mc/ref_mc.rs::tests::s0 |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::sin |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::step_prop |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_bare_persistent_is_one_shot |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_enum_capture_and_key_round_trip |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_next_form_carries_capture_one_step |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_output_has_capture_first_match_in_emission_order |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_per_trigger_capture_uses_trigger_time_value |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_per_trigger_fresh_snapshot_per_trigger |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_persistent_always_consequent |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::task8b_sample0_no_trigger_no_capture |  |  |  |  |  |
 | src/mc/ref_mc_exact.rs::tests::pass_spec_is_pass_complete | src/mc/ref_mc_exact.rs::tests::module, src/mc/ref_mc_exact.rs::tests::cfg, src/mc/ref_mc_exact.rs::run, src/codegen/mc_concepts.rs::ExactStatus, src/mc/ref_mc.rs::RefResult | Inline unit tests, Reference MC | behavior pinning | a passing A<->B spec is pass-complete with pinned metrics (2 states, 2 transitions, depth 1) and no fail/CE. |  |
 | src/mc/ref_mc_exact.rs::tests::safety_fail_reports_label_and_step | src/mc/ref_mc_exact.rs::tests::module, src/mc/ref_mc_exact.rs::tests::cfg, src/mc/ref_mc_exact.rs::run, src/codegen/mc_concepts.rs::FailReason, src/mc/ref_mc.rs::CeData | Inline unit tests, Reference MC | behavior pinning | a safety FAIL reports the label + step; canonical input order puts the self-loop first, so the violation lands at step 1 with a one-step trace CE. |  |
 | src/mc/ref_mc_exact.rs::tests::liveness_fail_reports_lasso | src/mc/ref_mc_exact.rs::tests::module, src/mc/ref_mc_exact.rs::tests::cfg, src/mc/ref_mc_exact.rs::run, src/codegen/mc_concepts.rs::FailReason, src/mc/ref_mc.rs::CeData | Inline unit tests, Reference MC | behavior pinning | an eventually over an unreachable state FAILs with a lasso CE (cycle start 1, prefix + cycle steps, formula text and note pinned). |  |
@@ -1261,6 +1277,15 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | tests/ref_mc_smt_test.rs::ref_smt_sample0_negative_controls | src/mc/ref_mc.rs::run_smt, tests/ref_mc_smt_test.rs::smt_binary, tests/ref_mc_smt_test.rs::ref_smt | Ref-MC SMT parity suite | model-checking | task 3M negative controls: the next-shifted workaround form passes on all three engines; --assumes none skips the check; an out-of-subset assumption never triggers the sample-0 error even with --full-assumptions |  |
 | tests/ref_mc_smt_test.rs::task5d_terminal_state_pass_within_bound_all_engines |  |  |  | All three SMT engines report PASS WITHIN BOUND on a terminal-state spec (task 5D). |  |
 | tests/ref_mc_smt_test.rs::task6a_cast_assignments_pass_within_bound_all_engines | tests/ref_mc_smt_test.rs::parity_task1a, tests/ref_mc_smt_test.rs::ref_smt, tests/ref_mc_smt_test.rs::smt_binary | SMT-bounded parity suite | behavior pinning | explicit-cast assignments (specs 52 + 55) run on ALL THREE smt-bounded engines with byte-identical output at every bound - pins the task-6A Cast-arm width fix (extract/zero_ext instead of the old equal-width bvand assumption) |  |
+| tests/ref_mc_smt_test.rs::parity_t8b6_fail |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::parity_t8b6_pass |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8b6_enum_capture_display |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8b6_flagship_correlation_parity |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8b6_negative_controls_rejected |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8b6_on_error_step_capture |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8b6_persistent_consequent_pair |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8b6_sample0_bind_assumption_error |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8b6_trace_death_weak_pair |  |  |  |  |  |
 | tests/ref_mc_fuzz_test.rs::root |  | Ref-MC fuzz parity suite, Reference MC, Shared MC concepts, Rust backend, C backend, mc-ref command | differential soundness | the repo root (CARGO_MANIFEST_DIR) | llm:test-structure |
 | tests/ref_mc_fuzz_test.rs::rustc |  | Ref-MC fuzz parity suite, Reference MC, Shared MC concepts, Rust backend, C backend, mc-ref command | differential soundness | rustc override - the RUSTC env var or "rustc" | llm:test-structure |
 | tests/ref_mc_fuzz_test.rs::eligible_examples | tests/ref_mc_fuzz_test.rs::root, src/lib.rs::collect_rfs_files | Ref-MC fuzz parity suite, Reference MC, Shared MC concepts, Rust backend, C backend, mc-ref command | differential soundness | all valid examples except the pinned exclusions (budget-bound pair + 29_empty_module, a no-event module where the two generated backends disagree in fuzz mode) | llm:test-structure |

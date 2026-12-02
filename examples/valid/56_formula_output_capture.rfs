@@ -1,0 +1,15 @@
+# Output-pattern capture (Phase 18 task 8B): a named field in an output_has
+# pattern BINDS its payload value - the first matching output in emission order
+# provides it (the recorded determinism rule) - and the capture is referenceable
+# inside temporal-operator bodies that the establishing atom dominates.
+module formula_output_capture {
+  enum State { Idle, Busy } initial Idle
+  event Req(Payload(x: bit<8>))
+  output Resp(Value(x: bit<8>))
+  transition Idle on Req(Payload(x)) { next Busy; emit Resp(Value(x)); }
+  transition Busy on Req(Payload(x)) { next Idle; emit Resp(Value(x)); }
+  # The value captured from the emitted response must be echoed by the NEXT
+  # request (cross-sample binding: x is established by output_has at sample i
+  # and referenced inside the next body at sample i+1).
+  prop echo_next : always (output_has(Resp(Value(x))) -> next (input_is(Req(Payload(x))))) ;
+}

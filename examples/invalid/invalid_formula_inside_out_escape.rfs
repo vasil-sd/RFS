@@ -1,0 +1,1 @@
+module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (bounded_eventually[5](input_is(E(V(x))) && x == 5) -> x == 7) ; }

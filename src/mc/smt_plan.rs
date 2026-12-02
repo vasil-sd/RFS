@@ -61,6 +61,32 @@ pub enum Se {
         width: u32,
         is_bool: bool,
     },
+    /// Task 8B: a payload field at an EXPLICIT sample step - the trigger-time
+    /// capture of a formula bind (task 5B's same-step alias generalized across
+    /// temporal operators). `idx` is the GLOBAL field index (no class context
+    /// - property/assumption formulas only); `step_expr` is the canonical
+    /// sample-step expression (over the anchor `i` and conversion-assigned
+    /// loop variables) at which the establishing atom was evaluated. The
+    /// engines read the field at the PRODUCING step (`step_expr - 1`,
+    /// saturating - sample 0 has no input, so a reference there is inert under
+    /// the false trigger atom).
+    FieldAt {
+        idx: usize,
+        width: u32,
+        is_bool: bool,
+        step_expr: String,
+    },
+    /// Task 8B: the value captured by an `output_has` pattern's named field -
+    /// the FIRST matching output in emission order at sample `step_expr` (the
+    /// determinism rule recorded in the task file). `id` indexes
+    /// [`SmtSpec::capture_atoms`] (assigned in formula walk order, deduplicated
+    /// by definition identity).
+    FirstMatch {
+        id: usize,
+        width: u32,
+        is_bool: bool,
+        step_expr: String,
+    },
     Not(Box<Se>),
     BitNot(Box<Se>),
     Neg(Box<Se>),
@@ -103,9 +129,35 @@ pub enum SmtOutConstraint {
     Lit { pos: usize, v: u64, is_bool: bool },
     /// The emitted argument at `pos` equals the establishing input_is's
     /// same-step field var (global index `g_est`) - a bound-name constraint
-    /// (task 5B). Same-step only: the V1 co-evaluation gate guarantees the use
-    /// and its establishing atom are at the same unrolled step.
+    /// (task 5B). Same-step only: the use and its establishing atom are at the
+    /// same unrolled step, so the constraint bakes into the precomputed atom
+    /// row. CROSS-step constraints live in [`Sf::OutputHas.cross`] instead
+    /// (task 8B) - they depend on the anchor and cannot be precomputed per row.
     InputFieldEq { pos: usize, g_est: usize },
+}
+
+/// Task 8B: one output-capture definition - the first matching output in
+/// emission order at a sample provides the captured field value. `pos` is the
+/// captured field's position; `lit_constraints` are literal constraints on the
+/// OTHER fields (a capturing pattern's named fields that are already bound are
+/// same-step bind constraints, carried in `bind_constraints`); the capture
+/// field itself constrains nothing (it is a wildcard for matching - naming it
+/// never changes the atom's truth, the recorded determinism rule).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmtCaptureAtom {
+    pub group: String,
+    pub variant: Option<String>,
+    pub pos: usize,
+    /// The captured field's bit width (1 for bool) and bool-ness - the sort
+    /// of the per-step capture storage the engines build for this definition.
+    pub width: u32,
+    pub is_bool: bool,
+    pub lit_constraints: Vec<(usize, u64, bool)>,
+    /// Same-step bind constraints: (field position, establishing input_is's
+    /// global field index) - the candidate output's field must equal the
+    /// trigger sample's field var. Cross-step constraints force the atom to be
+    /// evaluated inline (they never reach a capture definition).
+    pub bind_constraints: Vec<(usize, usize)>,
 }
 
 /// Property formula (boolean layer) over configuration expressions.
@@ -127,6 +179,14 @@ pub enum Sf {
     InputIs {
         id: usize,
         arms: Vec<(usize, Vec<(usize, u64, bool)>)>,
+        /// Task 8B: cross-step bound-name constraints - (the atom's own GLOBAL
+        /// field index at its sample, the alias Se denoting the trigger-time
+        /// capture). Empty for same-step atoms (an in-scope bind there is a
+        /// tautology or the degenerate one-input-per-sample case). Rendered as
+        /// field equalities conjuncted with the precomputed row - no fire
+        /// predicates needed (the relaxed row pins the class, so field
+        /// positions are unambiguous).
+        bind_constraints: Vec<(usize, Se)>,
     },
     /// output_has(Pattern): at least one output emitted by the transition
     /// firing at this step matches. `constraints` are positionally aligned with
@@ -140,6 +200,13 @@ pub enum Sf {
         group: String,
         variant: Option<String>,
         constraints: Vec<SmtOutConstraint>,
+        /// Task 8B: cross-step bound-name constraints - (field position, the
+        /// alias Se denoting the trigger-time capture). Non-empty => the atom
+        /// is evaluated INLINE in the property function (emit-pair iteration
+        /// with fire predicates) because its constraint targets depend on the
+        /// anchor; `id`'s precomputed row then carries only the literal
+        /// constraints and is not read for this atom.
+        cross: Vec<(usize, Se)>,
     },
     /// next(f): f holds one step later. The engine evaluates the body at step
     /// i+1; properties containing `next` are checked only at steps where the
@@ -151,12 +218,37 @@ pub enum Sf {
     BoundedEventually {
         bound: usize,
         inner: Box<Sf>,
+        /// Task 8B: conversion-assigned loop variable name for the body's step
+        /// offset (the emitters and the in-process engine must agree on it -
+        /// trigger-step alias expressions reference it).
+        loop_var: String,
+        /// Task 8B.6: true for a BE node converted UNDER an anchor (always /
+        /// until / ... bodies) - the obligation is weak at trace death (the
+        /// deadline-alive disjunct applies) and PENDING when its window
+        /// exceeds the horizon. False for the emitter's synthetic top-level
+        /// wrapper, whose check site already applies the deadline gate and the
+        /// pending guard (task 3A D2) - rendering it through the anchored
+        /// logic would be logically redundant and would change existing
+        /// generated code.
+        anchored: bool,
     },
     /// p until q - FULL class (checked only with --full-properties): weak
     /// until.
     Until {
+        /// The left operand's PREFIX rendering (rendered in the inner
+        /// `for iv in step..jv` loop).
         left: Box<Sf>,
         right: Box<Sf>,
+        /// Task 8B: the left operand's FOREVER rendering (rendered in the
+        /// separate `for iv2 in step..k` loop) - a distinct tree because each
+        /// rendering's alias expressions name its own loop variable.
+        left_forever: Box<Sf>,
+        /// Task 8B: conversion-assigned loop variable names - the right
+        /// operand's absolute-step loop, and the two separate renderings of
+        /// the left operand (prefix loop + forever loop).
+        right_var: String,
+        left_prefix_var: String,
+        left_forever_var: String,
     },
     /// always[N](f) / eventually(f) nested under another temporal operator -
     /// FULL class (checked only with --full-properties). Top-level always[N]
@@ -165,8 +257,92 @@ pub enum Sf {
     BoundedAlways {
         bound: usize,
         inner: Box<Sf>,
+        /// Task 8B: conversion-assigned loop variable name (see
+        /// [`Sf::BoundedEventually`]).
+        loop_var: String,
     },
-    Eventually(Box<Sf>),
+    /// eventually(f) nested under another temporal operator - FULL class.
+    /// Top-level eventually is the DEFAULT class carried as
+    /// [`SmtPropKind::Eventually`] (the engine calls the per-step body fn with
+    /// each candidate step as its anchor).
+    Eventually {
+        inner: Box<Sf>,
+        /// Task 8B: conversion-assigned loop variable name for the body's
+        /// absolute step (see [`Sf::BoundedEventually`]).
+        loop_var: String,
+    },
+}
+
+/// Task 8B: the evaluation step of a formula position, as an expression over
+/// the property function's anchor `i` and conversion-assigned loop variables.
+/// Value = (anchor ? i : 0) + offset + sum(env[v] for v in vars). The canonical
+/// rendering (`render`) is what alias [`Se::FieldAt`] / [`Se::FirstMatch`]
+/// nodes carry; the emitters thread equivalent step strings, and the
+/// in-process engine evaluates the rendered form against a loop-variable
+/// environment.
+#[derive(Debug, Clone)]
+struct StepExpr {
+    anchor: bool,
+    offset: i64,
+    vars: Vec<String>,
+}
+
+impl StepExpr {
+    fn top() -> Self {
+        Self {
+            anchor: true,
+            offset: 0,
+            vars: vec![],
+        }
+    }
+    /// The canonical step expression ("i", "i + 1", "i + j0", "jv", ...).
+    fn render(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.anchor {
+            parts.push("i".to_string());
+        }
+        if self.offset > 0 {
+            parts.push(self.offset.to_string());
+        } else if self.offset < 0 {
+            parts.push(format!("-{}", -self.offset));
+        }
+        for v in &self.vars {
+            parts.push(v.clone());
+        }
+        if parts.is_empty() {
+            "0".to_string()
+        } else {
+            parts.join(" + ")
+        }
+    }
+    /// `next` semantics: one sample later, same loop context.
+    fn shifted(&self) -> Self {
+        Self {
+            anchor: self.anchor,
+            offset: self.offset + 1,
+            vars: self.vars.clone(),
+        }
+    }
+    /// Enter a bounded-loop body (BE/BA): the loop variable adds an OFFSET to
+    /// the current step.
+    fn with_offset_var(&self, var: String) -> Self {
+        let mut vars = self.vars.clone();
+        vars.push(var);
+        Self {
+            anchor: self.anchor,
+            offset: 0,
+            vars,
+        }
+    }
+    /// Enter an absolute-step loop (Until's operands iterate sample indices
+    /// directly): the loop variable IS the step.
+    fn absolute(var: String) -> Self {
+        Self {
+            anchor: false,
+            offset: 0,
+            vars: vec![var],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +452,18 @@ pub struct SmtProp {
     /// are checked only at steps i with i + depth < k (the shifted horizon
     /// must exist - dropping trailing anchors is sound, no false FAILs).
     pub next_depth: usize,
+    /// Task 8B.5: the conversion-assigned loop variable of a routed
+    /// top-level `bounded_eventually` body (the emitter's synthetic
+    /// [`Sf::BoundedEventually`] wrapper must bind exactly this name - the
+    /// body's trigger-step alias expressions reference it). None otherwise.
+    pub top_loop_var: Option<String>,
+    /// Task 8B.6: a top-level implication whose consequent is a temporal
+    /// operator (`p -> bounded_eventually[N](q)` / `p -> always(q)`) is
+    /// ONE-SHOT in exact mode - the trigger is checked at sample 0 only
+    /// (SEMANTICS 5.5's one-shot rule; the monitor compiler anchors such
+    /// obligations at Range {0}). The Always-wrapping normalization must not
+    /// make it reactive: the anchor range is clamped to {0} in every engine.
+    pub one_shot: bool,
     pub formula: Sf,
 }
 
@@ -344,6 +532,11 @@ pub struct SmtSpec {
     pub input_atoms: Vec<Vec<(usize, Vec<(usize, u64, bool)>)>>,
     /// output_has atom definitions, indexed by `Sf::OutputHas.id`.
     pub output_atoms: Vec<(String, Option<String>, Vec<SmtOutConstraint>)>,
+    /// Task 8B.5: output-capture definitions, indexed by
+    /// [`Se::FirstMatch`]` .id` (formula walk order over all properties then
+    /// assumptions, deduplicated by definition identity - the Until left
+    /// operand's double conversion reuses one definition per captured field).
+    pub capture_atoms: Vec<SmtCaptureAtom>,
 }
 
 /// Context for converting one expression: name resolution follows the
@@ -373,6 +566,10 @@ struct ExprCtx {
     /// formula bind can be aliased to a same-step field var with the right sort.
     /// Empty in transition contexts (formula binds are property/assumption-only).
     field_widths: std::collections::HashMap<usize, (u32, bool)>,
+    /// Task 8B: output variant's declared field types - (group, variant name)
+    /// -> per-field (bit width, is_bool). Resolves an `output_has` capture's
+    /// z3 sort (input classes carry no output view).
+    output_field_types: std::collections::HashMap<(String, String), Vec<(u32, bool)>>,
 }
 
 /// ceil(log2(n)), minimum 1 (bit width of an index space of size n).
@@ -648,6 +845,36 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
         }
     }
 
+    // Task 8B: declared types of every output variant's fields - (group,
+    // variant) -> per-field (bit width, is_bool). Resolves an `output_has`
+    // capture's z3 sort (the abstraction plan carries no output view).
+    let mut output_field_types: std::collections::HashMap<(String, String), Vec<(u32, bool)>> =
+        std::collections::HashMap::new();
+    for group in &module.outputs {
+        for v in &group.variants {
+            if let crate::lang::ir::ConstructorVariant::Struct { name, fields } = v {
+                let mut fs: Vec<(u32, bool)> = Vec::new();
+                for f in fields {
+                    let (w, b) = match &f.ty {
+                        crate::lang::ir::Type::Bool => (1u32, true),
+                        crate::lang::ir::Type::Bit { width } => (*width, false),
+                        crate::lang::ir::Type::Enum { name: en } => {
+                            let n = module
+                                .enums
+                                .iter()
+                                .find(|e| e.name == *en)
+                                .map(|e| e.variants.len())
+                                .unwrap_or(0) as u64;
+                            (ceil_log2(n as usize), false)
+                        }
+                    };
+                    fs.push((w, b));
+                }
+                output_field_types.insert((group.name.clone(), name.clone()), fs);
+            }
+        }
+    }
+
     // Transitions in firing order (priority desc, stable).
     let mut order: Vec<usize> = (0..module.transitions.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(module.transitions[i].priority.unwrap_or(0)));
@@ -748,6 +975,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             input_classes: Vec::new(),
             enums: enums.clone(),
             field_widths: std::collections::HashMap::new(),
+            output_field_types: std::collections::HashMap::new(),
         };
 
         // Transition context: no formula binds (those are property/assumption-only).
@@ -829,6 +1057,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
                 input_classes: Vec::new(),
                 enums: enums.clone(),
                 field_widths: std::collections::HashMap::new(),
+                output_field_types: std::collections::HashMap::new(),
             };
             let emits = oe
                 .emits
@@ -864,6 +1093,10 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
     // top-level next shifts by one), so smt-bounded reproduces the same
     // verdicts with zero formula-size change for the common cases.
     let mut properties: Vec<SmtProp> = Vec::new();
+    // Task 8B.5: ONE capture-atom table for the whole spec - FirstMatch ids
+    // are assigned at conversion time (walk order over properties, then
+    // assumptions) and must index a single global table in every engine.
+    let mut capture_atoms: Vec<SmtCaptureAtom> = Vec::new();
     for p in &module.properties {
         // Task 3G normalization: the five accepted top forms pass through
         // unchanged (every existing pin stays byte-identical); anything else is
@@ -900,30 +1133,109 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             input_classes: input_classes.clone(),
             enums: enums.clone(),
             field_widths: field_widths.clone(),
+            output_field_types: output_field_types.clone(),
         };
-        let formula = match &top {
+        let mut loop_counter = 0usize;
+        // Task 8B.5: the body renders at the anchor `i` for every non-routed
+        // top form - the engine calls expr_p(step) with each candidate/anchor
+        // step, so a trigger-step alias recorded as "i" reads exactly that
+        // step's field. Only the routed bounded_eventually wraps its body in a
+        // synthetic loop (the emitter), whose variable the conversion assigns.
+        let (formula, top_loop_var) = match &top {
             Formula::Always { inner }
             | Formula::BoundedAlways { inner, .. }
-            | Formula::Eventually { inner }
-            | Formula::BoundedEventually { inner, .. } => {
-                // Task 5B: a fresh bind-alias table per property (evaluation order).
-                let mut binds: std::collections::HashMap<String, usize> =
+            | Formula::Eventually { inner } => {
+                let mut binds: std::collections::HashMap<String, Se> =
                     std::collections::HashMap::new();
-                convert_formula(inner, &ctx, &mut binds)?
+                (
+                    convert_formula(
+                        inner,
+                        &ctx,
+                        &mut binds,
+                        &StepExpr::top(),
+                        &mut capture_atoms,
+                        &mut loop_counter,
+                    )?,
+                    None,
+                )
+            }
+            Formula::BoundedEventually { inner, .. } => {
+                let mut binds: std::collections::HashMap<String, Se> =
+                    std::collections::HashMap::new();
+                let lv = fresh_loop_var(&mut loop_counter);
+                (
+                    convert_formula(
+                        inner,
+                        &ctx,
+                        &mut binds,
+                        &StepExpr::top().with_offset_var(lv.clone()),
+                        &mut capture_atoms,
+                        &mut loop_counter,
+                    )?,
+                    Some(lv),
+                )
             }
             Formula::Until { left, right } => {
-                let mut lb: std::collections::HashMap<String, usize> =
+                // Task 8B.5: the left operand is rendered TWICE by the engines
+                // (prefix loop + forever loop) - one converted tree per
+                // rendering, each with its own absolute loop variable; the
+                // right operand iterates absolute sample indices.
+                let right_var = fresh_loop_var(&mut loop_counter);
+                let left_prefix_var = fresh_loop_var(&mut loop_counter);
+                let left_forever_var = fresh_loop_var(&mut loop_counter);
+                let mut rb: std::collections::HashMap<String, Se> =
                     std::collections::HashMap::new();
-                let l = convert_formula(left, &ctx, &mut lb)?;
-                let mut rb: std::collections::HashMap<String, usize> =
+                let r = convert_formula(
+                    right,
+                    &ctx,
+                    &mut rb,
+                    &StepExpr::absolute(right_var.clone()),
+                    &mut capture_atoms,
+                    &mut loop_counter,
+                )?;
+                let mut lb1: std::collections::HashMap<String, Se> =
                     std::collections::HashMap::new();
-                let r = convert_formula(right, &ctx, &mut rb)?;
-                Sf::Until {
-                    left: Box::new(l),
-                    right: Box::new(r),
-                }
+                let l1 = convert_formula(
+                    left,
+                    &ctx,
+                    &mut lb1,
+                    &StepExpr::absolute(left_prefix_var.clone()),
+                    &mut capture_atoms,
+                    &mut loop_counter,
+                )?;
+                let mut lb2: std::collections::HashMap<String, Se> =
+                    std::collections::HashMap::new();
+                let l2 = convert_formula(
+                    left,
+                    &ctx,
+                    &mut lb2,
+                    &StepExpr::absolute(left_forever_var.clone()),
+                    &mut capture_atoms,
+                    &mut loop_counter,
+                )?;
+                (
+                    Sf::Until {
+                        left: Box::new(l1),
+                        right: Box::new(r),
+                        left_forever: Box::new(l2),
+                        right_var,
+                        left_prefix_var,
+                        left_forever_var,
+                    },
+                    None,
+                )
             }
             _ => unreachable!("top form matched above"),
+        };
+        // Task 8B.6: one-shot detection on the ORIGINAL top form (before the
+        // Always-wrapping normalization): a top-level implication with a
+        // temporal consequent triggers only at sample 0 in exact mode.
+        let one_shot = match &p.formula {
+            Formula::Implies { right, .. } => matches!(
+                right.as_ref(),
+                Formula::BoundedEventually { .. } | Formula::Always { .. }
+            ),
+            _ => false,
         };
         properties.push(SmtProp {
             name: p.name.clone(),
@@ -931,6 +1243,8 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             bound,
             full: classify_full(&top),
             next_depth: next_depth(&top),
+            top_loop_var,
+            one_shot,
             formula,
         });
     }
@@ -951,12 +1265,12 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
         input_classes: input_classes.clone(),
         enums: enums.clone(),
         field_widths: field_widths.clone(),
+        output_field_types: output_field_types.clone(),
     };
-    let mut assumptions: Vec<SmtAssumption> = module
-        .assumptions
-        .iter()
-        .map(|a| convert_assumption(a, &assume_ctx))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut assumptions: Vec<SmtAssumption> = Vec::new();
+    for a in &module.assumptions {
+        assumptions.push(convert_assumption(a, &assume_ctx, &mut capture_atoms)?);
+    }
 
     // Atom ids: walk every property formula, then every assumption formula,
     // in pre-order and number the input_is/output_has occurrences; collect
@@ -1000,6 +1314,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
         assumption_sample0_violated,
         input_atoms,
         output_atoms,
+        capture_atoms,
     })
 }
 
@@ -1020,48 +1335,123 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
 fn convert_assumption(
     a: &crate::lang::ir::Property,
     ctx: &ExprCtx,
+    capture_atoms: &mut Vec<SmtCaptureAtom>,
 ) -> Result<SmtAssumption, String> {
     // Task 5B: a fresh bind-alias table per assumption (evaluation order).
-    let mut binds: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // Task 8B.5: the capture-atom table + loop counter are threaded through the
+    // conversion; `step` is the top-level step expression (the unrolled trace's
+    // sample index) used by every temporal arm.
+    let mut binds: std::collections::HashMap<String, Se> = std::collections::HashMap::new();
+    let mut loop_counter = 0usize;
+    let step = StepExpr::top();
     let (formula, bound, full) = match &a.formula {
         Formula::Always { inner } => (
-            convert_formula(inner, ctx, &mut binds)?,
+            convert_formula(
+                inner,
+                ctx,
+                &mut binds,
+                &step,
+                capture_atoms,
+                &mut loop_counter,
+            )?,
             None,
             nested_temporal(&a.formula),
         ),
         Formula::BoundedAlways { bound: n, inner } => (
-            convert_formula(inner, ctx, &mut binds)?,
+            convert_formula(
+                inner,
+                ctx,
+                &mut binds,
+                &step,
+                capture_atoms,
+                &mut loop_counter,
+            )?,
             Some(*n as usize),
             nested_temporal(&a.formula),
         ),
         Formula::Eventually { inner } => {
-            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut ib: std::collections::HashMap<String, Se> = std::collections::HashMap::new();
+            let lv = fresh_loop_var(&mut loop_counter);
             (
-                Sf::Eventually(Box::new(convert_formula(inner, ctx, &mut ib)?)),
+                Sf::Eventually {
+                    inner: Box::new(convert_formula(
+                        inner,
+                        ctx,
+                        &mut ib,
+                        &StepExpr::absolute(lv.clone()),
+                        capture_atoms,
+                        &mut loop_counter,
+                    )?),
+                    loop_var: lv,
+                },
                 None,
                 true,
             )
         }
         Formula::BoundedEventually { bound: n, inner } => {
-            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut ib: std::collections::HashMap<String, Se> = std::collections::HashMap::new();
+            let lv = fresh_loop_var(&mut loop_counter);
             (
                 Sf::BoundedEventually {
                     bound: *n as usize,
-                    inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+                    inner: Box::new(convert_formula(
+                        inner,
+                        ctx,
+                        &mut ib,
+                        &StepExpr::top().with_offset_var(lv.clone()),
+                        capture_atoms,
+                        &mut loop_counter,
+                    )?),
+                    loop_var: lv,
+                    anchored: true,
                 },
                 None,
                 true,
             )
         }
         Formula::Until { left, right } => {
-            let mut lb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            let l = convert_formula(left, ctx, &mut lb)?;
-            let mut rb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            let r = convert_formula(right, ctx, &mut rb)?;
+            // Task 8B.5: the left operand is rendered TWICE by the engines
+            // (prefix loop + forever loop) - one converted tree per rendering,
+            // each with its own absolute loop variable; the right operand
+            // iterates absolute sample indices.
+            let right_var = fresh_loop_var(&mut loop_counter);
+            let left_prefix_var = fresh_loop_var(&mut loop_counter);
+            let left_forever_var = fresh_loop_var(&mut loop_counter);
+            let mut rb: std::collections::HashMap<String, Se> = std::collections::HashMap::new();
+            let r = convert_formula(
+                right,
+                ctx,
+                &mut rb,
+                &StepExpr::absolute(right_var.clone()),
+                capture_atoms,
+                &mut loop_counter,
+            )?;
+            let mut lb1: std::collections::HashMap<String, Se> = std::collections::HashMap::new();
+            let l1 = convert_formula(
+                left,
+                ctx,
+                &mut lb1,
+                &StepExpr::absolute(left_prefix_var.clone()),
+                capture_atoms,
+                &mut loop_counter,
+            )?;
+            let mut lb2: std::collections::HashMap<String, Se> = std::collections::HashMap::new();
+            let l2 = convert_formula(
+                left,
+                ctx,
+                &mut lb2,
+                &StepExpr::absolute(left_forever_var.clone()),
+                capture_atoms,
+                &mut loop_counter,
+            )?;
             (
                 Sf::Until {
-                    left: Box::new(l),
+                    left: Box::new(l1),
                     right: Box::new(r),
+                    left_forever: Box::new(l2),
+                    right_var,
+                    left_prefix_var,
+                    left_forever_var,
                 },
                 None,
                 true,
@@ -1072,7 +1462,14 @@ fn convert_assumption(
         // the ORIGINAL (unwrapped) formula so classification is not fooled by
         // a wrapper.
         other => (
-            convert_formula(other, ctx, &mut binds)?,
+            convert_formula(
+                other,
+                ctx,
+                &mut binds,
+                &step,
+                capture_atoms,
+                &mut loop_counter,
+            )?,
             None,
             nested_temporal(&a.formula),
         ),
@@ -1107,7 +1504,7 @@ fn convert_expr(
     e: &Expr,
     ctx: &ExprCtx,
     variant: &crate::mc::plan::VariantInputSpec,
-    binds: &std::collections::HashMap<String, usize>,
+    binds: &std::collections::HashMap<String, Se>,
 ) -> Result<Se, String> {
     // Task 3L: fold a maximal constant subexpression to a SINGLE literal (full
     // precision; the emitter masks it to the context width). A bare Int is
@@ -1158,20 +1555,13 @@ fn convert_expr(
             if name == "state" {
                 return Ok(Se::State);
             }
-            // Task 5B: a formula bind aliases to the establishing input_is's
-            // same-step field var (global index) - resolved before any other
-            // lookup. Same-step only (the V1 gate guarantees it), so this is a
-            // plain per-step field reference with no carried state.
-            if let Some(&g_est) = binds.get(name) {
-                let (width, is_bool) = ctx
-                    .field_widths
-                    .get(&g_est)
-                    .ok_or_else(|| format!("bound name '{name}' has no concrete field"))?;
-                return Ok(Se::Field {
-                    idx: g_est,
-                    width: *width,
-                    is_bool: *is_bool,
-                });
+            // Task 5B + 8B.5: a formula bind resolves to its trigger-step
+            // alias - a FieldAt at the establishing atom's sample or a
+            // FirstMatch output capture (the V1 same-step case is the alias
+            // whose step expression equals the current one). Returned verbatim:
+            // the alias carries its own width/sort and step expression.
+            if let Some(alias) = binds.get(name) {
+                return Ok(alias.clone());
             }
             // Renamed event parameter: the pattern bound this name to a
             // declared payload field positionally - resolve the alias first so
@@ -1277,7 +1667,9 @@ fn convert_expr(
 fn record_input_is_binds(
     pattern: &crate::lang::ir::EventPattern,
     ctx: &ExprCtx,
-    binds: &mut std::collections::HashMap<String, usize>,
+    binds: &mut std::collections::HashMap<String, Se>,
+    step: &StepExpr,
+    bind_constraints: &mut Vec<(usize, Se)>,
 ) -> Result<(), String> {
     let Some(crate::lang::ir::PatternVariant::Struct { fields, .. }) = &pattern.variant else {
         return Ok(());
@@ -1289,11 +1681,33 @@ fn record_input_is_binds(
         }
         for (pos, pf) in fields.iter().enumerate() {
             if let crate::lang::ir::PatternExpr::Bind { name } = &pf.pattern {
-                if !binds.contains_key(name) {
-                    // Only concrete fields have a same-step z3 var to alias to;
-                    // an abstracted field is fixed to its representative (no bind).
-                    if let Some(g) = concrete[pos] {
-                        binds.insert(name.clone(), g);
+                // Only concrete fields have a z3 var to alias to; an abstracted
+                // field is fixed to its representative (no bind).
+                let Some(g) = concrete[pos] else { continue };
+                match binds.get(name) {
+                    None => {
+                        // Task 8B.5: fresh bind - alias the name to THIS atom's
+                        // own field at the current evaluation step (the trigger
+                        // sample). Uses render the recorded step expression, so
+                        // a later-step use reads the trigger-time value.
+                        let (width, is_bool) = ctx.field_widths[&g];
+                        binds.insert(
+                            name.clone(),
+                            Se::FieldAt {
+                                idx: g,
+                                width,
+                                is_bool,
+                                step_expr: step.render(),
+                            },
+                        );
+                    }
+                    Some(alias) => {
+                        // Already bound: this atom's field must equal the
+                        // trigger-time capture. A same-step alias is a tautology
+                        // (the very same field var) - skip it.
+                        if !alias_step_is_current(alias, step) {
+                            bind_constraints.push((g, alias.clone()));
+                        }
                     }
                 }
             }
@@ -1303,19 +1717,27 @@ fn record_input_is_binds(
     Ok(())
 }
 
-/// Convert a formula to an [`Sf`], threading the task-5B bind-alias table in
+/// Convert a formula to an [`Sf`], threading the bind-alias table in
 /// evaluation order (the same dominance walk as the validator): And/Implies
-/// extend the table left-to-right, Or/Not/temporal reset it (a capture never
-/// crosses those boundaries).
+/// extend the table left-to-right, Or/Not clone it (a capture never crosses
+/// those boundaries). Task 8B: temporal nodes CARRY the outer aliases into
+/// their bodies (outside-in - a use inside references the trigger-time
+/// capture) and discard inner extensions (the inside-out barrier); `step`
+/// threads the evaluation-step expression so alias references record the
+/// TRIGGER sample, and `capture_atoms` collects output-capture definitions.
 fn convert_formula(
     f: &Formula,
     ctx: &ExprCtx,
-    binds: &mut std::collections::HashMap<String, usize>,
+    binds: &mut std::collections::HashMap<String, Se>,
+    step: &StepExpr,
+    capture_atoms: &mut Vec<SmtCaptureAtom>,
+    loop_counter: &mut usize,
 ) -> Result<Sf, String> {
     match f {
         Formula::Expr { expr } => {
             // No payload context in properties: use an empty variant view; bound
-            // names resolve through `binds` (task 5B).
+            // names resolve through `binds` (task 5B, generalized to trigger-
+            // step aliases by task 8B).
             let variant = crate::mc::plan::VariantInputSpec {
                 group: String::new(),
                 variant: String::new(),
@@ -1326,49 +1748,116 @@ fn convert_formula(
         }
         Formula::Not { inner } => {
             let mut nb = binds.clone();
-            Ok(Sf::Not(Box::new(convert_formula(inner, ctx, &mut nb)?)))
+            Ok(Sf::Not(Box::new(convert_formula(
+                inner,
+                ctx,
+                &mut nb,
+                step,
+                capture_atoms,
+                loop_counter,
+            )?)))
         }
         Formula::And { left, right } => Ok(Sf::And(
-            Box::new(convert_formula(left, ctx, binds)?),
-            Box::new(convert_formula(right, ctx, binds)?),
+            Box::new(convert_formula(
+                left,
+                ctx,
+                binds,
+                step,
+                capture_atoms,
+                loop_counter,
+            )?),
+            Box::new(convert_formula(
+                right,
+                ctx,
+                binds,
+                step,
+                capture_atoms,
+                loop_counter,
+            )?),
         )),
         Formula::Or { left, right } => {
             let mut lb = binds.clone();
-            let l = convert_formula(left, ctx, &mut lb)?;
+            let l = convert_formula(left, ctx, &mut lb, step, capture_atoms, loop_counter)?;
             let mut rb = binds.clone();
-            let r = convert_formula(right, ctx, &mut rb)?;
+            let r = convert_formula(right, ctx, &mut rb, step, capture_atoms, loop_counter)?;
             Ok(Sf::Or(Box::new(l), Box::new(r)))
         }
         Formula::Implies { left, right } => Ok(Sf::Implies(
-            Box::new(convert_formula(left, ctx, binds)?),
-            Box::new(convert_formula(right, ctx, binds)?),
+            Box::new(convert_formula(
+                left,
+                ctx,
+                binds,
+                step,
+                capture_atoms,
+                loop_counter,
+            )?),
+            Box::new(convert_formula(
+                right,
+                ctx,
+                binds,
+                step,
+                capture_atoms,
+                loop_counter,
+            )?),
         )),
         Formula::InputIs { pattern } => {
-            // Record fresh binds (this atom dominates the positions to its right),
+            // Record fresh binds (this atom dominates the positions to its
+            // right) and collect cross-step constraints on already-bound names,
             // then resolve against the abstraction table: one arm per matching
             // input class with its literal field constraints in GLOBAL field
             // indices. Abstracted fields fold against their representative at
             // conversion time (the abstraction fixes them to that value).
-            record_input_is_binds(pattern, ctx, binds)?;
+            let mut bind_constraints: Vec<(usize, Se)> = Vec::new();
+            record_input_is_binds(pattern, ctx, binds, step, &mut bind_constraints)?;
             let arms = resolve_input_is(pattern, ctx)?;
-            Ok(Sf::InputIs { id: 0, arms })
+            Ok(Sf::InputIs {
+                id: 0,
+                arms,
+                bind_constraints,
+            })
         }
         Formula::OutputHas { pattern } => {
+            // Task 8B: a named field CAPTURES when not yet bound (first match
+            // in emission order - the recorded determinism rule) and CONSTRAINS
+            // when already bound. Same-step constraints bake into the
+            // precomputed atom row (task 5B's InputFieldEq); cross-step ones
+            // force inline evaluation (anchor-dependent targets).
             let mut constraints: Vec<SmtOutConstraint> = Vec::new();
+            let mut cross: Vec<(usize, Se)> = Vec::new();
+            // Task 8B.5: (name, field position) of this pattern's fresh
+            // captures - registered below with the pattern's full constraint
+            // set (which constrains WHICH output instance matches).
+            let mut fresh: Vec<(String, usize)> = Vec::new();
             if let Some(crate::lang::ir::PatternVariant::Struct { fields, .. }) = &pattern.variant {
                 for (pos, pf) in fields.iter().enumerate() {
                     match &pf.pattern {
                         crate::lang::ir::PatternExpr::Wildcard => {}
-                        // Task 5B: a named field constrains the already-bound name -
-                        // the emitted argument must equal the establishing input_is's
-                        // same-step field var.
                         crate::lang::ir::PatternExpr::Bind { name } => {
-                            let g_est = binds.get(name).ok_or_else(|| {
-                                format!(
-                                    "output_has field '{name}' is not bound by an input_is in this formula (Phase 18 task 8B)"
-                                )
-                            })?;
-                            constraints.push(SmtOutConstraint::InputFieldEq { pos, g_est: *g_est });
+                            match binds.get(name) {
+                                Some(alias) => {
+                                    // In-scope: a constraint against the capture.
+                                    match alias {
+                                        Se::FieldAt { idx: g_est, .. } => {
+                                            if alias_step_is_current(alias, step) {
+                                                constraints.push(SmtOutConstraint::InputFieldEq {
+                                                    pos,
+                                                    g_est: *g_est,
+                                                });
+                                            } else {
+                                                cross.push((pos, alias.clone()));
+                                            }
+                                        }
+                                        other => cross.push((pos, other.clone())),
+                                    }
+                                }
+                                None => {
+                                    // Task 8B.5: fresh capture - register the
+                                    // definition AFTER the field walk (the full
+                                    // constraint set must be known first) and
+                                    // alias the name to it.
+                                    fresh.push((name.clone(), pos));
+                                }
+                            }
                         }
                         crate::lang::ir::PatternExpr::Int { value } => {
                             constraints.push(SmtOutConstraint::Lit {
@@ -1404,60 +1893,227 @@ fn convert_formula(
                     }
                 }
             }
+            // Task 8B.5: register this pattern's fresh capture definitions -
+            // each carries the pattern's FULL literal / same-step bind
+            // constraint set (those constrain WHICH output instance matches,
+            // so every captured field of the pattern shares them). Deduplicated
+            // by definition identity: Until's left operand is converted twice
+            // and re-registers the same definitions.
+            for (name, pos) in fresh {
+                let mut def = SmtCaptureAtom {
+                    group: pattern.group.clone(),
+                    variant: variant_name(&pattern.variant),
+                    pos,
+                    width: 0,
+                    is_bool: false,
+                    lit_constraints: constraints
+                        .iter()
+                        .filter_map(|c| match c {
+                            SmtOutConstraint::Lit { pos, v, is_bool } => Some((*pos, *v, *is_bool)),
+                            _ => None,
+                        })
+                        .collect(),
+                    bind_constraints: constraints
+                        .iter()
+                        .filter_map(|c| match c {
+                            SmtOutConstraint::InputFieldEq { pos, g_est } => Some((*pos, *g_est)),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                let (width, is_bool) = capture_field_type(ctx, pattern, pos)?;
+                def.width = width;
+                def.is_bool = is_bool;
+                let id = match capture_atoms.iter().position(|d| *d == def) {
+                    Some(i) => i,
+                    None => {
+                        capture_atoms.push(def);
+                        capture_atoms.len() - 1
+                    }
+                };
+                binds.insert(
+                    name,
+                    Se::FirstMatch {
+                        id,
+                        width,
+                        is_bool,
+                        step_expr: step.render(),
+                    },
+                );
+            }
             Ok(Sf::OutputHas {
                 id: 0,
                 group: pattern.group.clone(),
                 variant: variant_name(&pattern.variant),
                 constraints,
+                cross,
             })
         }
-        // Temporal nodes (task 5B): the V1 gate guarantees no outer-bind use
-        // inside, so the body walks a FRESH alias table - outer binds are not
-        // co-evaluated (unavailable inside) and inner binds never escape.
+        // Temporal nodes (task 8B): the V1 co-evaluation gate is deleted -
+        // outer aliases flow INTO the body (outside-in: a use inside
+        // references the trigger-time capture established outside), while binds
+        // introduced INSIDE never escape it (the parent's other side is reached
+        // independently of any inner capture) - walk a clone, discard its
+        // extensions. The body's step expression shifts per operator.
         Formula::Next { inner } => {
-            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            Ok(Sf::Next(Box::new(convert_formula(inner, ctx, &mut ib)?)))
+            let mut ib = binds.clone();
+            Ok(Sf::Next(Box::new(convert_formula(
+                inner,
+                ctx,
+                &mut ib,
+                &step.shifted(),
+                capture_atoms,
+                loop_counter,
+            )?)))
         }
         Formula::BoundedEventually { bound, inner } => {
-            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut ib = binds.clone();
+            let loop_var = fresh_loop_var(loop_counter);
             Ok(Sf::BoundedEventually {
                 bound: *bound as usize,
-                inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+                inner: Box::new(convert_formula(
+                    inner,
+                    ctx,
+                    &mut ib,
+                    &step.with_offset_var(loop_var.clone()),
+                    capture_atoms,
+                    loop_counter,
+                )?),
+                loop_var,
+                anchored: true,
             })
         }
         Formula::Until { left, right } => {
-            let mut lb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            let l = convert_formula(left, ctx, &mut lb)?;
-            let mut rb: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            let r = convert_formula(right, ctx, &mut rb)?;
+            // Task 8B: the left operand is rendered TWICE by the engines
+            // (prefix loop + forever loop), so it is converted twice - one tree
+            // per rendering, each with its own loop variable in scope. The
+            // right operand iterates absolute sample indices.
+            let right_var = fresh_loop_var(loop_counter);
+            let left_prefix_var = fresh_loop_var(loop_counter);
+            let left_forever_var = fresh_loop_var(loop_counter);
+            let mut rb = binds.clone();
+            let r = convert_formula(
+                right,
+                ctx,
+                &mut rb,
+                &StepExpr::absolute(right_var.clone()),
+                capture_atoms,
+                loop_counter,
+            )?;
+            let mut lb1 = binds.clone();
+            let l1 = convert_formula(
+                left,
+                ctx,
+                &mut lb1,
+                &StepExpr::absolute(left_prefix_var.clone()),
+                capture_atoms,
+                loop_counter,
+            )?;
+            let mut lb2 = binds.clone();
+            let l2 = convert_formula(
+                left,
+                ctx,
+                &mut lb2,
+                &StepExpr::absolute(left_forever_var.clone()),
+                capture_atoms,
+                loop_counter,
+            )?;
             Ok(Sf::Until {
-                left: Box::new(l),
+                left: Box::new(l1),
                 right: Box::new(r),
+                left_forever: Box::new(l2),
+                right_var,
+                left_prefix_var,
+                left_forever_var,
             })
         }
         // Nested under another temporal operator (top-level forms are handled
         // by the caller) - FULL class.
         Formula::Always { inner } => {
-            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut ib = binds.clone();
             Ok(Sf::BoundedAlways {
                 bound: usize::MAX,
-                inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+                inner: Box::new(convert_formula(
+                    inner,
+                    ctx,
+                    &mut ib,
+                    step,
+                    capture_atoms,
+                    loop_counter,
+                )?),
+                loop_var: fresh_loop_var(loop_counter),
             })
         }
         Formula::BoundedAlways { bound, inner } => {
-            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut ib = binds.clone();
             Ok(Sf::BoundedAlways {
                 bound: *bound as usize,
-                inner: Box::new(convert_formula(inner, ctx, &mut ib)?),
+                inner: Box::new(convert_formula(
+                    inner,
+                    ctx,
+                    &mut ib,
+                    step,
+                    capture_atoms,
+                    loop_counter,
+                )?),
+                loop_var: fresh_loop_var(loop_counter),
             })
         }
         Formula::Eventually { inner } => {
-            let mut ib: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            Ok(Sf::Eventually(Box::new(convert_formula(
-                inner, ctx, &mut ib,
-            )?)))
+            let mut ib = binds.clone();
+            let loop_var = fresh_loop_var(loop_counter);
+            Ok(Sf::Eventually {
+                inner: Box::new(convert_formula(
+                    inner,
+                    ctx,
+                    &mut ib,
+                    &StepExpr::absolute(loop_var.clone()),
+                    capture_atoms,
+                    loop_counter,
+                )?),
+                loop_var,
+            })
         }
     }
+}
+
+/// Task 8B: the next conversion-assigned loop variable name (`j0`, `j1`, ...).
+/// Names are unique per formula conversion, so alias step expressions and the
+/// emitters' loop bindings always agree.
+fn fresh_loop_var(counter: &mut usize) -> String {
+    let n = *counter;
+    *counter += 1;
+    format!("j{n}")
+}
+
+/// Task 8B: true when an alias's recorded trigger step IS the current
+/// evaluation step (a same-step constraint - precomputable in the atom row).
+fn alias_step_is_current(alias: &Se, step: &StepExpr) -> bool {
+    match alias {
+        Se::FieldAt { step_expr, .. } => *step_expr == step.render(),
+        _ => false,
+    }
+}
+
+/// Task 8B: the declared type of an output pattern's field at `pos` - the
+/// capture's z3 sort. The validator proved the pattern structurally fits the
+/// variant, so the position is in range.
+fn capture_field_type(
+    ctx: &ExprCtx,
+    pattern: &crate::lang::ir::OutputPattern,
+    pos: usize,
+) -> Result<(u32, bool), String> {
+    let vname = variant_name(&pattern.variant).unwrap_or_default();
+    ctx.output_field_types
+        .get(&(pattern.group.clone(), vname.clone()))
+        .and_then(|fs| fs.get(pos))
+        .map(|(w, b)| (*w, *b))
+        .ok_or_else(|| {
+            format!(
+                "cannot resolve output field type for {}.{}[{}]",
+                pattern.group, vname, pos
+            )
+        })
 }
 
 /// Resolve an input_is pattern against the abstraction table into per-class
@@ -1614,7 +2270,7 @@ fn assign_atom_ids(
     output_atoms: &mut Vec<(String, Option<String>, Vec<SmtOutConstraint>)>,
 ) {
     match sf {
-        Sf::InputIs { id, arms } => {
+        Sf::InputIs { id, arms, .. } => {
             *id = input_atoms.len();
             input_atoms.push(std::mem::take(arms));
         }
@@ -1623,19 +2279,30 @@ fn assign_atom_ids(
             group,
             variant,
             constraints,
+            ..
         } => {
             *id = output_atoms.len();
             output_atoms.push((group.clone(), variant.clone(), std::mem::take(constraints)));
         }
-        Sf::Not(inner) | Sf::Next(inner) | Sf::Eventually(inner) => {
-            assign_atom_ids(inner, input_atoms, output_atoms)
-        }
-        Sf::BoundedEventually { inner, .. } | Sf::BoundedAlways { inner, .. } => {
-            assign_atom_ids(inner, input_atoms, output_atoms)
-        }
-        Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) | Sf::Until { left: l, right: r } => {
+        Sf::Not(inner) | Sf::Next(inner) => assign_atom_ids(inner, input_atoms, output_atoms),
+        Sf::BoundedEventually { inner, .. }
+        | Sf::BoundedAlways { inner, .. }
+        | Sf::Eventually { inner, .. } => assign_atom_ids(inner, input_atoms, output_atoms),
+        Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) => {
             assign_atom_ids(l, input_atoms, output_atoms);
             assign_atom_ids(r, input_atoms, output_atoms);
+        }
+        // Task 8B.5: Until's left operand is converted TWICE (prefix + forever
+        // renderings) - both trees carry atoms that must be numbered.
+        Sf::Until {
+            left: l,
+            right: r,
+            left_forever: lf,
+            ..
+        } => {
+            assign_atom_ids(l, input_atoms, output_atoms);
+            assign_atom_ids(r, input_atoms, output_atoms);
+            assign_atom_ids(lf, input_atoms, output_atoms);
         }
         Sf::Se(_) => {}
     }
@@ -1689,6 +2356,10 @@ pub fn se_type(se: &Se, spec: &SmtSpec) -> SeType {
                 SeType::Bit(*width)
             }
         }
+        // Task 8B.5: trigger-step field reads and output captures are plain
+        // bitvectors of their recorded width (bool fields encode as bit<1>).
+        Se::FieldAt { width, .. } => SeType::Bit(*width),
+        Se::FirstMatch { width, .. } => SeType::Bit(*width),
         Se::Not(_) => SeType::Bool,
         // Explicit conversion cast (task 3L): the result is Bit(width); the
         // operand must be a bitvector (a constant is legal - the validator

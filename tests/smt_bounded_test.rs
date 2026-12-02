@@ -1110,3 +1110,170 @@ fn smt_bounded_task3m_sample0_violated_assumption() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 8B.5: temporal captures (cross-sample binds) across the SMT surfaces.
+// The corpus examples 56/57 are FAIL cases (the models violate the capture
+// properties); an inline PASS case proves the positive direction. Both
+// generated backends must agree byte-for-byte and match the in-process
+// smt-bounded verdicts (cross-checked against exact mode in the parity suite).
+// ---------------------------------------------------------------------------
+
+/// A model that satisfies BOTH capture shapes: every request carries payload 5
+/// (input-capture property holds) and every response echoes 5, so the next
+/// request's payload equals the captured response value (output-capture
+/// property holds).
+const SMT_8B_PASS_SRC: &str = r#"
+module smt_8b_pass {
+  enum State { A } initial A
+  event Req(Payload(x: bit<8>))
+  output Resp(Value(x: bit<8>))
+  transition A on Req(Payload(x)) where x == 5 {
+    next A;
+    emit Resp(Value(5));
+  }
+  prop five_only : always (input_is(Req(Payload(x))) -> next (x == 5)) ;
+  prop echo_next : always (output_has(Resp(Value(y))) -> next (input_is(Req(Payload(y))))) ;
+}
+"#;
+
+#[test]
+fn smt_bounded_task8b_temporal_captures() {
+    if !common::toolchain::z3_available() {
+        eprintln!(
+            "note: z3 not available - SMT bounded suite skipped (set RFS_Z3_DIR or install z3)"
+        );
+        return;
+    }
+    let project = rust_e2e_project("task8b");
+    let dir = root().join("target").join("rfs_smt_bounded");
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+
+    // (label, source, expected exit code) - 56/57 are corpus FAIL cases.
+    let ex56 = std::fs::read_to_string(root().join("examples/valid/56_formula_output_capture.rfs"))
+        .expect("read example 56");
+    let ex57 =
+        std::fs::read_to_string(root().join("examples/valid/57_formula_temporal_bind_use.rfs"))
+            .expect("read example 57");
+    // Same-step correlation (the task 5B flagship, re-verified under the 8B.5
+    // machinery): the model emits a CONSTANT payload, so input_is(E(V(x))) &&
+    // output_has(O(W(x))) fails whenever x != 9 - both modes must FAIL.
+    const SAMESTEP_FAIL_SRC: &str = r#"
+module samestep {
+  enum State { A } initial A
+  event E(V(x: bit<8>))
+  output O(W(y: bit<8>))
+  transition A on E(V(x)) { next A; emit O(W(9)); }
+  prop echo : always (input_is(E(V(x))) && output_has(O(W(x)))) ;
+}
+"#;
+    for (what, src, want_exit) in [
+        ("ex56_output_capture", ex56.as_str(), 1),
+        ("ex57_input_capture", ex57.as_str(), 1),
+        ("samestep_correlation", SAMESTEP_FAIL_SRC, 1),
+        ("pass_captures", SMT_8B_PASS_SRC, 0),
+    ] {
+        // C backend.
+        let c_src = dir.join(format!("smt_8b_{what}.c"));
+        std::fs::write(&c_src, generate("c", src, what)).expect("write C source");
+        let c_bin = dir.join(format!("smt_8b_{what}_c"));
+        compile_c(&c_src, &c_bin);
+
+        // Rust backend.
+        let r_bin = build_rust(&project, &generate("rust", src, what));
+
+        let (rc, cout) = run_bin(&c_bin, &["--bound", "4"]);
+        let (rr, rout) = run_bin(&r_bin, &["--bound", "4"]);
+        assert_eq!(
+            rr, rc,
+            "{what}: exit codes differ (rust={rr} c={rc})\nrust:\n{rout}\nc:\n{cout}"
+        );
+        assert_eq!(
+            rout, cout,
+            "{what}: stdout differs between backends\n--- rust ---\n{rout}--- c ---\n{cout}"
+        );
+        assert_eq!(rc, want_exit, "{what}: wrong exit code:\n{cout}");
+        if want_exit == 1 {
+            assert!(
+                cout.starts_with("FAIL\n"),
+                "{what}: FAIL banner first:\n{cout}"
+            );
+            assert!(
+                cout.contains("reason=property-violation"),
+                "{what}: property-violation reason missing:\n{cout}"
+            );
+        } else {
+            assert!(
+                cout.contains("PASS WITHIN BOUND 4 (incomplete - no completeness claim)"),
+                "{what}: pass-within-bound line missing:\n{cout}"
+            );
+        }
+    }
+}
+
+/// Task 8B.5: FULL-class temporal operators with captures - Until's left
+/// operand is converted twice (prefix + forever renderings, separate loop
+/// variables) and bounded_eventually bodies carry trigger-step aliases into
+/// their loop. Both generated SMT backends must compile warning-free and agree
+/// byte-for-byte with the in-process verdicts.
+#[test]
+fn smt_bounded_task8b_full_class_captures() {
+    if !common::toolchain::z3_available() {
+        eprintln!("note: z3 not available - SMT bounded suite skipped");
+        return;
+    }
+    let project = rust_e2e_project("parity8bf");
+    // After any request, wait until a request carrying payload 5 arrives; the
+    // left operand (any request) holds meanwhile. The model accepts ANY
+    // payload, so a trace of non-5 requests violates it.
+    const UNTIL_CAP_SRC: &str = r#"
+module until_cap {
+  enum State { A } initial A
+  event E(V(x: bit<8>))
+  transition A on E(V(x)) { next A; }
+  prop five_arrives : always (input_is(E(V(x))) -> (input_is(E(V(1))) until input_is(E(V(5))))) ;
+}
+"#;
+    // The captured payload must equal 5 within two samples of the trigger.
+    const BE_CAP_SRC: &str = r#"
+module be_cap {
+  enum State { A } initial A
+  event E(V(x: bit<8>))
+  transition A on E(V(x)) { next A; }
+  prop five_soon : always (input_is(E(V(x))) -> bounded_eventually[2](x == 5)) ;
+}
+"#;
+    // Both FAIL: after a trigger sample the weak-until prefix includes the
+    // trigger itself (payload != 1 there), so neither disjunct can hold - the
+    // documented semantics (SEMANTICS 6.1). NOTE: exact mode has a pre-existing
+    // gap on always(until) WITHOUT captures (it compiles a 0-bit trivially-true
+    // monitor and reports pass-complete) - out of scope for 8B.5; both SMT
+    // surfaces agree with each other and with the documented semantics.
+    for (what, src) in [("until_cap", UNTIL_CAP_SRC), ("be_cap", BE_CAP_SRC)] {
+        let dir = root().join("target").join("rfs_smt_bounded");
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let c_src = dir.join(format!("smt_8bf_{what}.c"));
+        std::fs::write(&c_src, generate("c", src, what)).expect("write C source");
+        let c_bin = dir.join(format!("smt_8bf_{what}_c"));
+        compile_c(&c_src, &c_bin);
+        let r_bin = build_rust(&project, &generate("rust", src, what));
+        let (rc, cout) = run_bin(&c_bin, &["--bound", "4", "--full-properties"]);
+        let (rr, rout) = run_bin(&r_bin, &["--bound", "4", "--full-properties"]);
+        assert_eq!(
+            rr, rc,
+            "{what}: exit codes differ (rust={rr} c={rc})\nrust:\n{rout}\nc:\n{cout}"
+        );
+        assert_eq!(
+            rout, cout,
+            "{what}: stdout differs between backends\n--- rust ---\n{rout}--- c ---\n{cout}"
+        );
+        assert_eq!(
+            rc, 1,
+            "{what}: must FAIL (the model accepts any payload):\n{cout}"
+        );
+        assert!(
+            cout.starts_with("FAIL\n"),
+            "{what}: FAIL banner first:\n{cout}"
+        );
+    }
+}

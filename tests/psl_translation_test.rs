@@ -557,18 +557,30 @@ fn sig_formula(
     match f {
         Expr { expr } => matches!(eval_expr(ctx, expr, s, binds), Val::Bool(true)),
         InputIs { pattern } => pattern_matches_input(ctx, pattern, s, binds),
-        OutputHas { pattern } => s.outputs.iter().any(|(n, f)| {
-            match_pattern(
-                ctx,
-                &ctx.flat_outputs,
-                &pattern.group,
-                &pattern.variant,
-                n,
-                f,
-                binds,
-                false,
-            )
-        }),
+        OutputHas { pattern } => {
+            // Task 8B (V2): a not-yet-bound name in an output pattern CAPTURES
+            // - the FIRST matching output in emission order provides the value
+            // (the recorded determinism rule). A non-matching attempt must not
+            // leak partial binds, so each attempt runs on a snapshot that is
+            // committed only on a full match.
+            s.outputs.iter().any(|(n, f)| {
+                let saved = std::mem::take(binds);
+                let ok = match_pattern(
+                    ctx,
+                    &ctx.flat_outputs,
+                    &pattern.group,
+                    &pattern.variant,
+                    n,
+                    f,
+                    binds,
+                    true,
+                );
+                if !ok {
+                    *binds = saved;
+                }
+                ok
+            })
+        }
         Not { inner } => !sig_formula(ctx, inner, s, binds),
         And { left, right } => {
             sig_formula(ctx, left, s, binds) && sig_formula(ctx, right, s, binds)
@@ -631,15 +643,19 @@ fn match_pattern(
             for (i, f) in pf.iter().enumerate() {
                 match &f.pattern {
                     rfs::PatternExpr::Wildcard => {}
-                    // Task 5B: input binds CAPTURE the field value; output
-                    // binds CONSTRAIN it against the captured value.
+                    // Task 5B + 8B (V2): a bind CAPTURES the field value when
+                    // the name is not yet bound (input atoms always may; output
+                    // atoms may since 8B - first match in emission order) and
+                    // CONSTRAINS it against the captured value otherwise (the
+                    // generated monitors' first-provider discipline: a later
+                    // atom naming an already-captured bind never re-captures).
                     rfs::PatternExpr::Bind { name: bname } => {
                         let (Some((_fname, field_ty)), Some(fval)) =
                             (fv.fields.get(i), fields.get(i))
                         else {
                             return false;
                         };
-                        if capture {
+                        if capture && !binds.contains_key(bname) {
                             binds.insert(
                                 bname.clone(),
                                 match field_ty {
@@ -794,14 +810,15 @@ fn confirm_implied(
             let start = anchor.saturating_add(1).max(1);
             (start..ctx.n())
                 .find(|&s| {
-                    // Each sample evaluates with its own bind map (the
-                    // antecedent at s-1 and the consequent at s are separate
-                    // samples - V1 co-evaluation).
                     let mut b1 = HashMap::new();
                     if !sig_formula(ctx, left, &ctx.samples[s - 1], &mut b1) {
                         return false;
                     }
-                    let mut b2 = HashMap::new();
+                    // Task 8B (V2): the consequent inherits the antecedent's
+                    // trigger-time captures (the generated monitors carry the
+                    // snapshot across the next edge); the body's own binds
+                    // shadow on top.
+                    let mut b2 = b1.clone();
                     !sig_formula(ctx, inner, &ctx.samples[s], &mut b2)
                 })
                 .map(|s| (s, -1))
@@ -831,10 +848,21 @@ fn scan_obligation(
             let d = if bound == 0 {
                 j
             } else {
-                (j + bound as usize - 1).min(n - 1)
+                j + bound as usize - 1
             };
+            // Weak at trace death (SEMANTICS 5.5, task 3A D2): a deadline
+            // sample that does not exist in the trace makes the obligation
+            // unconfirmable - no violation claim (the path died before the
+            // deadline; no later trigger can exist either).
+            if d >= n {
+                return None;
+            }
+            // Task 8B (V2): the obligation body inherits the trigger-time
+            // captures (the monitor's per-trigger snapshot); each deadline
+            // sample re-evaluates from that snapshot.
+            let ob = tb.clone();
             match (j..=d).find(|&k| {
-                let mut b = HashMap::new();
+                let mut b = ob.clone();
                 sig_formula(ctx, body, &ctx.samples[k], &mut b)
             }) {
                 Some(k) => j = k + 1,
@@ -863,8 +891,13 @@ fn one_shot_obligation(
     let d = if bound == 0 {
         anchor
     } else {
-        (anchor + bound as usize - 1).min(n - 1)
+        anchor + bound as usize - 1
     };
+    // Weak at trace death (SEMANTICS 5.5, task 3A D2): a deadline sample that
+    // does not exist in the trace makes the obligation unconfirmable.
+    if d >= n {
+        return None;
+    }
     match (anchor..=d).find(|&k| {
         let mut b = HashMap::new();
         sig_formula(ctx, body, &ctx.samples[k], &mut b)

@@ -757,6 +757,51 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
+        // Task 8B: output-pattern capture - the emitted payload must be echoed by
+        // the NEXT request. The model echoes arbitrary payloads, so consecutive
+        // distinct requests violate it (delayed check: no trigger step to report).
+        "56_formula_output_capture.rfs" => Pinned {
+            exit_code: 1,
+            status: "fail",
+            states: 258,
+            transitions: 258,
+            max_depth: 2,
+            reason: Some("property-violation"),
+            label: Some("echo_next"),
+            step: Some(2),
+            trigger_step: None,
+            violation_step: Some(2),
+        },
+        // Task 8B: cross-sample input capture - every request's payload must be 5,
+        // checked at the next sample against this sample's capture. The model
+        // accepts any payload, so a non-5 request violates it.
+        "57_formula_temporal_bind_use.rfs" => Pinned {
+            exit_code: 1,
+            status: "fail",
+            states: 257,
+            transitions: 257,
+            max_depth: 1,
+            reason: Some("property-violation"),
+            label: Some("five_only"),
+            step: Some(2),
+            trigger_step: None,
+            violation_step: Some(2),
+        },
+        // Task 8B.6: the flagship cross-sample correlation - an Evt(x,y) must be
+        // followed within 5 steps by an Evt2(y,x). The machine's Await state
+        // accepts exactly that swapped payload, so every trace satisfies it.
+        "58_formula_cross_sample_correlation.rfs" => Pinned {
+            exit_code: 0,
+            status: "pass-complete",
+            states: 512,
+            transitions: 65792,
+            max_depth: 2,
+            reason: None,
+            label: None,
+            step: None,
+            trigger_step: None,
+            violation_step: None,
+        },
         other => panic!(
             "no pinned exact-mode expectation for {other} - add one (re-pin from actual output)"
         ),
@@ -816,8 +861,11 @@ fn mc_exact_results_match_re_pinned_values() {
     // is the Phase 18 task 3I lifted-syntax spec: pass-complete; example 52 is
     // the Phase 18 task 3L explicit-casts spec: pass-complete; example 54 is the
     // Phase 18 task 5B formula-bindings spec: pass-complete; example 55 is the
-    // Phase 18 task 6A explicit-cast-assignment spec: pass-complete.
-    assert_eq!((n_pass, n_fail), (22, 5), "pass/fail split drifted");
+    // Phase 18 task 6A explicit-cast-assignment spec: pass-complete; examples 56/57
+    // are the Phase 18 task 8B cross-sample-binding specs: fail (pinned CEs);
+    // example 58 is the Phase 18 task 8B.6 flagship correlation spec:
+    // pass-complete.
+    assert_eq!((n_pass, n_fail), (23, 7), "pass/fail split drifted");
 }
 
 // ---------------------------------------------------------------------------

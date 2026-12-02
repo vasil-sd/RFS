@@ -1,0 +1,10 @@
+module flagship_pass {
+  enum State { Wait, Await } initial Wait
+  event Evt(Payload(x: bit<4>, y: bit<4>))
+  event Evt2(Payload2(a: bit<4>, b: bit<4>))
+  var sx: bit<4> init 0
+  var sy: bit<4> init 0
+  transition Wait on Evt(Payload(x, y)) { next Await; set sx = x; set sy = y; }
+  transition Await on Evt2(Payload2(a, b)) where a == sy && b == sx { next Wait; }
+  prop corr : always (input_is(Evt(Payload(x, y))) -> bounded_eventually[5](input_is(Evt2(Payload2(y, x))))) ;
+}

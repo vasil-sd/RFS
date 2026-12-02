@@ -40,6 +40,9 @@ fn se_uses_step(se: &Se) -> bool {
     match se {
         Se::State | Se::Var(_) => true,
         Se::Field { .. } => true,
+        // Task 8B.5: trigger-step field reads and output captures reference
+        // step-indexed storage (named field constants / the capture array).
+        Se::FieldAt { .. } | Se::FirstMatch { .. } => true,
         Se::Lit { .. } => false,
         Se::Not(i) | Se::BitNot(i) | Se::Neg(i) => se_uses_step(i),
         Se::Cast { inner, .. } => se_uses_step(inner),
@@ -58,8 +61,13 @@ fn sf_uses_step(sf: &Sf) -> bool {
         Sf::Next(i)
         | Sf::BoundedEventually { inner: i, .. }
         | Sf::BoundedAlways { inner: i, .. }
-        | Sf::Eventually(i) => sf_uses_step(i),
-        Sf::Until { left, right } => sf_uses_step(left) || sf_uses_step(right),
+        | Sf::Eventually { inner: i, .. } => sf_uses_step(i),
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            ..
+        } => sf_uses_step(left) || sf_uses_step(right) || sf_uses_step(left_forever),
     }
 }
 
@@ -75,8 +83,17 @@ fn sf_uses_input_atoms(sf: &Sf) -> bool {
         Sf::Next(i)
         | Sf::BoundedEventually { inner: i, .. }
         | Sf::BoundedAlways { inner: i, .. }
-        | Sf::Eventually(i) => sf_uses_input_atoms(i),
-        Sf::Until { left, right } => sf_uses_input_atoms(left) || sf_uses_input_atoms(right),
+        | Sf::Eventually { inner: i, .. } => sf_uses_input_atoms(i),
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            ..
+        } => {
+            sf_uses_input_atoms(left)
+                || sf_uses_input_atoms(right)
+                || sf_uses_input_atoms(left_forever)
+        }
         _ => false,
     }
 }
@@ -92,8 +109,17 @@ fn sf_uses_output_atoms(sf: &Sf) -> bool {
         Sf::Next(i)
         | Sf::BoundedEventually { inner: i, .. }
         | Sf::BoundedAlways { inner: i, .. }
-        | Sf::Eventually(i) => sf_uses_output_atoms(i),
-        Sf::Until { left, right } => sf_uses_output_atoms(left) || sf_uses_output_atoms(right),
+        | Sf::Eventually { inner: i, .. } => sf_uses_output_atoms(i),
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            ..
+        } => {
+            sf_uses_output_atoms(left)
+                || sf_uses_output_atoms(right)
+                || sf_uses_output_atoms(left_forever)
+        }
         _ => false,
     }
 }
@@ -107,7 +133,7 @@ fn sf_uses_horizon(sf: &Sf) -> bool {
         Sf::BoundedEventually { .. }
         | Sf::Until { .. }
         | Sf::BoundedAlways { .. }
-        | Sf::Eventually(_) => true,
+        | Sf::Eventually { .. } => true,
         Sf::Not(inner) | Sf::Next(inner) => sf_uses_horizon(inner),
         Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) => {
             sf_uses_horizon(l) || sf_uses_horizon(r)
@@ -126,8 +152,96 @@ fn sf_uses_next(sf: &Sf) -> bool {
         Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) => sf_uses_next(l) || sf_uses_next(r),
         Sf::BoundedEventually { inner: i, .. }
         | Sf::BoundedAlways { inner: i, .. }
-        | Sf::Eventually(i) => sf_uses_next(i),
-        Sf::Until { left, right } => sf_uses_next(left) || sf_uses_next(right),
+        | Sf::Eventually { inner: i, .. } => sf_uses_next(i),
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            ..
+        } => sf_uses_next(left) || sf_uses_next(right) || sf_uses_next(left_forever),
+        _ => false,
+    }
+}
+
+/// Task 8B.6: true iff the rendered body references the `alive` array - a next
+/// node (the D1 gate) or an ANCHORED bounded_eventually (the deadline-alive
+/// disjunct; the top-level synthetic wrapper is not anchored, so it does not
+/// count). The property/assumption/expansion fns must name their alive
+/// parameter without the underscore prefix exactly when this holds.
+fn sf_uses_alive(sf: &Sf) -> bool {
+    match sf {
+        Sf::Next(_) => true,
+        Sf::BoundedEventually { anchored: true, .. } => true,
+        Sf::Not(i) => sf_uses_alive(i),
+        Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) => sf_uses_alive(l) || sf_uses_alive(r),
+        Sf::BoundedEventually { inner: i, .. }
+        | Sf::BoundedAlways { inner: i, .. }
+        | Sf::Eventually { inner: i, .. } => sf_uses_alive(i),
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            ..
+        } => sf_uses_alive(left) || sf_uses_alive(right) || sf_uses_alive(left_forever),
+        _ => false,
+    }
+}
+
+/// Task 8B.5: true iff the formula references an output capture (a FirstMatch
+/// alias - in a Se tree or an atom's cross-step constraint list): the property
+/// fn must name its `caps` parameter without the underscore prefix.
+fn sf_uses_captures(sf: &Sf) -> bool {
+    match sf {
+        Sf::Se(e) => se_uses_captures(e),
+        Sf::InputIs {
+            bind_constraints, ..
+        } => bind_constraints.iter().any(|(_, a)| se_uses_captures(a)),
+        Sf::OutputHas { cross, .. } => cross.iter().any(|(_, a)| se_uses_captures(a)),
+        Sf::Not(i) => sf_uses_captures(i),
+        Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) => {
+            sf_uses_captures(l) || sf_uses_captures(r)
+        }
+        Sf::Next(i)
+        | Sf::BoundedEventually { inner: i, .. }
+        | Sf::BoundedAlways { inner: i, .. }
+        | Sf::Eventually { inner: i, .. } => sf_uses_captures(i),
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            ..
+        } => sf_uses_captures(left) || sf_uses_captures(right) || sf_uses_captures(left_forever),
+    }
+}
+
+fn se_uses_captures(se: &Se) -> bool {
+    match se {
+        Se::FirstMatch { .. } => true,
+        Se::Lit { .. } | Se::State | Se::Var(_) | Se::Field { .. } | Se::FieldAt { .. } => false,
+        Se::Not(i) | Se::BitNot(i) | Se::Neg(i) => se_uses_captures(i),
+        Se::Cast { inner, .. } => se_uses_captures(inner),
+        Se::Bin(_, l, r) => se_uses_captures(l) || se_uses_captures(r),
+    }
+}
+
+/// Task 8B.5: true iff the formula contains an output_has atom with cross-step
+/// constraints (inline evaluation - the property fn must name its
+/// `fires_steps` / `oe_steps` parameters).
+fn sf_uses_cross(sf: &Sf) -> bool {
+    match sf {
+        Sf::OutputHas { cross, .. } => !cross.is_empty(),
+        Sf::Not(i) => sf_uses_cross(i),
+        Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) => sf_uses_cross(l) || sf_uses_cross(r),
+        Sf::Next(i)
+        | Sf::BoundedEventually { inner: i, .. }
+        | Sf::BoundedAlways { inner: i, .. }
+        | Sf::Eventually { inner: i, .. } => sf_uses_cross(i),
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            ..
+        } => sf_uses_cross(left) || sf_uses_cross(right) || sf_uses_cross(left_forever),
         _ => false,
     }
 }
@@ -291,6 +405,49 @@ fn render_se_rust(
                 ))
             } else {
                 r.push(format!("let e{}: BV = {leaf};", r.n))
+            }
+        }
+        // Task 8B.5: a payload field at an EXPLICIT sample step - the trigger-
+        // time capture of a formula bind. Named-constant form at the PRODUCING
+        // step (step_expr - 1, saturating - sample 0 has no input, so a
+        // reference there is inert under the false trigger atom). The alias's
+        // own step expression is used - NOT the current evaluation step.
+        Se::FieldAt {
+            idx,
+            is_bool,
+            step_expr,
+            ..
+        } => {
+            let leaf = format!(
+                "BV::new_const(format!(\"fld_{{}}_{idx}\", ({step_expr}).saturating_sub(1)), FIELD_WIDTHS[{idx}])"
+            );
+            if *is_bool && !bool_as_bv {
+                let l = r.push(format!("let e{}: BV = {leaf};", r.n));
+                r.push(format!(
+                    "let e{}: Bool = {l}.eq(&BV::from_u64(1u64, 1));",
+                    r.n
+                ))
+            } else {
+                r.push(format!("let e{}: BV = {leaf};", r.n))
+            }
+        }
+        // Task 8B.5: the value captured by an output_has pattern's named field
+        // - the per-step capture storage at the recorded sample step.
+        Se::FirstMatch {
+            id,
+            is_bool,
+            step_expr,
+            ..
+        } => {
+            let leaf = format!("caps[{step_expr}][{id}]");
+            if *is_bool && !bool_as_bv {
+                let l = r.push(format!("let e{}: BV = {leaf}.clone();", r.n));
+                r.push(format!(
+                    "let e{}: Bool = {l}.eq(&BV::from_u64(1u64, 1));",
+                    r.n
+                ))
+            } else {
+                r.push(format!("let e{}: BV = {leaf}.clone();", r.n))
             }
         }
         Se::Not(inner) => {
@@ -568,14 +725,182 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
         // step i's row is false at the final unrolled step (no input/output
         // consumed there). Explicit indexing - NOT name-shared constants, which
         // z3_mk_fresh_const does not guarantee to share across solver versions.
-        Sf::InputIs { id, .. } => r.push(format!(
-            "let e{}: Bool = ii_steps[{step}][{id}].clone();",
-            r.n
-        )),
-        Sf::OutputHas { id, .. } => r.push(format!(
-            "let e{}: Bool = oh_steps[{step}][{id}].clone();",
-            r.n
-        )),
+        // Task 8B.5: cross-step bound-name constraints - the atom's own field
+        // at its sample (producing step step-1) must equal the trigger-time
+        // capture. Rendered as field equalities conjuncted with the
+        // precomputed row (no fire predicates needed - the relaxed row pins
+        // the class, so field positions are unambiguous). Same-step aliases
+        // were skipped at conversion (tautologies).
+        Sf::InputIs {
+            id,
+            bind_constraints,
+            ..
+        } => {
+            let base = r.push(format!(
+                "let e{}: Bool = ii_steps[{step}][{id}].clone();",
+                r.n
+            ));
+            if bind_constraints.is_empty() {
+                base
+            } else {
+                let mut acc = base;
+                for (g, alias_se) in bind_constraints {
+                    let w = spec
+                        .classes
+                        .iter()
+                        .flat_map(|c| c.fields.iter())
+                        .nth(*g)
+                        .map(|f| f.1)
+                        .unwrap_or(1);
+                    let lhs = format!(
+                        "BV::new_const(format!(\"fld_{{}}_{g}\", ({step}).saturating_sub(1)), FIELD_WIDTHS[{g}])"
+                    );
+                    let rhs = render_se_rust(alias_se, spec, Some(w), None, true, step, r);
+                    acc = r.push(format!(
+                        "let e{}: Bool = b_and(&{acc}, &{lhs}.eq(&{rhs}));",
+                        r.n
+                    ));
+                }
+                acc
+            }
+        }
+        Sf::OutputHas { id, cross, .. } => {
+            if cross.is_empty() {
+                r.push(format!(
+                    "let e{}: Bool = oh_steps[{step}][{id}].clone();",
+                    r.n
+                ))
+            } else {
+                // Task 8B.5: cross-step constraints force INLINE evaluation -
+                // emit-pair iteration with fire predicates; the precomputed
+                // row is not read for this atom. The anchor-dependent alias
+                // targets are rendered FIRST (their statements precede the
+                // block), then referenced by binding name inside it.
+                let mut alias_names: Vec<(usize, String)> = Vec::new();
+                for (pos, alias_se) in cross {
+                    let w = se_type(alias_se, spec).width();
+                    let name = render_se_rust(alias_se, spec, Some(w), None, true, step, r);
+                    alias_names.push((*pos, name));
+                }
+                // on_error emit arguments (rendered first, same discipline).
+                let mut oe_arg_names: Vec<Vec<String>> = Vec::new();
+                if let Some(oe) = &spec.on_error {
+                    for o in &oe.emits {
+                        let mut names = Vec::new();
+                        for arg in &o.args {
+                            let w = se_type(arg, spec).width();
+                            names.push(render_se_rust(arg, spec, Some(w), None, true, step, r));
+                        }
+                        oe_arg_names.push(names);
+                    }
+                }
+                let (group, variant, constraints) = &spec.output_atoms[*id];
+                let mut code = String::new();
+                code.push_str(&format!(
+                    "if {step} == 0 {{ Bool::from_bool(false) }} else {{\n"
+                ));
+                code.push_str(&format!("let pi_ = {step}.saturating_sub(1);\n"));
+                code.push_str("let mut val = Bool::from_bool(false);\n");
+                code.push_str("for pi in 0..EMIT_PAIR_T.len() {\n");
+                code.push_str(&format!(
+                    "if EMIT_PAIR_GROUP[pi] != \"{group}\" {{ continue; }}\n"
+                ));
+                match variant {
+                    Some(v) => code.push_str(&format!(
+                        "if EMIT_PAIR_VARIANT[pi] != Some(\"{v}\") {{ continue; }}\n"
+                    )),
+                    None => code.push_str("if EMIT_PAIR_VARIANT[pi].is_some() { continue; }\n"),
+                }
+                code.push_str("let args = EMIT_ARGS_FNS[pi](pi_);\n");
+                code.push_str("let mut m = fires_steps[pi_][EMIT_PAIR_T[pi]].clone();\n");
+                for c in constraints {
+                    match c {
+                        crate::mc::smt_plan::SmtOutConstraint::Lit { pos, v, .. } => {
+                            code.push_str(&format!(
+                                "m = b_and(&m, &args[{pos}].eq(&BV::from_u64({v}u64, EMIT_ARGW[pi][{pos}]));\n"
+                            ));
+                        }
+                        crate::mc::smt_plan::SmtOutConstraint::InputFieldEq { pos, g_est } => {
+                            code.push_str(&format!(
+                                "m = b_and(&m, &args[{pos}].eq(&BV::new_const(format!(\"fld_{{}}_{g_est}\", pi_), FIELD_WIDTHS[{g_est}])));\n"
+                            ));
+                        }
+                    }
+                }
+                for (pos, name) in &alias_names {
+                    code.push_str(&format!("m = b_and(&m, &args[{pos}].eq(&{name}));\n"));
+                }
+                code.push_str("val = b_or(&val, &m);\n");
+                code.push_str("}\n");
+                if let Some(oe) = &spec.on_error {
+                    // Group/variant matching is decided at EMISSION time (both
+                    // sides are static strings) - only matching emits emit code.
+                    let mut any_oe = false;
+                    let mut oe_code = String::new();
+                    for (oi, o) in oe.emits.iter().enumerate() {
+                        if o.group != *group {
+                            continue;
+                        }
+                        let variant_ok = match (variant, &o.variant) {
+                            (None, _) => true,
+                            (Some(v), Some(o_v)) => v == o_v,
+                            (Some(_), None) => false,
+                        };
+                        if !variant_ok {
+                            continue;
+                        }
+                        any_oe = true;
+                        oe_code.push_str("let mut m = oe_steps[pi_].clone();\n");
+                        for c in constraints {
+                            match c {
+                                crate::mc::smt_plan::SmtOutConstraint::Lit { pos, v, .. } => {
+                                    if o.args.len() > *pos {
+                                        let an = &oe_arg_names[oi][*pos];
+                                        oe_code.push_str(&format!(
+                                            "m = b_and(&m, &{an}.eq(&BV::from_u64({v}u64, OE_EMIT_ARGW[{oi}][{pos}]));\n"
+                                        ));
+                                    } else {
+                                        oe_code.push_str("m = Bool::from_bool(false);\n");
+                                    }
+                                }
+                                crate::mc::smt_plan::SmtOutConstraint::InputFieldEq {
+                                    pos,
+                                    g_est,
+                                } => {
+                                    if o.args.len() > *pos {
+                                        let an = &oe_arg_names[oi][*pos];
+                                        oe_code.push_str(&format!(
+                                            "m = b_and(&m, &{an}.eq(&BV::new_const(format!(\"fld_{{}}_{g_est}\", pi_), FIELD_WIDTHS[{g_est}])));\n"
+                                        ));
+                                    } else {
+                                        oe_code.push_str("m = Bool::from_bool(false);\n");
+                                    }
+                                }
+                            }
+                        }
+                        for (pos, name) in &alias_names {
+                            if o.args.len() > *pos {
+                                let an = &oe_arg_names[oi][*pos];
+                                oe_code.push_str(&format!("m = b_and(&m, &{an}.eq(&{name}));\n"));
+                            } else {
+                                oe_code.push_str("m = Bool::from_bool(false);\n");
+                            }
+                        }
+                        oe_code.push_str("oe_val = b_or(&oe_val, &m);\n");
+                    }
+                    if any_oe {
+                        code.push_str("let mut oe_val = Bool::from_bool(false);\n");
+                        code.push_str(&oe_code);
+                        code.push_str("val = b_or(&val, &oe_val);\n");
+                    }
+                }
+                code.push_str(
+                    "val
+}}",
+                );
+                r.push(format!("let e{}: Bool = {code};", r.n))
+            }
+        }
         // next: the body holds one step later - WEAK at trace death (D1 fix):
         // if the path died at step+1 (an unhandled input froze the config), the
         // obligation is vacuously satisfied (alive[step+1] false -> true). The
@@ -592,15 +917,53 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
                 r.n
             ))
         }
-        // FULL class: bounded_eventually[N] - f within N steps of the anchor
-        // (horizon-clipped; clipping drops anchors, never creates false FAILs).
-        Sf::BoundedEventually { bound, inner } => {
-            let acc = r.push(format!("let mut e{}: Bool = Bool::from_bool(false);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
+        // FULL class: bounded_eventually[N] - f within N steps of the anchor.
+        // Task 8B.5: the loop variable is the conversion-assigned name - the
+        // body's trigger-step alias expressions reference it.
+        Sf::BoundedEventually {
+            bound,
+            inner,
+            loop_var,
+            anchored,
+        } => {
+            if !anchored {
+                // Top-level synthetic wrapper: plain horizon-clipped OR (the
+                // check site applies the deadline gate + pending guard itself -
+                // task 3A D2; keeping this rendering byte-identical preserves
+                // all pre-existing generated code).
+                let acc = r.push(format!("let mut e{}: Bool = Bool::from_bool(false);", r.n));
+                let jv = loop_var.clone();
+                r.push(format!(
+                    "for {jv} in 0..{bound}.min(k.saturating_sub({step})) {{"
+                ));
+                let body_step = if step == "i" {
+                    format!("i + {jv}")
+                } else {
+                    format!("({step}) + {jv}")
+                };
+                let b = render_sf_rust(inner, spec, &body_step, r);
+                r.push(format!("{acc} = b_or(&{acc}, &{b});"));
+                r.push("}".into());
+                return acc;
+            }
+            // Task 8B.6 anchored obligation: bound 0 checks the body at the
+            // trigger sample itself (same-sample, no deadline); a window that
+            // exceeds the horizon is PENDING - no violation claim; otherwise
+            // weak at trace death (the deadline-alive disjunct; alive is
+            // monotone-decreasing, so one gate suffices).
+            if *bound == 0 {
+                let b = render_sf_rust(inner, spec, step, r);
+                return r.push(format!("let e{}: Bool = {b};", r.n));
+            }
+            let acc = r.push(format!("let mut e{}: Bool;", r.n));
+            r.push(format!("if ({step}) + {bound} - 1 >= k {{"));
             r.push(format!(
-                "for {jv} in 0..{bound}.min(k.saturating_sub({step})) {{"
+                "{acc} = Bool::from_bool(true); // pending within the bound (window exceeds horizon)"
             ));
+            r.push("} else {".into());
+            r.push(format!("{acc} = Bool::from_bool(false);"));
+            let jv = loop_var.clone();
+            r.push(format!("for {jv} in 0..{bound} {{"));
             let body_step = if step == "i" {
                 format!("i + {jv}")
             } else {
@@ -609,16 +972,27 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
             let b = render_sf_rust(inner, spec, &body_step, r);
             r.push(format!("{acc} = b_or(&{acc}, &{b});"));
             r.push("}".into());
+            r.push(format!(
+                "{acc} = b_or(&{acc}, &alive[({step}) + {bound} - 1].not());"
+            ));
+            r.push("}".into());
             acc
         }
         // FULL class: weak until - (some j: right(j) with left before it) OR
-        // (left forever - horizon-truncated, sound).
-        Sf::Until { left, right } => {
+        // (left forever - horizon-truncated, sound). Task 8B.5: each operand is
+        // a separately-converted tree with its OWN absolute loop variable; the
+        // left operand renders twice (prefix + forever trees).
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            right_var,
+            left_prefix_var,
+            left_forever_var,
+        } => {
             let rh = r.push(format!("let mut e{}: Bool = Bool::from_bool(false);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
-            let iv = format!("i{}", r.n);
-            r.n += 1;
+            let jv = right_var.clone();
+            let iv = left_prefix_var.clone();
             r.push(format!("for {jv} in {step}..k {{"));
             let pf = r.push(format!("let mut e{}: Bool = Bool::from_bool(true);", r.n));
             // Weak until: p only strictly before the first q (SEMANTICS 6.1).
@@ -630,19 +1004,21 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
             r.push(format!("{rh} = b_or(&{rh}, &b_and(&{rb}, &{pf}));"));
             r.push("}".into());
             let lf = r.push(format!("let mut e{}: Bool = Bool::from_bool(true);", r.n));
-            let iv2 = format!("i{}", r.n);
-            r.n += 1;
+            let iv2 = left_forever_var.clone();
             r.push(format!("for {iv2} in {step}..k {{"));
-            let lb2 = render_sf_rust(left, spec, &iv2, r);
+            let lb2 = render_sf_rust(left_forever, spec, &iv2, r);
             r.push(format!("{lf} = b_and(&{lf}, &{lb2});"));
             r.push("}".into());
             r.push(format!("let e{}: Bool = b_or(&{rh}, &{lf});", r.n))
         }
         // FULL class: nested always[N] (unbounded nesting uses bound = MAX).
-        Sf::BoundedAlways { bound, inner } => {
+        Sf::BoundedAlways {
+            bound,
+            inner,
+            loop_var,
+        } => {
             let acc = r.push(format!("let mut e{}: Bool = Bool::from_bool(true);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
+            let jv = loop_var.clone();
             r.push(format!(
                 "for {jv} in 0..{bound}.min(k.saturating_sub({step})) {{"
             ));
@@ -656,11 +1032,11 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
             r.push("}".into());
             acc
         }
-        // FULL class: nested eventually - f at some later step.
-        Sf::Eventually(inner) => {
+        // FULL class: nested eventually - f at some later step. Task 8B.5: the
+        // loop variable is conversion-assigned (alias expressions reference it).
+        Sf::Eventually { inner, loop_var } => {
             let acc = r.push(format!("let mut e{}: Bool = Bool::from_bool(false);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
+            let jv = loop_var.clone();
             r.push(format!("for {jv} in {step}..k {{"));
             let b = render_sf_rust(inner, spec, &jv, r);
             r.push(format!("{acc} = b_or(&{acc}, &{b});"));
@@ -764,6 +1140,20 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
             .flat_map(|c| c.fields.iter().map(|(_, _, b, _)| *b))
             .collect::<Vec<_>>()
     ));
+    // Task 8B.6: enum-field variant counts (None for non-enum fields AND for
+    // power-of-two enums - no phantom values exist there, and the literal N
+    // would not fit in the field width) - the runtime constrains every listed
+    // enum field to its variant domain at every step (phantom-value exclusion;
+    // exact mode enumerates only real variants).
+    s.push_str(&format!(
+        "const FIELD_ENUM_N: &[Option<usize>] = &{:?};\n",
+        spec.classes
+            .iter()
+            .flat_map(|c| c.fields.iter().map(|(_, w, _, ev)| {
+                ((!ev.is_empty()) && (ev.len() as u64) < (1u64 << *w)).then_some(ev.len())
+            }))
+            .collect::<Vec<_>>()
+    ));
     // Enum-field witness display (task 3D): same pattern as the vars.
     let mut fen: Vec<String> = Vec::new();
     let mut foff: Vec<String> = Vec::new();
@@ -857,6 +1247,12 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         "/// FULL class (checked only with --full-properties).\nconst PROP_FULL: &[bool] = &{:?};\n",
         spec.properties.iter().map(|p| p.full).collect::<Vec<_>>()
     ));
+    // Task 8B.6: one-shot top-level implications with a temporal consequent
+    // (the trigger is checked at sample 0 only - SEMANTICS 5.5).
+    s.push_str(&format!(
+        "/// One-shot anchor range (task 8B.6): the trigger is checked at\n/// sample 0 only (SEMANTICS 5.5).\nconst PROP_ONESHOT: &[bool] = &{:?};\n",
+        spec.properties.iter().map(|p| p.one_shot).collect::<Vec<_>>()
+    ));
     s.push_str(&format!(
         "/// bounded_eventually[N] horizon N (0 = not a bounded_eventually).\nconst PROP_BE_BOUND: &[usize] = &{:?};\n",
         spec.properties
@@ -929,14 +1325,20 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
     // the engine routes to expand_p{p} (FULL class + top-level
     // bounded_eventually, whose check IS the expansion) get a dummy body here.
     for (p, prop) in spec.properties.iter().enumerate() {
-        let routed = prop.full
-            || matches!(
-                prop.kind,
-                crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
-            );
+        // Only TOP-LEVEL bounded_eventually/until (kinds 2/3) route to
+        // expand_p - their check IS the one-shot expansion from sample 0.
+        // FULL-class always/eventually properties (kinds 0/1) are checked
+        // per-anchor by the engine through expr_p: the nested temporal nodes
+        // render their horizon-truncated loops inline in the body. Routing
+        // them here would give them a dummy body and vacuous PASSes.
+        let routed = matches!(
+            prop.kind,
+            crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
+                | crate::mc::smt_plan::SmtPropKind::Until
+        );
         if routed {
             s.push_str(&format!(
-                "fn expr_p{p}(_i: usize, _k: usize, _alive: &[Bool], _ii_steps: &[Vec<Bool>], _oh_steps: &[Vec<Bool>]) -> Bool {{ Bool::from_bool(true) }}\n\n"
+                "fn expr_p{p}(_i: usize, _k: usize, _alive: &[Bool], _ii_steps: &[Vec<Bool>], _oh_steps: &[Vec<Bool>], _caps: &[Vec<BV>], _fires_steps: &[Vec<Bool>], _oe_steps: &[Bool]) -> Bool {{ Bool::from_bool(true) }}\n\n"
             ));
             continue;
         }
@@ -955,15 +1357,40 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         } else {
             "_oh_steps"
         };
-        // The alive parameter is named (no underscore) only when the body has a
-        // next node (the D1 gate references it) - unused names would warn.
-        let alive_name = if sf_uses_next(&prop.formula) {
+        // The alive parameter is named (no underscore) only when the body
+        // references it (a next node's D1 gate or an anchored BE's deadline-
+        // alive disjunct, task 8B.6) - unused names would warn.
+        let alive_name = if sf_uses_alive(&prop.formula) {
             "alive"
         } else {
             "_alive"
         };
+        // Task 8B.5: capture / inline-evaluation storage parameters (named only
+        // when the body references them - unused names would warn).
+        let caps_name = if sf_uses_captures(&prop.formula) {
+            "caps"
+        } else {
+            "_caps"
+        };
+        let fires_name = if sf_uses_cross(&prop.formula) {
+            "fires_steps"
+        } else {
+            "_fires_steps"
+        };
+        let oe_name = if sf_uses_cross(&prop.formula) && spec.on_error.is_some() {
+            "oe_steps"
+        } else {
+            "_oe_steps"
+        };
+        // FULL-class bodies (nested temporal nodes) reference the horizon k -
+        // name the parameter only then (warning-free discipline).
+        let k_name = if sf_uses_horizon(&prop.formula) {
+            "k"
+        } else {
+            "_k"
+        };
         s.push_str(&format!(
-            "fn expr_p{p}({q}: usize, _k: usize, {alive_name}: &[Bool], {ii_name}: &[Vec<Bool>], {oh_name}: &[Vec<Bool>]) -> Bool {{\n    {}\n    e{}\n}}\n\n",
+            "fn expr_p{p}({q}: usize, {k_name}: usize, {alive_name}: &[Bool], {ii_name}: &[Vec<Bool>], {oh_name}: &[Vec<Bool>], {caps_name}: &[Vec<BV>], {fires_name}: &[Vec<Bool>], {oe_name}: &[Bool]) -> Bool {{\n    {}\n    e{}\n}}\n\n",
             r.lines.join("\n    "),
             r.n - 1,
             q = if uses_i { "i" } else { "_i" }
@@ -975,18 +1402,35 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
     // stores only its body in `formula` (the operator lives in `kind`), so
     // wrap it in a synthetic node to get the clipped OR loop.
     for (p, prop) in spec.properties.iter().enumerate() {
-        let routed = prop.full
-            || matches!(
-                prop.kind,
-                crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
-            );
+        // Only TOP-LEVEL bounded_eventually/until (kinds 2/3) route to
+        // expand_p - their check IS the one-shot expansion from sample 0.
+        // FULL-class always/eventually properties (kinds 0/1) are checked
+        // per-anchor by the engine through expr_p: the nested temporal nodes
+        // render their horizon-truncated loops inline in the body. Routing
+        // them here would give them a dummy body and vacuous PASSes.
+        let routed = matches!(
+            prop.kind,
+            crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
+                | crate::mc::smt_plan::SmtPropKind::Until
+        );
         if !routed {
             continue;
         }
         let formula = match &prop.kind {
+            // Task 8B.5: the synthetic wrapper must bind EXACTLY the
+            // conversion-assigned loop variable - the body's trigger-step alias
+            // expressions reference it.
             crate::mc::smt_plan::SmtPropKind::BoundedEventually(n) => Sf::BoundedEventually {
                 bound: *n,
                 inner: Box::new(prop.formula.clone()),
+                loop_var: prop
+                    .top_loop_var
+                    .clone()
+                    .expect("top-level BE carries its loop var"),
+                // Task 8B.6: the check site applies the deadline gate + pending
+                // guard itself (task 3A D2) - keep the plain OR rendering so
+                // existing generated code stays byte-identical.
+                anchored: false,
             },
             _ => prop.formula.clone(),
         };
@@ -1004,13 +1448,29 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         } else {
             "_oh_steps"
         };
-        let alive_name = if sf_uses_next(&formula) {
+        let alive_name = if sf_uses_alive(&formula) {
             "alive"
         } else {
             "_alive"
         };
+        // Task 8B.5: capture / inline-evaluation storage parameters.
+        let caps_name = if sf_uses_captures(&formula) {
+            "caps"
+        } else {
+            "_caps"
+        };
+        let fires_name = if sf_uses_cross(&formula) {
+            "fires_steps"
+        } else {
+            "_fires_steps"
+        };
+        let oe_name = if sf_uses_cross(&formula) && spec.on_error.is_some() {
+            "oe_steps"
+        } else {
+            "_oe_steps"
+        };
         s.push_str(&format!(
-            "fn expand_p{p}(i: usize, k: usize, {alive_name}: &[Bool], {ii_name}: &[Vec<Bool>], {oh_name}: &[Vec<Bool>]) -> Bool {{\n    {}\n    {fin}\n}}\n\n",
+            "fn expand_p{p}(i: usize, k: usize, {alive_name}: &[Bool], {ii_name}: &[Vec<Bool>], {oh_name}: &[Vec<Bool>], {caps_name}: &[Vec<BV>], {fires_name}: &[Vec<Bool>], {oe_name}: &[Bool]) -> Bool {{\n    {}\n    {fin}\n}}\n\n",
             r.lines.join("\n    ")
         ));
     }
@@ -1141,14 +1601,27 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
             "const EMIT_PAIR_VARIANT: &[Option<&str>] = &[{}];\n",
             pair_variant.join(", ")
         ));
-        s.push_str(&format!(
-            "const EMIT_ARGW: &[&[u32]] = &[{}];\n",
-            pair_argw
+        // Task 8B.5: the width table is referenced only by literal-constraint
+        // checks (atom rows, capture definitions, inline cross evaluation) -
+        // emit it only when some constraint actually exists (warning-free).
+        let argw_used = spec
+            .output_atoms
+            .iter()
+            .any(|(_, _, c)| c.iter().any(|c| matches!(c, SmtOutConstraint::Lit { .. })))
+            || spec
+                .capture_atoms
                 .iter()
-                .map(|row| format!("&{:?}", row))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+                .any(|d| !d.lit_constraints.is_empty());
+        if argw_used {
+            s.push_str(&format!(
+                "const EMIT_ARGW: &[&[u32]] = &[{}];\n",
+                pair_argw
+                    .iter()
+                    .map(|row| format!("&{:?}", row))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         let mut arg_fns = String::new();
         let mut fn_names: Vec<String> = Vec::new();
         for (pi, tr) in spec.transitions.iter().enumerate() {
@@ -1253,6 +1726,147 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         }
         s.push_str("    } else {\n        Bool::from_bool(false)\n    }\n}\n\n");
     }
+    // Task 8B.5: capture definitions + the per-step capture storage builder.
+    // cap_steps[s][d] = the captured field's value in the FIRST matching
+    // output at sample s (firing+emission order - the recorded determinism
+    // rule), built as an ite chain in REVERSE order so the earliest match
+    // wins; a no-match default of 0 is inert under the false trigger atom.
+    if !spec.capture_atoms.is_empty() {
+        s.push_str(&format!(
+            "const N_CAPTURE_ATOMS: usize = {};",
+            spec.capture_atoms.len()
+        ));
+        s.push_str(&format!(
+            "\nconst CAP_WIDTHS: &[u32] = &{:?};",
+            spec.capture_atoms
+                .iter()
+                .map(|d| d.width)
+                .collect::<Vec<_>>()
+        ));
+        s.push_str(&format!(
+            "\nconst CAP_GROUP: &[&str] = &{};",
+            rust_str_list(
+                &spec
+                    .capture_atoms
+                    .iter()
+                    .map(|d| d.group.clone())
+                    .collect::<Vec<_>>()
+            )
+        ));
+        s.push_str(&format!(
+            "\nconst CAP_VARIANT: &[Option<&str>] = &[{}];",
+            spec.capture_atoms
+                .iter()
+                .map(|d| match &d.variant {
+                    Some(v) => format!("Some(\"{v}\")"),
+                    None => "None".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        s.push_str(&format!(
+            "\nconst CAP_POS: &[usize] = &{:?};",
+            spec.capture_atoms.iter().map(|d| d.pos).collect::<Vec<_>>()
+        ));
+        s.push_str(&format!(
+            "\nconst CAP_LIT: &[&[(usize, u64)]] = &[{}];",
+            spec.capture_atoms
+                .iter()
+                .map(|d| {
+                    format!(
+                        "&{:?}",
+                        d.lit_constraints
+                            .iter()
+                            .map(|(p, v, _)| (*p, *v))
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        s.push_str(&format!(
+            "\nconst CAP_BIND: &[&[(usize, usize)]] = &[{}];",
+            spec.capture_atoms
+                .iter()
+                .map(|d| format!("&{:?}", d.bind_constraints))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        s.push_str("\n\n");
+        let oe_param = if spec.on_error.is_some() {
+            ", on_error_fire: &Bool"
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            "fn build_capture_atom(d: usize, i: usize, fires: &[Bool], fld_vars: &[Vec<BV>]{oe_param}) -> BV {{\n"
+        ));
+        for (d, cap) in spec.capture_atoms.iter().enumerate() {
+            s.push_str(&format!(
+                "    {} d == {d} {{\n",
+                if d == 0 { "if" } else { "} else if" }
+            ));
+            s.push_str(&format!(
+                "        let mut val = BV::from_u64(0, CAP_WIDTHS[{d}]);\n"
+            ));
+            s.push_str("        for t in (0..TRANS.len()).rev() {\n");
+            s.push_str("            for pi in (0..EMIT_PAIR_T.len()).rev() {\n");
+            s.push_str("                if EMIT_PAIR_T[pi] != t { continue; }\n");
+            let variant_check = match &cap.variant {
+                Some(v) => format!("EMIT_PAIR_VARIANT[pi] == Some(\"{v}\")"),
+                None => "true".to_string(),
+            };
+            s.push_str(&format!(
+                "                if EMIT_PAIR_GROUP[pi] != CAP_GROUP[{d}] || !({variant_check}) {{ continue; }}\n"
+            ));
+            s.push_str("                let args = EMIT_ARGS_FNS[pi](i);\n");
+            s.push_str("                let mut m = fires[t].clone();\n");
+            for (pos, v) in cap.lit_constraints.iter().map(|(p, v, _)| (*p, *v)) {
+                s.push_str(&format!(
+                    "                m = b_and(&m, &args[{pos}].eq(&BV::from_u64({v}u64, EMIT_ARGW[pi][{pos}])));\n"
+                ));
+            }
+            for (pos, g_est) in &cap.bind_constraints {
+                s.push_str(&format!(
+                    "                m = b_and(&m, &args[{pos}].eq(&fld_vars[i][{g_est}]));\n"
+                ));
+            }
+            s.push_str(&format!(
+                "                val = m.ite(&args[CAP_POS[{d}]], &val);\n"
+            ));
+            s.push_str("            }\n        }\n");
+            if spec.on_error.is_some() {
+                s.push_str("        for oi in (0..OE_EMIT_GROUP.len()).rev() {\n");
+                s.push_str(&format!(
+                    "            if OE_EMIT_GROUP[oi] != CAP_GROUP[{d}] {{ continue; }}\n"
+                ));
+                match &cap.variant {
+                    Some(v) => s.push_str(&format!(
+                        "            if OE_EMIT_VARIANT[oi] != Some(\"{v}\") {{ continue; }}\n"
+                    )),
+                    None => {}
+                }
+                s.push_str("            let args = OE_EMIT_ARGS_FNS[oi](i);\n");
+                s.push_str("            let mut m = on_error_fire.clone();\n");
+                for (pos, v) in cap.lit_constraints.iter().map(|(p, v, _)| (*p, *v)) {
+                    s.push_str(&format!(
+                        "            m = b_and(&m, &args[{pos}].eq(&BV::from_u64({v}u64, OE_EMIT_ARGW[oi][{pos}])));\n"
+                    ));
+                }
+                for (pos, g_est) in &cap.bind_constraints {
+                    s.push_str(&format!(
+                        "            m = b_and(&m, &args[{pos}].eq(&fld_vars[i][{g_est}]));\n"
+                    ));
+                }
+                s.push_str(&format!(
+                    "            val = m.ite(&args[CAP_POS[{d}]], &val);\n"
+                ));
+                s.push_str("        }\n");
+            }
+            s.push_str("        val\n");
+        }
+        s.push_str("    } else {\n        BV::from_u64(0, 1)\n    }\n}\n\n");
+    }
     // ASGN_MAP[t][j]: does transition t assign var j?
     let mut map_rows = Vec::new();
     for t in 0..spec.transitions.len() {
@@ -1304,7 +1918,7 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         .map(|p| format!("expr_p{p}"))
         .collect();
     s.push_str(&format!(
-        "fn prop_fns() -> Vec<fn(usize, usize, &[Bool], &[Vec<Bool>], &[Vec<Bool>]) -> Bool> {{ vec![{}] }}\n",
+        "fn prop_fns() -> Vec<fn(usize, usize, &[Bool], &[Vec<Bool>], &[Vec<Bool>], &[Vec<BV>], &[Vec<Bool>], &[Bool]) -> Bool> {{ vec![{}] }}\n",
         props.join(", ")
     ));
     // Expansion table: routed properties (FULL class + top-level
@@ -1315,12 +1929,13 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         .iter()
         .enumerate()
         .map(|(p, prop)| {
-            if prop.full
-                || matches!(
-                    prop.kind,
-                    crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
-                )
-            {
+            // Mirrors the emission routing: only top-level BE/until (kinds
+            // 2/3) have an expand_p{p}; everything else is a never-called dummy.
+            if matches!(
+                prop.kind,
+                crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
+                    | crate::mc::smt_plan::SmtPropKind::Until
+            ) {
                 format!("expand_p{p}")
             } else {
                 "expand_dummy".to_string()
@@ -1329,10 +1944,10 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         .collect();
     // The dummy is emitted only when some slot needs it (warning-free code).
     if expands.iter().any(|e| e == "expand_dummy") {
-        s.push_str("fn expand_dummy(_i: usize, _k: usize, _alive: &[Bool], _ii_steps: &[Vec<Bool>], _oh_steps: &[Vec<Bool>]) -> Bool { Bool::from_bool(true) }\n\n");
+        s.push_str("fn expand_dummy(_i: usize, _k: usize, _alive: &[Bool], _ii_steps: &[Vec<Bool>], _oh_steps: &[Vec<Bool>], _caps: &[Vec<BV>], _fires_steps: &[Vec<Bool>], _oe_steps: &[Bool]) -> Bool { Bool::from_bool(true) }\n\n");
     }
     s.push_str(&format!(
-        "fn expand_fns() -> Vec<fn(usize, usize, &[Bool], &[Vec<Bool>], &[Vec<Bool>]) -> Bool> {{ vec![{}] }}\n",
+        "fn expand_fns() -> Vec<fn(usize, usize, &[Bool], &[Vec<Bool>], &[Vec<Bool>], &[Vec<BV>], &[Vec<Bool>], &[Bool]) -> Bool> {{ vec![{}] }}\n",
         expands.join(", ")
     ));
 
@@ -1546,7 +2161,7 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
             } else {
                 "_k"
             };
-            let alive_name = if sf_uses_next(&ass.formula) {
+            let alive_name = if sf_uses_alive(&ass.formula) {
                 "alive"
             } else {
                 "_alive"
@@ -1561,13 +2176,29 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
             } else {
                 "_oh_steps"
             };
+            // Task 8B.5: capture / inline-evaluation storage parameters.
+            let caps_name = if sf_uses_captures(&ass.formula) {
+                "caps"
+            } else {
+                "_caps"
+            };
+            let fires_name = if sf_uses_cross(&ass.formula) {
+                "fires_steps"
+            } else {
+                "_fires_steps"
+            };
+            let oe_name = if sf_uses_cross(&ass.formula) && spec.on_error.is_some() {
+                "oe_steps"
+            } else {
+                "_oe_steps"
+            };
             s.push_str(&format!(
-                "fn assume_f{a}({i_name}: usize, {k_name}: usize, {alive_name}: &[Bool], {ii_name}: &[Vec<Bool>], {oh_name}: &[Vec<Bool>]) -> Bool {{\n    {}\n    {fin}\n}}\n\n",
+                "fn assume_f{a}({i_name}: usize, {k_name}: usize, {alive_name}: &[Bool], {ii_name}: &[Vec<Bool>], {oh_name}: &[Vec<Bool>], {caps_name}: &[Vec<BV>], {fires_name}: &[Vec<Bool>], {oe_name}: &[Bool]) -> Bool {{\n    {}\n    {fin}\n}}\n\n",
                 r.lines.join("\n    ")
             ));
         }
         s.push_str(&format!(
-            "fn assume_fns() -> Vec<fn(usize, usize, &[Bool], &[Vec<Bool>], &[Vec<Bool>]) -> Bool> {{ vec![{}] }}\n",
+            "fn assume_fns() -> Vec<fn(usize, usize, &[Bool], &[Vec<Bool>], &[Vec<Bool>], &[Vec<BV>], &[Vec<Bool>], &[Bool]) -> Bool> {{ vec![{}] }}\n",
             (0..spec.assumptions.len()).map(|a| format!("assume_f{a}")).collect::<Vec<_>>().join(", ")
         ));
     }
@@ -1854,6 +2485,51 @@ fn render_se_c(
                 r.push(format!("Z3_ast e{} = {leaf};", r.n))
             }
         }
+        // Task 8B.5: a payload field at an EXPLICIT sample step - named-constant
+        // form at the PRODUCING step (step_expr - 1, saturating). Hash-consed
+        // to the engine's step variables.
+        Se::FieldAt {
+            idx,
+            is_bool,
+            step_expr,
+            ..
+        } => {
+            let ns = format!("({step_expr}) > 0 ? (unsigned)(({step_expr}) - 1) : 0u");
+            let idx2 = r.n;
+            r.push(format!(
+                "char nm{idx2}[32]; snprintf(nm{idx2}, sizeof nm{idx2}, \"fld_%u_{idx}\", {ns});"
+            ));
+            let leaf = format!("Z3_mk_const(c, Z3_mk_string_symbol(c, nm{idx2}), Z3_mk_bv_sort(c, FIELD_WIDTHS[{idx}]))");
+            if *is_bool && !bool_as_bv {
+                let l = r.push(format!("Z3_ast e{} = {leaf};", r.n));
+                r.push(format!(
+                    "Z3_ast e{} = Z3_mk_eq(c, {l}, z3_num(c, 1, 1ull));",
+                    r.n
+                ))
+            } else {
+                r.push(format!("Z3_ast e{} = {leaf};", r.n))
+            }
+        }
+        // Task 8B.5: the value captured by an output_has pattern's named field
+        // - the per-step capture storage (flat array, step-major) at the
+        // recorded sample step.
+        Se::FirstMatch {
+            id,
+            is_bool,
+            step_expr,
+            ..
+        } => {
+            let leaf = format!("caps[(size_t)({step_expr}) * N_CAPTURE_ATOMS + {id}]");
+            if *is_bool && !bool_as_bv {
+                let l = r.push(format!("Z3_ast e{} = {leaf};", r.n));
+                r.push(format!(
+                    "Z3_ast e{} = Z3_mk_eq(c, {l}, z3_num(c, 1, 1ull));",
+                    r.n
+                ))
+            } else {
+                r.push(format!("Z3_ast e{} = {leaf};", r.n))
+            }
+        }
         Se::Not(inner) => {
             let c_ = render_se_c(inner, spec, Some(1), class, false, step, r);
             let b = r.push(format!("Z3_ast e{} = Z3_mk_not(c, {c_});", r.n));
@@ -2054,14 +2730,192 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
         // Atoms: the engine passes the per-step atom storage flattened
         // (k x N_ATOMS); explicit indexing - NOT name-shared constants, which
         // z3_mk_fresh_const does not guarantee to share across solver versions.
-        Sf::InputIs { id, .. } => r.push(format!(
-            "Z3_ast e{} = ii[({step}) * N_INPUT_ATOMS + {id}];",
-            r.n
-        )),
-        Sf::OutputHas { id, .. } => r.push(format!(
-            "Z3_ast e{} = oh[({step}) * N_OUTPUT_ATOMS + {id}];",
-            r.n
-        )),
+        // Task 8B.5: cross-step bound-name constraints - the atom's own field
+        // at its sample (producing step step-1, named-constant form) must equal
+        // the trigger-time capture.
+        Sf::InputIs {
+            id,
+            bind_constraints,
+            ..
+        } => {
+            let base = r.push(format!(
+                "Z3_ast e{} = ii[({step}) * N_INPUT_ATOMS + {id}];",
+                r.n
+            ));
+            if bind_constraints.is_empty() {
+                base
+            } else {
+                let mut acc = base;
+                for (g, alias_se) in bind_constraints {
+                    let w = spec
+                        .classes
+                        .iter()
+                        .flat_map(|c| c.fields.iter())
+                        .nth(*g)
+                        .map(|f| f.1)
+                        .unwrap_or(1);
+                    let ns = format!("({step}) > 0 ? (unsigned)(({step}) - 1) : 0u");
+                    let idx2 = r.n;
+                    r.push(format!(
+                        "char nm{idx2}[32]; snprintf(nm{idx2}, sizeof nm{idx2}, \"fld_%u_{g}\", {ns});"
+                    ));
+                    let lhs = format!("Z3_mk_const(c, Z3_mk_string_symbol(c, nm{idx2}), Z3_mk_bv_sort(c, FIELD_WIDTHS[{g}]))");
+                    let rhs = render_se_c(alias_se, spec, Some(w), None, true, step, r);
+                    acc = r.push(format!(
+                        "Z3_ast e{} = Z3_mk_and(c, 2, (Z3_ast[]){{ {acc}, Z3_mk_eq(c, {lhs}, {rhs}) }});",
+                        r.n
+                    ));
+                }
+                acc
+            }
+        }
+        Sf::OutputHas { id, cross, .. } => {
+            if cross.is_empty() {
+                r.push(format!(
+                    "Z3_ast e{} = oh[({step}) * N_OUTPUT_ATOMS + {id}];",
+                    r.n
+                ))
+            } else {
+                // Task 8B.5: cross-step constraints force INLINE evaluation -
+                // emit-pair iteration with fire predicates; the precomputed row
+                // is not read for this atom. Alias targets render FIRST (their
+                // statements precede the block), then are referenced by name.
+                let mut alias_names: Vec<(usize, String)> = Vec::new();
+                for (pos, alias_se) in cross {
+                    let w = se_type(alias_se, spec).width();
+                    let name = render_se_c(alias_se, spec, Some(w), None, true, step, r);
+                    alias_names.push((*pos, name));
+                }
+                // on_error emit arguments (named-constant form at the producing
+                // step - rendered first, same discipline).
+                let mut oe_arg_names: Vec<Vec<String>> = Vec::new();
+                if let Some(oe) = &spec.on_error {
+                    for o in &oe.emits {
+                        let mut names = Vec::new();
+                        for arg in &o.args {
+                            let w = se_type(arg, spec).width();
+                            names.push(render_se_c(arg, spec, Some(w), None, true, "pi_", r));
+                        }
+                        oe_arg_names.push(names);
+                    }
+                }
+                let (group, variant, constraints) = &spec.output_atoms[*id];
+                let max_args = spec
+                    .transitions
+                    .iter()
+                    .flat_map(|t| t.emits.iter())
+                    .map(|o| o.args.len())
+                    .max()
+                    .unwrap_or(0);
+                let mut code = String::new();
+                code.push_str(&format!(
+                    "if ({step} == 0) {{\n    Z3_ast e{} = Z3_mk_false(c);\n}} else {{\n",
+                    r.n
+                ));
+                code.push_str(&format!("    unsigned pi_ = {step} - 1;\n"));
+                code.push_str("    Z3_ast val = Z3_mk_false(c);\n");
+                code.push_str("    for (unsigned pi = 0; pi < N_EMIT_PAIRS; pi++) {\n");
+                code.push_str(&format!(
+                    "        if (strcmp(EMIT_PAIR_GROUP[pi], \"{group}\") != 0) continue;\n"
+                ));
+                match variant {
+                    Some(v) => code.push_str(&format!(
+                        "        if (strcmp(EMIT_PAIR_VARIANT[pi], \"{v}\") != 0) continue;\n"
+                    )),
+                    None => code.push_str("        if (EMIT_PAIR_VARIANT[pi] != 0) continue;\n"),
+                }
+                code.push_str(&format!("        Z3_ast args[{max_args}];\n"));
+                code.push_str("        EMIT_ARGS_NAMED_FNS[pi](c, pi_, args);\n");
+                code.push_str(
+                    "        Z3_ast m = fires[(size_t)pi_ * N_TRANS + EMIT_PAIR_T[pi]];\n",
+                );
+                for c in constraints {
+                    match c {
+                        crate::mc::smt_plan::SmtOutConstraint::Lit { pos, v, .. } => {
+                            code.push_str(&format!(
+                                "        m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], z3_num(c, EMIT_ARGW[pi][{pos}], {v}ull)) }});\n"
+                            ));
+                        }
+                        crate::mc::smt_plan::SmtOutConstraint::InputFieldEq { pos, g_est } => {
+                            code.push_str(&format!(
+                                "        {{ char nmb[32]; snprintf(nmb, sizeof nmb, \"fld_%u_{g_est}\", pi_); m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], Z3_mk_const(c, Z3_mk_string_symbol(c, nmb), Z3_mk_bv_sort(c, FIELD_WIDTHS[{g_est}])) }}); }}\n"
+                            ));
+                        }
+                    }
+                }
+                for (pos, name) in &alias_names {
+                    code.push_str(&format!(
+                        "        m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], {name}) }});\n"
+                    ));
+                }
+                code.push_str("        val = Z3_mk_or(c, 2, (Z3_ast[]){ val, m });\n");
+                code.push_str("    }\n");
+                if let Some(oe) = &spec.on_error {
+                    let mut any_oe = false;
+                    let mut oe_code = String::new();
+                    for (oi, o) in oe.emits.iter().enumerate() {
+                        if o.group != *group {
+                            continue;
+                        }
+                        let variant_ok = match (variant, &o.variant) {
+                            (None, _) => true,
+                            (Some(v), Some(o_v)) => v == o_v,
+                            (Some(_), None) => false,
+                        };
+                        if !variant_ok {
+                            continue;
+                        }
+                        any_oe = true;
+                        oe_code.push_str(&format!("    {{ Z3_ast m = oe[pi_];\n"));
+                        for c in constraints {
+                            match c {
+                                crate::mc::smt_plan::SmtOutConstraint::Lit { pos, v, .. } => {
+                                    if o.args.len() > *pos {
+                                        let an = &oe_arg_names[oi][*pos];
+                                        oe_code.push_str(&format!(
+                                            "        m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, {an}, z3_num(c, OE_EMIT_ARGW[{oi}][{pos}], {v}ull)) }});\n"
+                                        ));
+                                    } else {
+                                        oe_code.push_str("        m = Z3_mk_false(c);\n");
+                                    }
+                                }
+                                crate::mc::smt_plan::SmtOutConstraint::InputFieldEq {
+                                    pos,
+                                    g_est,
+                                } => {
+                                    if o.args.len() > *pos {
+                                        let an = &oe_arg_names[oi][*pos];
+                                        oe_code.push_str(&format!(
+                                            "        {{ char nmb[32]; snprintf(nmb, sizeof nmb, \"fld_%u_{g_est}\", pi_); m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, {an}, Z3_mk_const(c, Z3_mk_string_symbol(c, nmb), Z3_mk_bv_sort(c, FIELD_WIDTHS[{g_est}])) }}); }}\n"
+                                        ));
+                                    } else {
+                                        oe_code.push_str("        m = Z3_mk_false(c);\n");
+                                    }
+                                }
+                            }
+                        }
+                        for (pos, name) in &alias_names {
+                            if o.args.len() > *pos {
+                                let an = &oe_arg_names[oi][*pos];
+                                oe_code.push_str(&format!(
+                                    "        m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, {an}, {name}) }});\n"
+                                ));
+                            } else {
+                                oe_code.push_str("        m = Z3_mk_false(c);\n");
+                            }
+                        }
+                        oe_code.push_str(
+                            "        val = Z3_mk_or(c, 2, (Z3_ast[]){ val, m });\n    }\n",
+                        );
+                    }
+                    if any_oe {
+                        code.push_str(&oe_code);
+                    }
+                }
+                code.push_str(&format!("    Z3_ast e{} = val;\n}}", r.n));
+                r.push(format!("{code}"))
+            }
+        }
         // next: the body holds one step later - WEAK at trace death (D1 fix):
         // if the path died at step+1 (an unhandled input froze the config), the
         // obligation is vacuously satisfied (alive[step+1] false -> true). The
@@ -2080,35 +2934,88 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
         }
         // FULL-class expansions (quantifier-free, horizon-truncated). The step
         // expression `step` is the anchor; loop variables are unique per node.
-        Sf::BoundedEventually { bound, inner } => {
-            let acc = r.push(format!("Z3_ast e{} = Z3_mk_false(c);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
+        // Task 8B.5: loop variables are the conversion-assigned names (the
+        // body's trigger-step alias expressions reference them).
+        Sf::BoundedEventually {
+            bound,
+            inner,
+            loop_var,
+            anchored,
+        } => {
+            if !anchored {
+                // Top-level synthetic wrapper: plain horizon-clipped OR (the
+                // check site applies the deadline gate + pending guard itself -
+                // task 3A D2; byte-identical to pre-8B.6 generated code).
+                let acc = r.push(format!("Z3_ast e{} = Z3_mk_false(c);", r.n));
+                let jv = loop_var.clone();
+                let body_step = if step == "i" {
+                    format!("i + {jv}")
+                } else {
+                    format!("({step}) + {jv}")
+                };
+                r.push(format!(
+                    "for (unsigned {jv} = 0; {jv} < {bound} && ({step}) + {jv} < k; {jv}++) {{"
+                ));
+                let b = render_sf_c(inner, spec, &body_step, r);
+                r.push(format!("{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, {b}}});"));
+                r.push("}".into());
+                return acc;
+            }
+            // Task 8B.6 anchored obligation: bound 0 checks the body at the
+            // trigger sample itself; a window exceeding the horizon is PENDING
+            // (no violation claim); otherwise weak at trace death (the
+            // deadline-alive disjunct; alive is monotone-decreasing, so one
+            // gate suffices).
+            if *bound == 0 {
+                let b = render_sf_c(inner, spec, step, r);
+                return r.push(format!("Z3_ast e{} = {b};", r.n));
+            }
+            let acc = r.push(format!("Z3_ast e{};", r.n));
+            r.push(format!("if (({step}) + {bound} - 1 >= k) {{"));
+            r.push(format!(
+                "{acc} = Z3_mk_true(c); // pending within the bound (window exceeds horizon)"
+            ));
+            r.push("} else {".into());
+            r.push(format!("{acc} = Z3_mk_false(c);"));
+            let jv = loop_var.clone();
+            r.push(format!(
+                "for (unsigned {jv} = 0; {jv} < {bound}; {jv}++) {{"
+            ));
             let body_step = if step == "i" {
                 format!("i + {jv}")
             } else {
                 format!("({step}) + {jv}")
             };
-            r.push(format!(
-                "for (unsigned {jv} = 0; {jv} < {bound} && ({step}) + {jv} < k; {jv}++) {{"
-            ));
             let b = render_sf_c(inner, spec, &body_step, r);
             r.push(format!("{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, {b}}});"));
             r.push("}".into());
+            r.push(format!(
+                "{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, Z3_mk_not(c, alive[({step}) + {bound} - 1])}});"
+            ));
+            r.push("}".into());
             acc
         }
-        Sf::BoundedAlways { bound, inner } => {
+        Sf::BoundedAlways {
+            bound,
+            inner,
+            loop_var,
+        } => {
             let acc = r.push(format!("Z3_ast e{} = Z3_mk_true(c);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
+            let jv = loop_var.clone();
             let body_step = if step == "i" {
                 format!("i + {jv}")
             } else {
                 format!("({step}) + {jv}")
             };
-            r.push(format!(
-                "for (unsigned {jv} = 0; {jv} < {bound} && ({step}) + {jv} < k; {jv}++) {{"
-            ));
+            // An unbounded always carries bound = usize::MAX, which does not
+            // fit a C `unsigned` literal (gcc -Wall warns) - the horizon clip
+            // is then the only effective bound.
+            let cond = if *bound == usize::MAX {
+                format!("({step}) + {jv} < k")
+            } else {
+                format!("{jv} < {bound} && ({step}) + {jv} < k")
+            };
+            r.push(format!("for (unsigned {jv} = 0; {cond}; {jv}++) {{"));
             let b = render_sf_c(inner, spec, &body_step, r);
             r.push(format!(
                 "{acc} = Z3_mk_and(c, 2, (Z3_ast[]){{{acc}, {b}}});"
@@ -2116,22 +3023,29 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
             r.push("}".into());
             acc
         }
-        Sf::Eventually(inner) => {
+        Sf::Eventually { inner, loop_var } => {
             let acc = r.push(format!("Z3_ast e{} = Z3_mk_false(c);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
+            let jv = loop_var.clone();
             r.push(format!("for (unsigned {jv} = {step}; {jv} < k; {jv}++) {{"));
             let b = render_sf_c(inner, spec, &jv, r);
             r.push(format!("{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, {b}}});"));
             r.push("}".into());
             acc
         }
-        Sf::Until { left, right } => {
+        // Task 8B.5: each operand is a separately-converted tree with its OWN
+        // absolute loop variable; the left operand renders twice (prefix +
+        // forever trees).
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            right_var,
+            left_prefix_var,
+            left_forever_var,
+        } => {
             let rh = r.push(format!("Z3_ast e{} = Z3_mk_false(c);", r.n));
-            let jv = format!("j{}", r.n);
-            r.n += 1;
-            let iv = format!("i{}", r.n);
-            r.n += 1;
+            let jv = right_var.clone();
+            let iv = left_prefix_var.clone();
             r.push(format!("for (unsigned {jv} = {step}; {jv} < k; {jv}++) {{"));
             let pf = r.push(format!("Z3_ast e{} = Z3_mk_true(c);", r.n));
             r.push(format!(
@@ -2147,12 +3061,11 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
             ));
             r.push("}".into());
             let lf = r.push(format!("Z3_ast e{} = Z3_mk_true(c);", r.n));
-            let iv2 = format!("i{}", r.n);
-            r.n += 1;
+            let iv2 = left_forever_var.clone();
             r.push(format!(
                 "for (unsigned {iv2} = {step}; {iv2} < k; {iv2}++) {{"
             ));
-            let lb2 = render_sf_c(left, spec, &iv2, r);
+            let lb2 = render_sf_c(left_forever, spec, &iv2, r);
             r.push(format!(
                 "{lf} = Z3_mk_and(c, 2, (Z3_ast[]){{{lf}, {lb2}}});"
             ));
@@ -2311,6 +3224,37 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             fbools.join(", ")
         }
     ));
+    // Task 8B.6: enum-field variant counts (0 for non-enum fields AND for
+    // power-of-two enums - no phantom values exist there, and the literal N
+    // would not fit in the field width) - the runtime constrains every listed
+    // enum field to its variant domain at every step (phantom-value exclusion;
+    // exact mode enumerates only real variants).
+    let fenums: Vec<String> = spec
+        .classes
+        .iter()
+        .flat_map(|c| {
+            c.fields.iter().map(|(_, w, _, ev)| {
+                if !ev.is_empty() && (ev.len() as u64) < (1u64 << *w) {
+                    ev.len().to_string()
+                } else {
+                    "0".to_string()
+                }
+            })
+        })
+        .collect();
+    s.push_str(&format!(
+        "static const unsigned FIELD_ENUM_N[{}] = {{{}}};\n",
+        if fenums.is_empty() { 1 } else { fenums.len() },
+        if fenums.is_empty() {
+            "0u".to_string()
+        } else {
+            fenums
+                .iter()
+                .map(|n| format!("{n}u"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ));
     // Enum-field witness display (task 3D): same pattern as the vars.
     let mut fen: Vec<String> = Vec::new();
     let mut foff: Vec<String> = Vec::new();
@@ -2420,6 +3364,16 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    // Task 8B.6: one-shot top-level implications with a temporal consequent
+    // (the trigger is checked at sample 0 only - SEMANTICS 5.5).
+    s.push_str(&format!(
+        "/* One-shot anchor range (task 8B.6): the trigger is checked at sample 0 only (SEMANTICS 5.5). */\nstatic const unsigned char PROP_ONESHOT[] = {{{}}};\n",
+        spec.properties
+            .iter()
+            .map(|p| p.one_shot.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
     s.push_str(&format!(
         "/* bounded_eventually[N] horizon N (0 = not a bounded_eventually). */\nstatic const unsigned int PROP_BE_BOUND[] = {{{}}};\n",
         spec.properties
@@ -2432,9 +3386,10 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             .join(", ")
     ));
     s.push_str(&format!(
-        "#define N_INPUT_ATOMS {}u\n#define N_OUTPUT_ATOMS {}u\n",
+        "#define N_INPUT_ATOMS {}u\n#define N_OUTPUT_ATOMS {}u\n#define N_CAPTURE_ATOMS {}u\n",
         spec.input_atoms.len(),
-        spec.output_atoms.len()
+        spec.output_atoms.len(),
+        spec.capture_atoms.len()
     ));
 
     s.push_str("\nstatic Z3_ast z3_num(Z3_context c, unsigned w, uint64_t v) {\n");
@@ -2490,14 +3445,20 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
     // properties get a dummy body here (never called - the engine routes them
     // to expand_p{p}, emitted below).
     for (p, prop) in spec.properties.iter().enumerate() {
-        let routed = prop.full
-            || matches!(
-                prop.kind,
-                crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
-            );
+        // Only TOP-LEVEL bounded_eventually/until (kinds 2/3) route to
+        // expand_p - their check IS the one-shot expansion from sample 0.
+        // FULL-class always/eventually properties (kinds 0/1) are checked
+        // per-anchor by the engine through expr_p: the nested temporal nodes
+        // render their horizon-truncated loops inline in the body. Routing
+        // them here would give them a dummy body and vacuous PASSes.
+        let routed = matches!(
+            prop.kind,
+            crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
+                | crate::mc::smt_plan::SmtPropKind::Until
+        );
         if routed {
             s.push_str(&format!(
-                "static Z3_ast expr_p{p}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *alive, const Z3_ast *ii, const Z3_ast *oh) {{\n    (void)c; (void)i; (void)k; (void)s; (void)v; (void)fld; (void)alive; (void)ii; (void)oh;\n    return Z3_mk_true(c);\n}}\n\n"
+                "static Z3_ast expr_p{p}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *alive, const Z3_ast *ii, const Z3_ast *oh, const Z3_ast *caps, const Z3_ast *fires, const Z3_ast *oe) {{\n    (void)c; (void)i; (void)k; (void)s; (void)v; (void)fld; (void)alive; (void)ii; (void)oh; (void)caps; (void)fires; (void)oe;\n    return Z3_mk_true(c);\n}}\n\n"
             ));
             continue;
         }
@@ -2517,20 +3478,47 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
         };
         // The alive parameter is named (no void-cast) only when the body has a
         // next node (the D1 gate references it).
-        let alive_name = if sf_uses_next(&prop.formula) {
+        let alive_name = if sf_uses_alive(&prop.formula) {
             "alive"
         } else {
             "_alive"
         };
+        // Task 8B.5: capture / inline-evaluation storage parameters.
+        let caps_name = if sf_uses_captures(&prop.formula) {
+            "caps"
+        } else {
+            "_caps"
+        };
+        let fires_name = if sf_uses_cross(&prop.formula) {
+            "fires"
+        } else {
+            "_fires"
+        };
+        let oe_name = if sf_uses_cross(&prop.formula) && spec.on_error.is_some() {
+            "oe"
+        } else {
+            "_oe"
+        };
         let voids = format!(
-            "(void)s; (void)v; (void)fld; (void)k;{}{}{}",
+            "(void)s; (void)v; (void)fld; (void)k;{}{}{}{}{}{}",
             if ii_name == "_ii" { " (void)_ii;" } else { "" },
             if oh_name == "_oh" { " (void)_oh;" } else { "" },
             if alive_name == "_alive" {
                 " (void)_alive;"
             } else {
                 ""
-            }
+            },
+            if caps_name == "_caps" {
+                " (void)_caps;"
+            } else {
+                ""
+            },
+            if fires_name == "_fires" {
+                " (void)_fires;"
+            } else {
+                ""
+            },
+            if oe_name == "_oe" { " (void)_oe;" } else { "" }
         );
         let void_i = if sf_uses_step(&prop.formula) {
             String::new()
@@ -2538,7 +3526,7 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             "\n    (void)i;".to_string()
         };
         s.push_str(&format!(
-            "static Z3_ast expr_p{p}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *{alive_name}, const Z3_ast *{ii_name}, const Z3_ast *{oh_name}) {{\n    {voids}{void_i}\n    {lines}\n    return e{n};\n}}\n\n",
+            "static Z3_ast expr_p{p}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *{alive_name}, const Z3_ast *{ii_name}, const Z3_ast *{oh_name}, const Z3_ast *{caps_name}, const Z3_ast *{fires_name}, const Z3_ast *{oe_name}) {{\n    {voids}{void_i}\n    {lines}\n    return e{n};\n}}\n\n",
             lines = r.lines.join("\n    "),
             n = r.n - 1
         ));
@@ -2549,18 +3537,34 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
     // stores only its body in `formula` (the operator lives in `kind`), so
     // wrap it in a synthetic node to get the clipped OR loop.
     for (p, prop) in spec.properties.iter().enumerate() {
-        let routed = prop.full
-            || matches!(
-                prop.kind,
-                crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
-            );
+        // Only TOP-LEVEL bounded_eventually/until (kinds 2/3) route to
+        // expand_p - their check IS the one-shot expansion from sample 0.
+        // FULL-class always/eventually properties (kinds 0/1) are checked
+        // per-anchor by the engine through expr_p: the nested temporal nodes
+        // render their horizon-truncated loops inline in the body. Routing
+        // them here would give them a dummy body and vacuous PASSes.
+        let routed = matches!(
+            prop.kind,
+            crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
+                | crate::mc::smt_plan::SmtPropKind::Until
+        );
         if !routed {
             continue;
         }
         let formula = match &prop.kind {
+            // Task 8B.5: the synthetic wrapper must bind EXACTLY the
+            // conversion-assigned loop variable (alias expressions reference it).
             crate::mc::smt_plan::SmtPropKind::BoundedEventually(n) => Sf::BoundedEventually {
                 bound: *n,
                 inner: Box::new(prop.formula.clone()),
+                loop_var: prop
+                    .top_loop_var
+                    .clone()
+                    .expect("top-level BE carries its loop var"),
+                // Task 8B.6: the check site applies the deadline gate + pending
+                // guard itself (task 3A D2) - keep the plain OR rendering so
+                // existing generated code stays byte-identical.
+                anchored: false,
             },
             _ => prop.formula.clone(),
         };
@@ -2577,20 +3581,47 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
         } else {
             "_oh"
         };
-        let alive_name = if sf_uses_next(&formula) {
+        let alive_name = if sf_uses_alive(&formula) {
             "alive"
         } else {
             "_alive"
         };
+        // Task 8B.5: capture / inline-evaluation storage parameters.
+        let caps_name = if sf_uses_captures(&formula) {
+            "caps"
+        } else {
+            "_caps"
+        };
+        let fires_name = if sf_uses_cross(&formula) {
+            "fires"
+        } else {
+            "_fires"
+        };
+        let oe_name = if sf_uses_cross(&formula) && spec.on_error.is_some() {
+            "oe"
+        } else {
+            "_oe"
+        };
         let voids = format!(
-            "(void)s; (void)v; (void)fld;{}{}{}",
+            "(void)s; (void)v; (void)fld;{}{}{}{}{}{}",
             if ii_name == "_ii" { " (void)_ii;" } else { "" },
             if oh_name == "_oh" { " (void)_oh;" } else { "" },
             if alive_name == "_alive" {
                 " (void)_alive;"
             } else {
                 ""
-            }
+            },
+            if caps_name == "_caps" {
+                " (void)_caps;"
+            } else {
+                ""
+            },
+            if fires_name == "_fires" {
+                " (void)_fires;"
+            } else {
+                ""
+            },
+            if oe_name == "_oe" { " (void)_oe;" } else { "" }
         );
         let void_i = if sf_uses_step(&formula) {
             String::new()
@@ -2598,7 +3629,7 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             "\n    (void)i;".to_string()
         };
         s.push_str(&format!(
-            "static Z3_ast expand_p{p}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *{alive_name}, const Z3_ast *{ii_name}, const Z3_ast *{oh_name}) {{\n    {voids}{void_i}\n    {lines}\n    return {fin};\n}}\n\n",
+            "static Z3_ast expand_p{p}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *{alive_name}, const Z3_ast *{ii_name}, const Z3_ast *{oh_name}, const Z3_ast *{caps_name}, const Z3_ast *{fires_name}, const Z3_ast *{oe_name}) {{\n    {voids}{void_i}\n    {lines}\n    return {fin};\n}}\n\n",
             lines = r.lines.join("\n    ")
         ));
     }
@@ -2738,24 +3769,37 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             "/* NULL = any variant of the group. */\nstatic const char *EMIT_PAIR_VARIANT[] = {{{}}};\n",
             variants.join(", ")
         ));
-        let mut argw_rows: Vec<String> = Vec::new();
-        for (pi, tr) in spec.transitions.iter().enumerate() {
-            for o in &tr.emits {
-                s.push_str(&format!(
-                    "static const unsigned int EMIT_ARGW_{pi}[] = {{{}}};\n",
-                    o.args
-                        .iter()
-                        .map(|a| format!("{}u", se_type(a, spec).width()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-                argw_rows.push(format!("EMIT_ARGW_{pi}"));
+        // Task 8B.5: the width tables are referenced only by literal-
+        // constraint checks - emit them only when some constraint exists
+        // (warning-free generated C).
+        let argw_used = spec
+            .output_atoms
+            .iter()
+            .any(|(_, _, c)| c.iter().any(|c| matches!(c, SmtOutConstraint::Lit { .. })))
+            || spec
+                .capture_atoms
+                .iter()
+                .any(|d| !d.lit_constraints.is_empty());
+        if argw_used {
+            let mut argw_rows: Vec<String> = Vec::new();
+            for (pi, tr) in spec.transitions.iter().enumerate() {
+                for o in &tr.emits {
+                    s.push_str(&format!(
+                        "static const unsigned int EMIT_ARGW_{pi}[] = {{{}}};\n",
+                        o.args
+                            .iter()
+                            .map(|a| format!("{}u", se_type(a, spec).width()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    argw_rows.push(format!("EMIT_ARGW_{pi}"));
+                }
             }
+            s.push_str(&format!(
+                "static const unsigned int *EMIT_ARGW[] = {{{}}};\n",
+                argw_rows.join(", ")
+            ));
         }
-        s.push_str(&format!(
-            "static const unsigned int *EMIT_ARGW[] = {{{}}};\n",
-            argw_rows.join(", ")
-        ));
         let mut fn_names: Vec<String> = Vec::new();
         for (pi, tr) in spec.transitions.iter().enumerate() {
             for (oi, o) in tr.emits.iter().enumerate() {
@@ -2795,6 +3839,237 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             "static void (*EMIT_ARGS_FNS[N_EMIT_PAIRS])(Z3_context, unsigned, const Z3_ast *, const Z3_ast *, Z3_ast *) = {{{}}};\n",
             fn_names.join(", ")
         ));
+        // Task 8B.5: named-constant argument variants - inline cross-step
+        // evaluation reads emit arguments at the PRODUCING step (pi_), which is
+        // not the function's base step, so the leaves must be fresh named
+        // constants (hash-consed to the engine's step variables). Emitted only
+        // when some formula actually needs inline evaluation.
+        let any_cross = spec
+            .properties
+            .iter()
+            .map(|p| &p.formula)
+            .chain(spec.assumptions.iter().map(|a| &a.formula))
+            .any(sf_uses_cross);
+        if any_cross {
+            let mut named_names: Vec<String> = Vec::new();
+            for (pi, tr) in spec.transitions.iter().enumerate() {
+                for (oi, o) in tr.emits.iter().enumerate() {
+                    if o.args.is_empty() {
+                        s.push_str(
+                            "static void emit_args_named_dummy(Z3_context c, unsigned st, Z3_ast *out) {\n    (void)c; (void)st; (void)out;\n}\n\n",
+                        );
+                        named_names.push("emit_args_named_dummy".to_string());
+                        continue;
+                    }
+                    let mut body = String::new();
+                    for (ai, arg) in o.args.iter().enumerate() {
+                        let mut r = CRender::new();
+                        render_se_c(
+                            arg,
+                            spec,
+                            Some(se_type(arg, spec).width()),
+                            Some(tr.classes[0]),
+                            true,
+                            "st",
+                            &mut r,
+                        );
+                        body.push_str(&format!(
+                            "    {{\n{}        out[{ai}] = e{};\n    }}\n",
+                            r.lines.join("\n        "),
+                            r.n - 1
+                        ));
+                    }
+                    s.push_str(&format!(
+                        "static void emit_args_named_{pi}_{oi}(Z3_context c, unsigned st, Z3_ast *out) {{\n{body}}}"
+                    ));
+                    named_names.push(format!("emit_args_named_{pi}_{oi}"));
+                }
+            }
+            s.push_str(&format!(
+                "\nstatic void (*EMIT_ARGS_NAMED_FNS[N_EMIT_PAIRS])(Z3_context, unsigned, Z3_ast *) = {{{}}};\n",
+                named_names.join(", ")
+            ));
+            if let Some(oe) = &spec.on_error {
+                let mut oe_named_names: Vec<String> = Vec::new();
+                for (oi, o) in oe.emits.iter().enumerate() {
+                    if o.args.is_empty() {
+                        s.push_str(
+                            "static void oe_emit_args_named_dummy(Z3_context c, unsigned st, Z3_ast *out) {\n    (void)c; (void)st; (void)out;\n}\n\n",
+                        );
+                        oe_named_names.push("oe_emit_args_named_dummy".to_string());
+                        continue;
+                    }
+                    let mut body = String::new();
+                    for (ai, arg) in o.args.iter().enumerate() {
+                        let mut r = CRender::new();
+                        render_se_c(
+                            arg,
+                            spec,
+                            Some(se_type(arg, spec).width()),
+                            None,
+                            true,
+                            "st",
+                            &mut r,
+                        );
+                        body.push_str(&format!(
+                            "    {{\n{}        out[{ai}] = e{};\n    }}\n",
+                            r.lines.join("\n        "),
+                            r.n - 1
+                        ));
+                    }
+                    s.push_str(&format!(
+                        "static void oe_emit_args_named_{oi}(Z3_context c, unsigned st, Z3_ast *out) {{\n{body}}}"
+                    ));
+                    oe_named_names.push(format!("oe_emit_args_named_{oi}"));
+                }
+                s.push_str(&format!(
+                    "\nstatic void (*OE_EMIT_ARGS_NAMED_FNS[N_OE_EMITS])(Z3_context, unsigned, Z3_ast *) = {{{}}};\n",
+                    oe_named_names.join(", ")
+                ));
+            }
+        }
+        // Task 8B.5: capture definitions + per-step capture storage builder
+        // (C mirror of the Rust build_capture_atom - ite chain in REVERSE
+        // firing+emission order so the FIRST match wins).
+        if !spec.capture_atoms.is_empty() {
+            s.push_str(&format!(
+                "#define N_CAPTURE_ATOMS {}u\n",
+                spec.capture_atoms.len()
+            ));
+            s.push_str(&format!(
+                "static const unsigned int CAP_WIDTHS[] = {{{}}};\n",
+                spec.capture_atoms
+                    .iter()
+                    .map(|d| format!("{}u", d.width))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            s.push_str(&format!(
+                "static const char *CAP_GROUP[] = {};\n",
+                c_str_list(
+                    &spec
+                        .capture_atoms
+                        .iter()
+                        .map(|d| d.group.clone())
+                        .collect::<Vec<_>>()
+                )
+            ));
+            let cap_variants: Vec<String> = spec
+                .capture_atoms
+                .iter()
+                .map(|d| match &d.variant {
+                    Some(v) => format!("{v:?}"),
+                    None => "0".to_string(),
+                })
+                .collect();
+            s.push_str(&format!(
+                "/* NULL = any variant of the group. */\nstatic const char *CAP_VARIANT[] = {{{}}};\n",
+                cap_variants.join(", ")
+            ));
+            s.push_str(&format!(
+                "static const unsigned int CAP_POS[] = {{{}}};\n",
+                spec.capture_atoms
+                    .iter()
+                    .map(|d| format!("{}u", d.pos))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            // Task 8B.5: empty constraint arrays would warn (-Wunused-const-
+            // variable) - the builder's loops are unrolled at emission, so an
+            // empty list simply emits no lines and needs no table.
+            for (d, cap) in spec.capture_atoms.iter().enumerate() {
+                if !cap.lit_constraints.is_empty() {
+                    s.push_str(&format!(
+                        "static const unsigned int CAP_LIT_POS_{d}[] = {{{}}};\nstatic const unsigned long long CAP_LIT_VAL_{d}[] = {{{}}};\n",
+                        cap.lit_constraints.iter().map(|(p, _, _)| format!("{p}u")).collect::<Vec<_>>().join(", "),
+                        cap.lit_constraints.iter().map(|(_, v, _)| format!("{v}ull")).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                if !cap.bind_constraints.is_empty() {
+                    s.push_str(&format!(
+                        "static const unsigned int CAP_BIND_POS_{d}[] = {{{}}};\nstatic const unsigned int CAP_BIND_G_{d}[] = {{{}}};\n",
+                        cap.bind_constraints.iter().map(|(p, _)| format!("{p}u")).collect::<Vec<_>>().join(", "),
+                        cap.bind_constraints.iter().map(|(_, g)| format!("{g}u")).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+            // The builder dispatches on d with if/else-if (same as build_output_atom).
+            s.push_str("static Z3_ast build_capture_atom(Z3_context c, unsigned d, unsigned i, const Z3_ast *v, const Z3_ast *fires, const Z3_ast *fld, Z3_ast on_error_fire) {\n");
+            for (d, cap) in spec.capture_atoms.iter().enumerate() {
+                s.push_str(&format!(
+                    "    {} (d == {d}) {{\n",
+                    if d == 0 { "if" } else { "} else if" }
+                ));
+                s.push_str(&format!(
+                    "        Z3_ast val = z3_num(c, CAP_WIDTHS[{d}], 0ull);\n"
+                ));
+                s.push_str("        for (unsigned t = N_TRANS; t-- > 0;) {\n");
+                s.push_str("            for (unsigned pi = N_EMIT_PAIRS; pi-- > 0;) {\n");
+                s.push_str("                if (EMIT_PAIR_T[pi] != t) continue;\n");
+                s.push_str(&format!("                if (strcmp(EMIT_PAIR_GROUP[pi], CAP_GROUP[{d}]) != 0) continue;\n"));
+                match &cap.variant {
+                    Some(_) => s.push_str(
+                        "                if (strcmp(EMIT_PAIR_VARIANT[pi], CAP_VARIANT[d]) != 0) continue;\n",
+                    ),
+                    None => {}
+                }
+                let max_args = spec
+                    .transitions
+                    .iter()
+                    .flat_map(|t| t.emits.iter())
+                    .map(|o| o.args.len())
+                    .max()
+                    .unwrap_or(0);
+                s.push_str(&format!("                Z3_ast args[{max_args}];\n"));
+                s.push_str("                EMIT_ARGS_FNS[pi](c, i, v, fld, args);\n");
+                s.push_str("                Z3_ast m = fires[t];\n");
+                for (pos, v) in cap.lit_constraints.iter().map(|(p, v, _)| (*p, *v)) {
+                    s.push_str(&format!(
+                        "                m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], z3_num(c, EMIT_ARGW[pi][{pos}], {v}ull)) }});\n"
+                    ));
+                }
+                for (pos, g_est) in &cap.bind_constraints {
+                    s.push_str(&format!(
+                        "                m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], fld[{g_est}]) }});\n"
+                    ));
+                }
+                s.push_str(&format!(
+                    "                val = Z3_mk_ite(c, m, args[CAP_POS[{d}]], val);\n"
+                ));
+                s.push_str("            }\n        }\n");
+                if spec.on_error.is_some() {
+                    s.push_str("        for (unsigned oi = N_OE_EMITS; oi-- > 0;) {\n");
+                    s.push_str(&format!("            if (strcmp(OE_EMIT_GROUP[oi], CAP_GROUP[{d}]) != 0) continue;\n"));
+                    match &cap.variant {
+                        Some(_) => s.push_str(
+                            "            if (strcmp(OE_EMIT_VARIANT[oi], CAP_VARIANT[d]) != 0) continue;\n",
+                        ),
+                        None => {}
+                    }
+                    s.push_str(&format!("            Z3_ast args[{max_args}];\n"));
+                    s.push_str("            OE_EMIT_ARGS_FNS[oi](c, i, v, fld, args);\n");
+                    s.push_str("            Z3_ast m = on_error_fire;\n");
+                    for (pos, v) in cap.lit_constraints.iter().map(|(p, v, _)| (*p, *v)) {
+                        s.push_str(&format!(
+                            "            m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], z3_num(c, OE_EMIT_ARGW[oi][{pos}], {v}ull)) }});\n"
+                        ));
+                    }
+                    for (pos, g_est) in &cap.bind_constraints {
+                        s.push_str(&format!(
+                            "            m = Z3_mk_and(c, 2, (Z3_ast[]){{ m, Z3_mk_eq(c, args[{pos}], fld[{g_est}]) }});\n"
+                        ));
+                    }
+                    s.push_str(&format!(
+                        "            val = Z3_mk_ite(c, m, args[CAP_POS[{d}]], val);\n"
+                    ));
+                    s.push_str("        }\n");
+                } else {
+                    s.push_str("        (void)on_error_fire;\n");
+                }
+                s.push_str("        return val;\n");
+            }
+            s.push_str("    } else {\n        (void)c; (void)d; (void)i; (void)v; (void)fires; (void)fld; (void)on_error_fire;\n        return z3_num(c, 1, 0ull);\n    }\n}\n\n");
+        }
         let max_args = spec
             .transitions
             .iter()
@@ -2926,7 +4201,7 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
         .map(|p| format!("expr_p{p}"))
         .collect();
     s.push_str(&format!(
-        "static Z3_ast (*PROP_FNS[N_PROPS])(Z3_context, unsigned, unsigned, Z3_ast, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *) = {{{}}};\n",
+        "static Z3_ast (*PROP_FNS[N_PROPS])(Z3_context, unsigned, unsigned, Z3_ast, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *) = {{{}}};\n",
         props.join(", ")
     ));
     // Expansion table: routed properties (FULL class + top-level
@@ -2937,12 +4212,13 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
         .iter()
         .enumerate()
         .map(|(p, prop)| {
-            if prop.full
-                || matches!(
-                    prop.kind,
-                    crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
-                )
-            {
+            // Mirrors the emission routing: only top-level BE/until (kinds
+            // 2/3) have an expand_p{p}; everything else is a never-called dummy.
+            if matches!(
+                prop.kind,
+                crate::mc::smt_plan::SmtPropKind::BoundedEventually(_)
+                    | crate::mc::smt_plan::SmtPropKind::Until
+            ) {
                 format!("expand_p{p}")
             } else {
                 "expand_dummy".to_string()
@@ -2951,10 +4227,10 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
         .collect();
     // The dummy is emitted only when some slot needs it (warning-free code).
     if expands.iter().any(|e| e == "expand_dummy") {
-        s.push_str("static Z3_ast expand_dummy(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *alive, const Z3_ast *ii, const Z3_ast *oh) {\n    (void)c; (void)i; (void)k; (void)s; (void)v; (void)fld; (void)alive; (void)ii; (void)oh;\n    return Z3_mk_true(c);\n}\n\n");
+        s.push_str("static Z3_ast expand_dummy(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *alive, const Z3_ast *ii, const Z3_ast *oh, const Z3_ast *caps, const Z3_ast *fires, const Z3_ast *oe) {\n    (void)c; (void)i; (void)k; (void)s; (void)v; (void)fld; (void)alive; (void)ii; (void)oh; (void)caps; (void)fires; (void)oe;\n    return Z3_mk_true(c);\n}\n\n");
     }
     s.push_str(&format!(
-        "static Z3_ast (*EXPAND_FNS[N_PROPS])(Z3_context, unsigned, unsigned, Z3_ast, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *) = {{{}}};\n",
+        "static Z3_ast (*EXPAND_FNS[N_PROPS])(Z3_context, unsigned, unsigned, Z3_ast, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *) = {{{}}};\n",
         expands.join(", ")
     ));
 
@@ -3196,13 +4472,29 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             } else {
                 "_oh"
             };
-            let alive_name = if sf_uses_next(&ass.formula) {
+            let alive_name = if sf_uses_alive(&ass.formula) {
                 "alive"
             } else {
                 "_alive"
             };
+            // Task 8B.5: capture / inline-evaluation storage parameters.
+            let caps_name = if sf_uses_captures(&ass.formula) {
+                "caps"
+            } else {
+                "_caps"
+            };
+            let fires_name = if sf_uses_cross(&ass.formula) {
+                "fires"
+            } else {
+                "_fires"
+            };
+            let oe_name = if sf_uses_cross(&ass.formula) && spec.on_error.is_some() {
+                "oe"
+            } else {
+                "_oe"
+            };
             let voids = format!(
-                "(void)s; (void)v; (void)fld;{}{}{}",
+                "(void)s; (void)v; (void)fld;{}{}{}{}{}{}",
                 if sf_uses_horizon(&ass.formula) {
                     String::new()
                 } else {
@@ -3210,6 +4502,17 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
                 },
                 if ii_name == "_ii" { " (void)_ii;" } else { "" },
                 if oh_name == "_oh" { " (void)_oh;" } else { "" },
+                if caps_name == "_caps" {
+                    " (void)_caps;"
+                } else {
+                    ""
+                },
+                if fires_name == "_fires" {
+                    " (void)_fires;"
+                } else {
+                    ""
+                },
+                if oe_name == "_oe" { " (void)_oe;" } else { "" },
             );
             let void_alive = if alive_name == "_alive" {
                 " (void)_alive;"
@@ -3222,12 +4525,12 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
                 "\n    (void)i;".to_string()
             };
             s.push_str(&format!(
-                "static Z3_ast assume_f{a}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *{alive_name}, const Z3_ast *{ii_name}, const Z3_ast *{oh_name}) {{\n    {voids}{void_alive}{void_i}\n    {}\n    return {fin};\n}}\n\n",
+                "static Z3_ast assume_f{a}(Z3_context c, unsigned i, unsigned k, Z3_ast s, const Z3_ast *v, const Z3_ast *fld, const Z3_ast *{alive_name}, const Z3_ast *{ii_name}, const Z3_ast *{oh_name}, const Z3_ast *{caps_name}, const Z3_ast *{fires_name}, const Z3_ast *{oe_name}) {{\n    {voids}{void_alive}{void_i}\n    {}\n    return {fin};\n}}\n\n",
                 r.lines.join("\n    ")
             ));
         }
         s.push_str(&format!(
-            "static Z3_ast (*ASSUME_FNS[N_ASSUME])(Z3_context, unsigned, unsigned, Z3_ast, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *) = {{{}}};\n",
+            "static Z3_ast (*ASSUME_FNS[N_ASSUME])(Z3_context, unsigned, unsigned, Z3_ast, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *, const Z3_ast *) = {{{}}};\n",
             (0..spec.assumptions.len()).map(|a| format!("assume_f{a}")).collect::<Vec<_>>().join(", ")
         ));
     }
@@ -3436,6 +4739,8 @@ mod tests {
                     bound: None,
                     full: false,
                     next_depth: 0,
+                    top_loop_var: None,
+                    one_shot: false,
                     formula: Sf::Se(Se::Bin(
                         Sb::Lt,
                         Box::new(Se::Var(0)),
@@ -3452,6 +4757,8 @@ mod tests {
                     bound: None,
                     full: false,
                     next_depth: 0,
+                    top_loop_var: None,
+                    one_shot: false,
                     formula: Sf::Se(Se::Bin(
                         Sb::Ge,
                         Box::new(Se::Var(2)),
@@ -3464,6 +4771,7 @@ mod tests {
             ],
             input_atoms: Vec::new(),
             output_atoms: Vec::new(),
+            capture_atoms: Vec::new(),
             assumptions: Vec::new(),
             assumption_sample0_violated: Vec::new(),
             on_error: None,

@@ -70,8 +70,8 @@ flowchart LR
 | Atom | True at sample s iff |
 |---|---|
 | `<boolean expression>` | the expression is true on s's post-step values (`state`, variables) |
-| `input_is(EventPattern)` | the input consumed at s matches the pattern (false at s=0). Same pattern forms as transition patterns, but a named field BINDS its payload value into the formula body's scope - evaluation-order dominance: a use is legal only where every left-to-right path reaching it has already matched the binding atom; `_` binds nothing |
-| `output_has(OutputPattern)` | AT LEAST ONE output emitted at s matches (false at s=0). A named field CONSTRAINS an already-bound name (type identity by name); a not-yet-bound name is an error (capture arrives with cross-sample binding, Phase 18 task 8B) |
+| `input_is(EventPattern)` | the input consumed at s matches the pattern (false at s=0). Same pattern forms as transition patterns, but a named field BINDS its payload value into the formula body's scope - evaluation-order dominance: a use is legal only where every left-to-right path reaching it has already matched the binding atom; `_` binds nothing. Since Phase 18 task 8B the capture is also referenceable at LATER samples inside temporal bodies the atom dominates (`next`, `always`, `bounded_eventually[N]`, ...) - the use refers to the trigger-time value, not the later sample's |
+| `output_has(OutputPattern)` | AT LEAST ONE output emitted at s matches (false at s=0). A named field CONSTRAINS an already-bound name (type identity by name); a not-yet-bound name CAPTURES the first matching output's field value in emission order (Phase 18 task 8B - naming a field never changes the atom's truth value) |
 
 ```rfs
 prop syn_ack : always (input_is(Recv(Syn)) -> output_has(Send(SynAck))) ;
@@ -867,6 +867,17 @@ in-window arm captures it before re-arming. The property then reads the witness
 at the post-step sample: a Feed whose captured countdown was above 5 must have
 landed in WindowViolation.
 
+**Status after Phase 18 task 8B (cross-sample binding):** this witness idiom is
+NOT superseded by formula binding - it captures a VARIABLE's pre-step value
+(`remaining` before the re-arm overwrites it), and formula binding captures
+PAYLOAD fields only, never variables. What task 8B DID retire is the CROSS-SAMPLE
+witness workaround: ordering invariants that correlate one sample's payload with
+a later sample's ("an Evt(x,y) must be followed by an Evt2(y,x)") are now native
+bound formulas - see [58_formula_cross_sample_correlation.rfs](../../examples/valid/58_formula_cross_sample_correlation.rfs).
+The pre-step-variable class (this example, plus the C1/C5 catalogue entries in
+`INEXPRESSIBLE.md`) still needs a witness variable; a `prev(expr)` past operator
+is the recorded extension proposal that would retire it.
+
 **HOLD case, branch 1** (illustrative - a too-early feed faults):
 
 ```text
@@ -1120,8 +1131,11 @@ ONE grammar serves both surfaces - `group_pattern` -> `pattern_field_list` ->
 `pattern_field` - and the matchers agree field-for-field. This section is the
 complete reference: every pattern class, what it MATCHES, and - the part a user
 cannot infer from the syntax alone - what a NAMED field does on each surface:
-binds a usable variable (transition), captures same-sample (formula `input_is`),
-or constrains an already-bound name (formula `output_has`).
+binds a usable variable (transition), captures the payload value (formula
+`input_is` - same-sample under evaluation-order dominance, and at later samples
+inside temporal bodies the atom dominates since Phase 18 task 8B), or constrains
+an already-bound name / captures the first matching output's value (formula
+`output_has`).
 
 **The post-4B validation rule first:** since Phase 18 task 4B, a formula pattern
 is validated EXACTLY like an `on`-pattern - unknown group or variant, wrong
@@ -1137,7 +1151,7 @@ between the surfaces is ONLY what a named field does - the table below.
 | Bare group `Group` | `input_is(Wake)` / `on Wake` (e.g. [03_timeout_retry.rfs](../../examples/valid/03_timeout_retry.rfs) `on Send`, `on Ack`, `on Tick`; hundreds of formula uses across the corpus) | Matches **every** variant of the group - no variant name, no fields: the group identity is the only constraint. This is THE payload-agnostic form and it works identically on both surfaces. If you want "any input of this event", this is the idiom - do NOT write `Group(_)` for it (see the last row). |
 | Unit variant `Group(V)` | `input_is(Recv(Syn))` / `on Recv(Syn)` ([04_tcp_handshake_like.rfs](../../examples/valid/04_tcp_handshake_like.rfs), [41_property_monitors.rfs](../../examples/valid/41_property_monitors.rfs)) | Matches only the unit variant named V - a specific payload-less variant. The matcher compares the variant name exactly. |
 | Struct, `_` wildcard fields `Group(V(_, ...))` | `input_is(E(V(_, _, 1, _)))` (test-suite form; transitions use the same field grammar) | Matches struct variant V with the `_` positions unconstrained - `_` means "any value here". Name the variant, wildcard the fields you do not care about: the constrained-any-value tier between a bare group and a fully-specified pattern. |
-| Struct, named binds `Group(V(x, y))` | transition: `on Temp(T(n))`, `on Wake(W(src))` (the dominant payload form); formula: `input_is(Job(J(n)))` ([51_lifted_syntax.rfs](../../examples/valid/51_lifted_syntax.rfs)), `input_is(M06(M(t)))` ([cnc_tool_change](../../crates/examples/cnc_tool_change/README.md)) | A bare identifier in field position. **Transition surface:** the name BINDS a usable variable - `on Temp(T(n))` makes `n` hold that field's value, referenceable in the guard (`where n > 30`), in `set` assignments, and in `emit` payloads. **Formula `input_is` surface (since task 5B):** the SAME name CAPTURES the field value into the formula body's scope - same-sample only, under evaluation-order dominance: a use is legal only at a position every left-to-right short-circuit path reaches after the binding atom has matched (`input_is(Job(J(n))) && n == 5` validates; `n == 5 && input_is(Job(J(n)))` and `input_is(Job(J(n))) || n == 5` do not). A temporal use of the capture is rejected with a diagnostic naming Phase 18 task 8B (the cross-sample half). Type identity by name: every use must have the bind-site field's type, or require the explicit `bit<N>(...)` cast. **Formula `output_has` surface:** a named field CONSTRAINS an already-bound name (the matching output's field must equal the captured value); a not-yet-bound name is a validation error naming task 8B - capture in `output_has` is not supported yet because a sample can emit a VECTOR of outputs and "which instance captures" needs a determinism rule. |
+| Struct, named binds `Group(V(x, y))` | transition: `on Temp(T(n))`, `on Wake(W(src))` (the dominant payload form); formula: `input_is(Job(J(n)))` ([51_lifted_syntax.rfs](../../examples/valid/51_lifted_syntax.rfs)), `input_is(M06(M(t)))` ([cnc_tool_change](../../crates/examples/cnc_tool_change/README.md)) | A bare identifier in field position. **Transition surface:** the name BINDS a usable variable - `on Temp(T(n))` makes `n` hold that field's value, referenceable in the guard (`where n > 30`), in `set` assignments, and in `emit` payloads. **Formula `input_is` surface (since task 5B, cross-sample since task 8B):** the SAME name CAPTURES the field value into the formula body's scope - under evaluation-order dominance: a use is legal only at a position every left-to-right short-circuit path reaches after the binding atom has matched (`input_is(Job(J(n))) && n == 5` validates; `n == 5 && input_is(Job(J(n)))` and `input_is(Job(J(n))) || n == 5` do not). Since task 8B the capture is ALSO referenceable at LATER samples inside temporal-operator bodies (`next`, `always`, `always[N]`, `bounded_eventually[N]`, `eventually`, `until`) that the establishing atom DOMINATES - outside-in flow: the use refers to the TRIGGER-TIME value (the payload at the sample where the atom matched), and a bind introduced INSIDE a temporal body never escapes it (inside-out barrier: `bounded_eventually[5](input_is(E(V(x))) && x == 5) -> x == 7` is rejected). Type identity by name applies across samples: every use must have the bind-site field's type, or require the explicit `bit<N>(...)` cast. **Formula `output_has` surface (capture since task 8B):** a named field CONSTRAINS an already-bound name (the matching output's field must equal the captured value); a not-yet-bound name CAPTURES the field value of the FIRST output in the sample's emission order that matches the pattern - the atom's truth condition is unchanged by the capture (`output_has(P(x))` holds exactly when `output_has(P(_))` does), and the captured value is referenceable at later samples under the same outside-in rule. |
 | Struct, integer / boolean literal constraints `Group(V(5))`, `Group(V(_, false))` | `input_is(E(V(1, _)))`, `input_is(Go(F(_, false)))` (test-suite forms) | Constrains a numeric or boolean field to an exact value. The V8a fit rule applies on BOTH surfaces since 4B: the literal must fit the field's bit width - `input_is(E(V(5)))` on a `bit<2>` field is rejected with `field 'a': literal 5 does not fit bit<2>`, exactly as the transition-side check says it. An integer literal cannot match a bool or enum field, and vice versa. |
 | Struct, `Enum::Variant` path constraints `Group(V(Color::Red))` | `output_has(Painted(P(Color::Red)))`, `input_is(Go(G(Color::Green)))` (test-suite forms) | A qualified `Type::Variant` path constrains an enum field to that variant WITHOUT binding it - the matcher compares the whole qualified value. Names the variant rather than its declaration-order index, which is what witness display prints too. |
 | Struct, named `name: <pattern>` fields `Group(V(x: 5))`, `Group(V(x: _))` | no corpus or test use found - documented for completeness | The grammar's `:` arm binds a name AND constrains it to `<pattern>` (which may itself be `_`, an int/bool literal, or an enum path) in one token. The only form that both names and constrains a field; in practice subsumed by a separate bind plus a literal constraint. |

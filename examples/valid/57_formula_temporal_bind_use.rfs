@@ -1,0 +1,12 @@
+# Cross-sample binding (Phase 18 task 8B): a name captured by an input_is atom
+# at sample i is referenceable inside temporal-operator bodies that the atom
+# dominates - here, the next body evaluated at sample i+1. The V1 co-evaluation
+# gate that rejected this shape (task 5B) is retired: outside-in uses are legal.
+module formula_temporal_bind_use {
+  enum State { A } initial A
+  event E(V(x: bit<8>))
+  transition A on E(V(x)) { next A; }
+  # Every request's payload must be 5 - checked at the NEXT sample against the
+  # value captured at this one (trigger-time snapshot, per-trigger).
+  prop five_only : always (input_is(E(V(x))) -> next (x == 5)) ;
+}

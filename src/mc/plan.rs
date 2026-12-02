@@ -26,7 +26,7 @@
 use std::collections::HashSet;
 
 use crate::codegen::fsm::{build_variants, representative_values, RepValue, VariantInfo};
-use crate::codegen::monitor::{compile_formula, MonNode, MonitorPlan};
+use crate::codegen::monitor::{compile_formula, MonNode, MonitorPlan, SignalAtom, SignalExpr};
 use crate::codegen::AssumptionSelection;
 use crate::lang::ir::*;
 
@@ -118,12 +118,23 @@ pub struct MonitorNodeState {
     pub remaining_bits: u32,
     /// 1 bit for the antecedent register (`DelayedCheck` only).
     pub antecedent_bits: u32,
+    /// 1 bit for the activation flag (`Persistent` only).
+    pub activated_bits: u32,
+    /// Task 8B: carried captures - (bind name, bit width of the provider
+    /// field's type). The captured values are part of the configuration
+    /// identity: two configurations that differ only in a capture evolve
+    /// differently (the body checks against the snapshot).
+    pub cap_fields: Vec<(String, u32)>,
 }
 
 impl MonitorNodeState {
     /// Total bits of this node's persistent state.
     pub fn total_bits(&self) -> u32 {
-        self.pending_bits + self.remaining_bits + self.antecedent_bits
+        self.pending_bits
+            + self.remaining_bits
+            + self.antecedent_bits
+            + self.activated_bits
+            + self.cap_fields.iter().map(|(_, w)| *w).sum::<u32>()
     }
 }
 
@@ -524,7 +535,7 @@ fn monitor_layouts(module: &Module, assumptions: &AssumptionSelection) -> Vec<Mo
     let mut out = Vec::new();
     for p in &module.properties {
         if let Ok(plan) = compile_formula(&p.name, false, &p.formula) {
-            out.push(layout_for(&plan));
+            out.push(layout_for(&plan, module));
         }
     }
     for a in &module.assumptions {
@@ -534,17 +545,17 @@ fn monitor_layouts(module: &Module, assumptions: &AssumptionSelection) -> Vec<Mo
             continue;
         }
         if let Ok(plan) = compile_formula(&a.name, true, &a.formula) {
-            out.push(layout_for(&plan));
+            out.push(layout_for(&plan, module));
         }
     }
     out
 }
 
-fn layout_for(plan: &MonitorPlan) -> MonitorStateLayout {
+fn layout_for(plan: &MonitorPlan, module: &Module) -> MonitorStateLayout {
     let mut nodes = Vec::new();
     let mut next_id = 0usize;
     let mut offset = 0u32;
-    walk_node(&plan.root, &mut next_id, &mut offset, &mut nodes);
+    walk_node(&plan.root, module, &mut next_id, &mut offset, &mut nodes);
     MonitorStateLayout {
         label: plan.label.clone(),
         is_assumption: plan.is_assumption,
@@ -554,10 +565,115 @@ fn layout_for(plan: &MonitorPlan) -> MonitorStateLayout {
     }
 }
 
+/// Task 8B: the trigger signal's fresh bind names with the bit width of each
+/// (the provider variant's field type) - the carried-capture state that must
+/// be part of the configuration identity.
+fn trigger_capture_fields(module: &Module, sig: &SignalExpr) -> Vec<(String, u32)> {
+    use crate::lang::ir::ConstructorVariant;
+    let mut establishing = Vec::new();
+    crate::codegen::monitor::collect_establishing(sig, &mut establishing);
+    if establishing.is_empty() {
+        return Vec::new();
+    }
+    // First provider per name.
+    let mut provider: std::collections::HashMap<String, (String, String, usize)> =
+        std::collections::HashMap::new();
+    for (g, v, binds) in &establishing {
+        for (name, pos) in binds {
+            provider
+                .entry(name.clone())
+                .or_insert_with(|| (g.clone(), v.clone(), *pos));
+        }
+    }
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for (_g, _v, binds) in &establishing {
+        for (n, _) in binds {
+            if out.iter().any(|(x, _)| x == n) {
+                continue;
+            }
+            let (pg, pv, pos) = &provider[n];
+            let ty = module
+                .events
+                .iter()
+                .chain(module.outputs.iter())
+                .find(|gr| gr.name == *pg)
+                .and_then(|group| {
+                    group.variants.iter().find_map(|cv| {
+                        if let ConstructorVariant::Struct { name: vn, fields } = cv {
+                            (vn == pv)
+                                .then(|| fields.get(*pos).map(|f| f.ty.clone()))
+                                .flatten()
+                        } else {
+                            None
+                        }
+                    })
+                });
+            if let Some(t) = ty {
+                out.push((n.clone(), type_bits(&t, module)));
+            }
+        }
+    }
+    out
+}
+
+/// Task 8B: the bound names a signal USES - expression paths and pattern bind
+/// fields (a bind already in scope is a constraint use). Mirrors ref_mc's
+/// `sig_used_names` so the generated config identity partitions configurations
+/// exactly like the reference key.
+fn sig_used_names(sig: &SignalExpr, out: &mut std::collections::HashSet<String>) {
+    match sig {
+        SignalExpr::Atom(SignalAtom::VarExpr(expr)) => {
+            crate::lang::validator::collect_names(expr, out);
+        }
+        SignalExpr::Atom(SignalAtom::InputIs(p)) => {
+            if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                for pf in fields {
+                    if let PatternExpr::Bind { name } = &pf.pattern {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+        }
+        SignalExpr::Atom(SignalAtom::OutputHas(p)) => {
+            if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                for pf in fields {
+                    if let PatternExpr::Bind { name } = &pf.pattern {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+        }
+        SignalExpr::Atom(_) => {}
+        SignalExpr::Not(i) => sig_used_names(i, out),
+        SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
+            sig_used_names(l, out);
+            sig_used_names(r, out);
+        }
+    }
+}
+
+/// Task 8B: the bound names used anywhere in a monitor subtree (Persistent's
+/// captures must survive to every inner signal that reads them). Mirrors
+/// ref_mc's `mon_used_names`.
+fn mon_used_names(node: &MonNode, out: &mut std::collections::HashSet<String>) {
+    match node {
+        MonNode::RangeCheck { expr, .. } => sig_used_names(expr, out),
+        MonNode::Obligation { body, .. } => sig_used_names(body, out),
+        MonNode::DelayedCheck { consequent, .. } => sig_used_names(consequent, out),
+        MonNode::Persistent { inner, .. } => mon_used_names(inner, out),
+        MonNode::And(children) | MonNode::Or(children) => {
+            for c in children {
+                mon_used_names(c, out);
+            }
+        }
+    }
+}
+
 /// Preorder walk assigning node ids (matching the backends' `n{id}` naming)
 /// and recording the persistent state of each node.
 fn walk_node(
     node: &MonNode,
+    module: &Module,
     next_id: &mut usize,
     offset: &mut u32,
     out: &mut Vec<MonitorNodeState>,
@@ -565,35 +681,84 @@ fn walk_node(
     let id = *next_id;
     *next_id += 1;
     match node {
-        MonNode::Obligation { bound, .. } if *bound >= 1 => {
-            // pending flag + remaining counter (values 0..=bound).
+        MonNode::Obligation {
+            bound,
+            trigger,
+            body,
+            ..
+        } if *bound >= 1 => {
+            // pending flag + remaining counter (values 0..=bound) + captures.
             let remaining_bits = ceil_log2(bound.saturating_add(1));
+            let mut used = std::collections::HashSet::new();
+            sig_used_names(body, &mut used);
+            let cap_fields = trigger_capture_fields(module, trigger)
+                .into_iter()
+                .filter(|(n, _)| used.contains(n))
+                .collect();
             out.push(MonitorNodeState {
                 node_id: id,
                 offset_bits: *offset,
                 pending_bits: 1,
                 remaining_bits,
                 antecedent_bits: 0,
+                activated_bits: 0,
+                cap_fields,
             });
             *offset += 1 + remaining_bits;
         }
-        MonNode::DelayedCheck { .. } => {
-            // one-bit antecedent register.
+        MonNode::DelayedCheck {
+            antecedent,
+            consequent,
+            ..
+        } => {
+            // one-bit antecedent register + captures used by the consequent.
+            let mut used = std::collections::HashSet::new();
+            sig_used_names(consequent, &mut used);
+            let cap_fields = trigger_capture_fields(module, antecedent)
+                .into_iter()
+                .filter(|(n, _)| used.contains(n))
+                .collect();
             out.push(MonitorNodeState {
                 node_id: id,
                 offset_bits: *offset,
                 pending_bits: 0,
                 remaining_bits: 0,
                 antecedent_bits: 1,
+                activated_bits: 0,
+                cap_fields,
+            });
+            *offset += 1;
+        }
+        // Task 8B: persistent consequent - activation flag + captures.
+        MonNode::Persistent { trigger, inner, .. } => {
+            // captures used anywhere in the inner subtree.
+            let mut used = std::collections::HashSet::new();
+            mon_used_names(inner, &mut used);
+            let cap_fields = trigger_capture_fields(module, trigger)
+                .into_iter()
+                .filter(|(n, _)| used.contains(n))
+                .collect();
+            out.push(MonitorNodeState {
+                node_id: id,
+                offset_bits: *offset,
+                pending_bits: 0,
+                remaining_bits: 0,
+                antecedent_bits: 0,
+                activated_bits: 1,
+                cap_fields,
             });
             *offset += 1;
         }
         // RangeCheck / And / Or / Obligation{bound == 0}: no persistent state.
         _ => {}
     }
+    // The captures' bits follow the node's flag/counter bits.
+    if let Some(n) = out.last() {
+        *offset += n.cap_fields.iter().map(|(_, w)| *w).sum::<u32>();
+    }
     if let MonNode::And(children) | MonNode::Or(children) = node {
         for c in children {
-            walk_node(c, next_id, offset, out);
+            walk_node(c, module, next_id, offset, out);
         }
     }
 }

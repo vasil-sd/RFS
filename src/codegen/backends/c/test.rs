@@ -364,6 +364,9 @@ fn render_invariant_test_c(
                 variants,
                 &inv.signal,
                 &prefix,
+                None,
+                &[],
+                &[],
             )
             .map_err(|e| vec![format!("invariant '{}': {e}", inv.label)])?;
             let bound = match inv.bound {
@@ -429,6 +432,7 @@ fn render_invariant_test_c(
         &prefix,
         &input_pats,
         &output_pats,
+        &[],
     )
     .map_err(|e| vec![format!("invariant '{}': {e}", inv.label)])?;
     let _ = writeln!(

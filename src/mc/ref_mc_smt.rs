@@ -73,12 +73,62 @@ struct StepVars<'a> {
 /// expressions; the final row is all-false - no input/output is consumed at
 /// the last unrolled step). Explicit storage, not name-shared constants:
 /// z3_mk_fresh_const does not guarantee name-sharing across solver versions.
+/// Task 8B.5: the alias-evaluation context for trigger-step references
+/// ([`Se::FieldAt`] / [`Se::FirstMatch`]): all steps' field storage, the
+/// per-step capture storage, the formula anchor (what "i" resolves to) and
+/// the loop-variable environment (conversion-assigned names -> concrete
+/// steps). Transition guards and atom-row builders pass `None` - aliases are
+/// property/assumption-only.
+struct AliasCtx<'a> {
+    fld_all: &'a [Vec<BV>],
+    cap_steps: &'a [Vec<BV>],
+    anchor: usize,
+    env: &'a std::collections::HashMap<String, usize>,
+}
+
+/// Task 8B.5: evaluate a canonical step expression ("i", "i + 3", "i + j0",
+/// "jv", ...) against the anchor and loop-variable environment. The renderer
+/// and this engine must agree on the value - both derive it from the same
+/// conversion-assigned names.
+fn eval_step_expr(
+    expr: &str,
+    anchor: usize,
+    env: &std::collections::HashMap<String, usize>,
+) -> usize {
+    let mut sum: isize = 0;
+    for part in expr.split('+') {
+        let t = part.trim();
+        if t == "i" {
+            sum += anchor as isize;
+        } else if let Ok(n) = t.parse::<isize>() {
+            sum += n;
+        } else if let Some(v) = env.get(t) {
+            sum += *v as isize;
+        } else {
+            panic!("unbound loop variable '{t}' in step expression '{expr}'");
+        }
+    }
+    sum.max(0) as usize
+}
+
 struct SfCtx<'a> {
     s_vars: &'a [BV],
     v_vars: &'a [Vec<BV>],
     fld_vars: &'a [Vec<BV>],
     ii_steps: &'a [Vec<Bool>],
     oh_steps: &'a [Vec<Bool>],
+    /// Task 8B.5: per-transition-step fire predicates (fires_steps[i] = the
+    /// fires vector of unrolling iteration i; length k-1). Inline output_has
+    /// evaluation (cross-step constraints) reads the producing step's row.
+    fires_steps: &'a [Vec<Bool>],
+    /// Task 8B.5: per-sample capture storage - cap_steps[s][d] is the z3 value
+    /// of capture definition d at sample s (row 0 all-zero: no output at the
+    /// initial sample). Built as an ite chain over the producing step's
+    /// transitions/emits in REVERSE firing+emission order so the FIRST match
+    /// wins (the recorded determinism rule).
+    cap_steps: &'a [Vec<BV>],
+    /// Task 8B.5: per-step on_error fire predicate (false without a fallback).
+    oe_steps: &'a [Bool],
     /// Per-step path liveness (alive[i] = a transition fired at every step
     /// 0..i). Threaded so `Sf::Next` can be gated WEAK at trace death (D1 fix,
     /// SEMANTICS 8.3): a next-obligation whose successor config is frozen by an
@@ -215,6 +265,7 @@ fn se_to_z3(
     class: Option<usize>,
     expected: Option<u32>,
     bool_as_bv: bool,
+    alias: Option<&AliasCtx<'_>>,
 ) -> SeAst {
     match se {
         Se::Lit { value, is_bool } => {
@@ -239,7 +290,7 @@ fn se_to_z3(
         // rendered size (task 6A: the old bvand-mask assumed the inner was
         // already at `width` bits and panicked on any wider/narrower operand).
         Se::Cast { width, inner } => {
-            let c = se_to_z3(inner, spec, sv, class, Some(*width), bool_as_bv);
+            let c = se_to_z3(inner, spec, sv, class, Some(*width), bool_as_bv, alias);
             match c {
                 SeAst::V(v) => {
                     let w1 = v.get_size();
@@ -263,6 +314,42 @@ fn se_to_z3(
                 SeAst::V(leaf)
             }
         }
+        // Task 8B.5: a payload field at an EXPLICIT sample step - the trigger-
+        // time capture of a formula bind. The engine reads the field at the
+        // PRODUCING step (step_expr - 1, saturating - sample 0 has no input, so
+        // a reference there is inert under the false trigger atom).
+        Se::FieldAt {
+            idx,
+            is_bool,
+            step_expr,
+            ..
+        } => {
+            let ac = alias.expect("FieldAt outside a formula context");
+            let s = eval_step_expr(step_expr, ac.anchor, ac.env);
+            let leaf = ac.fld_all[s.saturating_sub(1)][*idx].clone();
+            if *is_bool && !bool_as_bv {
+                SeAst::B(leaf.eq(&BV::from_u64(1u64, 1)))
+            } else {
+                SeAst::V(leaf)
+            }
+        }
+        // Task 8B.5: the value captured by an output_has pattern's named field
+        // - the per-step capture storage at the recorded sample step.
+        Se::FirstMatch {
+            id,
+            is_bool,
+            step_expr,
+            ..
+        } => {
+            let ac = alias.expect("FirstMatch outside a formula context");
+            let s = eval_step_expr(step_expr, ac.anchor, ac.env);
+            let leaf = ac.cap_steps[s][*id].clone();
+            if *is_bool && !bool_as_bv {
+                SeAst::B(leaf.eq(&BV::from_u64(1u64, 1)))
+            } else {
+                SeAst::V(leaf)
+            }
+        }
         Se::Field { idx, .. } => {
             let g = global_field_index(spec, class.expect("field outside transition"), *idx);
             let leaf = sv.fld[g].clone();
@@ -281,7 +368,7 @@ fn se_to_z3(
             }
         }
         Se::Not(inner) => {
-            let c = se_to_z3(inner, spec, sv, class, Some(1), false);
+            let c = se_to_z3(inner, spec, sv, class, Some(1), false, alias);
             let b = match c {
                 SeAst::B(b) => b,
                 SeAst::V(_) => unreachable!("Not of a non-bool expression"),
@@ -290,7 +377,7 @@ fn se_to_z3(
         }
         Se::BitNot(inner) | Se::Neg(inner) => {
             let w = se_type(inner, spec).width();
-            let c = se_to_z3(inner, spec, sv, class, Some(w), false);
+            let c = se_to_z3(inner, spec, sv, class, Some(w), false, alias);
             let v = match c {
                 SeAst::V(v) => v,
                 SeAst::B(_) => unreachable!("bit_not/neg of a bool expression"),
@@ -306,8 +393,8 @@ fn se_to_z3(
             let rt = se_type(r, spec);
             match op {
                 Sb::LogicAnd | Sb::LogicOr => {
-                    let a = bool_of(se_to_z3(l, spec, sv, class, Some(1), false));
-                    let b = bool_of(se_to_z3(r, spec, sv, class, Some(1), false));
+                    let a = bool_of(se_to_z3(l, spec, sv, class, Some(1), false, alias));
+                    let b = bool_of(se_to_z3(r, spec, sv, class, Some(1), false, alias));
                     SeAst::B(if *op == Sb::LogicAnd {
                         b_and(&a, &b)
                     } else {
@@ -316,8 +403,8 @@ fn se_to_z3(
                 }
                 Sb::Eq | Sb::NotEq | Sb::Lt | Sb::Le | Sb::Gt | Sb::Ge => {
                     let (wl, wr, ext_l, ext_r) = cmp_widths_full(l, r, spec);
-                    let a0 = se_to_z3(l, spec, sv, class, Some(wl), false);
-                    let b0 = se_to_z3(r, spec, sv, class, Some(wr), false);
+                    let a0 = se_to_z3(l, spec, sv, class, Some(wl), false, alias);
+                    let b0 = se_to_z3(r, spec, sv, class, Some(wr), false, alias);
                     if lt == SeType::Bool && rt == SeType::Bool {
                         // Bool ordering encodings (RFS allows comparisons on bools).
                         let a = bool_of(a0);
@@ -356,8 +443,8 @@ fn se_to_z3(
                         (SeType::IntLit, t) | (t, SeType::IntLit) => t.width(),
                         _ => 8,
                     };
-                    let a = bv_of(se_to_z3(l, spec, sv, class, Some(w), false));
-                    let b = bv_of(se_to_z3(r, spec, sv, class, Some(w), false));
+                    let a = bv_of(se_to_z3(l, spec, sv, class, Some(w), false, alias));
+                    let b = bv_of(se_to_z3(r, spec, sv, class, Some(w), false, alias));
                     let out = match op {
                         Sb::Plus => a.bvadd(&b),
                         Sb::Minus => a.bvsub(&b),
@@ -381,8 +468,8 @@ fn se_to_z3(
                     };
                     let w_r = shift_amt_width(r, spec, wl);
                     let w_c = w_r.max(wl);
-                    let a = bv_of(se_to_z3(l, spec, sv, class, Some(wl), false));
-                    let b = bv_of(se_to_z3(r, spec, sv, class, Some(w_r), false));
+                    let a = bv_of(se_to_z3(l, spec, sv, class, Some(wl), false, alias));
+                    let b = bv_of(se_to_z3(r, spec, sv, class, Some(w_r), false, alias));
                     let b_c = widen(&b, if w_c == w_r { 0 } else { w_c - w_r });
                     let glit = BV::from_u64(wl as u64, w_c);
                     let cond = b_c.bvult(&glit);
@@ -434,75 +521,238 @@ fn finish_bool(b: Bool, bool_as_bv: bool) -> SeAst {
 /// pre-defined named constants (false at the final step); the FULL-class
 /// temporal nodes expand quantifier-free over the horizon (clipped at k -
 /// sound: clipping can only drop anchors, never create a false FAIL).
-fn sf_to_z3(sf: &Sf, spec: &SmtSpec, ctx: &SfCtx, step: usize) -> Bool {
+fn sf_to_z3(
+    sf: &Sf,
+    spec: &SmtSpec,
+    ctx: &SfCtx,
+    step: usize,
+    anchor: usize,
+    env: &mut std::collections::HashMap<String, usize>,
+) -> Bool {
     let sv = StepVars {
         s: &ctx.s_vars[step],
         v: &ctx.v_vars[step],
         fld: &ctx.fld_vars[step],
     };
+    // Task 8B.5: trigger-step alias context for this evaluation position.
+    let ac = AliasCtx {
+        fld_all: ctx.fld_vars,
+        cap_steps: ctx.cap_steps,
+        anchor,
+        env,
+    };
     match sf {
-        Sf::Se(inner) => bool_of(se_to_z3(inner, spec, &sv, None, Some(1), false)),
-        Sf::Not(inner) => sf_to_z3(inner, spec, ctx, step).not(),
-        Sf::And(l, r) => b_and(&sf_to_z3(l, spec, ctx, step), &sf_to_z3(r, spec, ctx, step)),
-        Sf::Or(l, r) => b_or(&sf_to_z3(l, spec, ctx, step), &sf_to_z3(r, spec, ctx, step)),
-        Sf::Implies(l, r) => sf_to_z3(l, spec, ctx, step).implies(&sf_to_z3(r, spec, ctx, step)),
+        Sf::Se(inner) => bool_of(se_to_z3(inner, spec, &sv, None, Some(1), false, Some(&ac))),
+        Sf::Not(inner) => sf_to_z3(inner, spec, ctx, step, anchor, env).not(),
+        Sf::And(l, r) => b_and(
+            &sf_to_z3(l, spec, ctx, step, anchor, env),
+            &sf_to_z3(r, spec, ctx, step, anchor, env),
+        ),
+        Sf::Or(l, r) => b_or(
+            &sf_to_z3(l, spec, ctx, step, anchor, env),
+            &sf_to_z3(r, spec, ctx, step, anchor, env),
+        ),
+        Sf::Implies(l, r) => sf_to_z3(l, spec, ctx, step, anchor, env)
+            .implies(&sf_to_z3(r, spec, ctx, step, anchor, env)),
         // Atoms: explicit per-step storage (false at the final unrolled step
         // - no input/output consumed there). NOT name-shared constants:
         // z3_mk_fresh_const does not guarantee name-sharing across versions.
-        Sf::InputIs { id, .. } => ctx.ii_steps[step][*id].clone(),
-        Sf::OutputHas { id, .. } => ctx.oh_steps[step][*id].clone(),
+        // Task 8B.5: cross-step bound-name constraints are conjuncted here -
+        // the atom's own field at its sample (producing step step-1) must equal
+        // the trigger-time capture; same-step aliases were skipped at
+        // conversion (tautologies).
+        Sf::InputIs {
+            id,
+            bind_constraints,
+            ..
+        } => {
+            let mut e = ctx.ii_steps[step][*id].clone();
+            for (g, alias_se) in bind_constraints {
+                let w = spec
+                    .classes
+                    .iter()
+                    .flat_map(|c| c.fields.iter())
+                    .nth(*g)
+                    .map(|f| f.1)
+                    .unwrap_or(1);
+                let lhs = ctx.fld_vars[step.saturating_sub(1)][*g].clone();
+                let rhs = bv_of(se_to_z3(
+                    alias_se,
+                    spec,
+                    &sv,
+                    None,
+                    Some(w),
+                    true,
+                    Some(&ac),
+                ));
+                e = b_and(&e, &lhs.eq(&rhs));
+            }
+            e
+        }
+        Sf::OutputHas { id, cross, .. } => {
+            if cross.is_empty() {
+                ctx.oh_steps[step][*id].clone()
+            } else if step == 0 {
+                // No output at the initial sample - the atom is false there.
+                Bool::from_bool(false)
+            } else {
+                // Task 8B.5: cross-step constraints force INLINE evaluation -
+                // the precomputed row carries only the literal / same-step
+                // bind constraints; the anchor-dependent equalities are added
+                // per emit here (and against the on_error fallback's emits).
+                let i = step - 1;
+                let mut e = output_atom_expr(
+                    spec,
+                    &spec.output_atoms[*id],
+                    &ctx.fires_steps[i],
+                    i,
+                    &ctx.s_vars,
+                    &ctx.v_vars,
+                    &ctx.fld_vars,
+                    ctx.cap_steps,
+                    anchor,
+                    env,
+                    cross,
+                );
+                if let Some(oe) = &spec.on_error {
+                    e = b_or(
+                        &e,
+                        &b_and(
+                            &ctx.oe_steps[i],
+                            &on_error_emit_match(
+                                spec,
+                                oe,
+                                &spec.output_atoms[*id],
+                                i,
+                                &ctx.s_vars,
+                                &ctx.v_vars,
+                                &ctx.fld_vars,
+                                ctx.cap_steps,
+                                anchor,
+                                env,
+                                cross,
+                            ),
+                        ),
+                    );
+                }
+                e
+            }
+        }
         // next: the body holds one step later - WEAK at trace death (D1 fix):
         // if the path died at step+1 (an unhandled input froze the config into a
         // self-loop), the obligation is vacuously satisfied, matching exact mode
         // SEMANTICS 8.3 (a terminated path has no successor to check). Without
         // this gate the body was evaluated against the frozen artifact -> false FAILs.
+        // next: the body holds one step later - WEAK at trace death (D1 fix):
+        // if the path died at step+1 (an unhandled input froze the config into a
+        // self-loop), the obligation is vacuously satisfied, matching exact mode
+        // SEMANTICS 8.3. Task 8B.5: the anchor is PRESERVED - a trigger-step
+        // alias inside the body still resolves to the original trigger sample,
+        // not the shifted one.
         Sf::Next(inner) => b_or(
             &ctx.alive[step + 1].not(),
-            &sf_to_z3(inner, spec, ctx, step + 1),
+            &sf_to_z3(inner, spec, ctx, step + 1, anchor, env),
         ),
         // FULL class: bounded_eventually[N] - f within N steps of the anchor.
-        Sf::BoundedEventually { bound, inner } => {
-            let mut d = Bool::from_bool(false);
-            for j in 0..(*bound).min(ctx.k.saturating_sub(step)) {
-                d = b_or(&d, &sf_to_z3(inner, spec, ctx, step + j));
+        // Task 8B.5: the body's aliases reference "i + <loop_var>"; bind the
+        // conversion-assigned loop variable to j so they resolve to step+j.
+        // Task 8B.6 (anchored obligations): bound 0 checks the body at the
+        // trigger sample itself (same-sample, no deadline); a window that
+        // exceeds the horizon is PENDING - no violation claim (render
+        // satisfied); otherwise the obligation is WEAK AT TRACE DEATH (task 3A
+        // D2, extended from top-level BE to anchored obligations): if the path
+        // dies before the deadline sample the obligation is unconfirmable.
+        // alive is monotone-decreasing, so the single deadline gate suffices -
+        // no per-disjunct gates. The synthetic top-level wrapper (anchored =
+        // false) keeps the plain OR: its check site applies the same gate and
+        // pending guard itself.
+        Sf::BoundedEventually {
+            bound,
+            inner,
+            loop_var,
+            anchored,
+        } => {
+            if !anchored {
+                let mut d = Bool::from_bool(false);
+                for j in 0..(*bound).min(ctx.k.saturating_sub(step)) {
+                    env.insert(loop_var.clone(), j);
+                    d = b_or(&d, &sf_to_z3(inner, spec, ctx, step + j, anchor, env));
+                }
+                return d;
             }
-            d
+            if *bound == 0 {
+                env.insert(loop_var.clone(), 0);
+                return sf_to_z3(inner, spec, ctx, step, anchor, env);
+            }
+            let deadline = step + bound - 1;
+            if deadline >= ctx.k {
+                return Bool::from_bool(true); // pending within the bound
+            }
+            let mut d = Bool::from_bool(false);
+            for j in 0..*bound {
+                env.insert(loop_var.clone(), j);
+                d = b_or(&d, &sf_to_z3(inner, spec, ctx, step + j, anchor, env));
+            }
+            b_or(&d, &ctx.alive[deadline].not())
         }
         // FULL class: weak until - (some j: right(j) with left before it) OR
-        // (left forever - horizon-truncated, sound).
-        Sf::Until { left, right } => {
+        // (left forever - horizon-truncated, sound). Task 8B.5: each operand is
+        // a separately-converted tree with its OWN absolute loop variable; the
+        // left operand is rendered twice (prefix + forever), so its two trees
+        // carry distinct variables and distinct bind tables.
+        Sf::Until {
+            left,
+            right,
+            left_forever,
+            right_var,
+            left_prefix_var,
+            left_forever_var,
+        } => {
             let mut right_holds = Bool::from_bool(false);
             for j in step..ctx.k {
+                env.insert(right_var.clone(), j);
                 // Weak until: p is required only STRICTLY before the first q
                 // (SEMANTICS 6.1 - a sample where both hold satisfies it).
                 let mut prefix = Bool::from_bool(true);
                 for i in step..j {
-                    prefix = b_and(&prefix, &sf_to_z3(left, spec, ctx, i));
+                    env.insert(left_prefix_var.clone(), i);
+                    prefix = b_and(&prefix, &sf_to_z3(left, spec, ctx, i, anchor, env));
                 }
                 right_holds = b_or(
                     &right_holds,
-                    &b_and(&sf_to_z3(right, spec, ctx, j), &prefix),
+                    &b_and(&sf_to_z3(right, spec, ctx, j, anchor, env), &prefix),
                 );
             }
-            let mut left_forever = Bool::from_bool(true);
+            let mut left_forever_b = Bool::from_bool(true);
             for i in step..ctx.k {
-                left_forever = b_and(&left_forever, &sf_to_z3(left, spec, ctx, i));
+                env.insert(left_forever_var.clone(), i);
+                left_forever_b = b_and(
+                    &left_forever_b,
+                    &sf_to_z3(left_forever, spec, ctx, i, anchor, env),
+                );
             }
-            b_or(&right_holds, &left_forever)
+            b_or(&right_holds, &left_forever_b)
         }
         // FULL class: nested always[N] (unbounded nesting uses bound = MAX).
-        Sf::BoundedAlways { bound, inner } => {
+        Sf::BoundedAlways {
+            bound,
+            inner,
+            loop_var,
+        } => {
             let mut c = Bool::from_bool(true);
             for j in 0..(*bound).min(ctx.k.saturating_sub(step)) {
-                c = b_and(&c, &sf_to_z3(inner, spec, ctx, step + j));
+                env.insert(loop_var.clone(), j);
+                c = b_and(&c, &sf_to_z3(inner, spec, ctx, step + j, anchor, env));
             }
             c
         }
-        // FULL class: nested eventually - f at some later step.
-        Sf::Eventually(inner) => {
+        // FULL class: nested eventually - f at some later step. Task 8B.5: the
+        // body's aliases reference the absolute loop variable; bind it to j.
+        Sf::Eventually { inner, loop_var } => {
             let mut d = Bool::from_bool(false);
             for j in step..ctx.k {
-                d = b_or(&d, &sf_to_z3(inner, spec, ctx, j));
+                env.insert(loop_var.clone(), j);
+                d = b_or(&d, &sf_to_z3(inner, spec, ctx, j, anchor, env));
             }
             d
         }
@@ -572,6 +822,10 @@ fn output_atom_expr(
     s_vars: &[BV],
     v_vars: &[Vec<BV>],
     fld_vars: &[Vec<BV>],
+    cap_steps: &[Vec<BV>],
+    anchor: usize,
+    env: &mut std::collections::HashMap<String, usize>,
+    cross: &[(usize, Se)],
 ) -> Bool {
     let (group, variant, constraints) = def;
     let sv = StepVars {
@@ -600,8 +854,15 @@ fn output_atom_expr(
                             // classes[0] is a valid field-resolution context: a
                             // multi-class transition carries no Se::Field nodes
                             // (bare group patterns have no payload bindings).
-                            let e =
-                                bv_of(se_to_z3(arg, spec, &sv, Some(tr.classes[0]), Some(w), true));
+                            let e = bv_of(se_to_z3(
+                                arg,
+                                spec,
+                                &sv,
+                                Some(tr.classes[0]),
+                                Some(w),
+                                true,
+                                None,
+                            ));
                             m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
                         }
                         None => {
@@ -614,8 +875,15 @@ fn output_atom_expr(
                     SmtOutConstraint::InputFieldEq { pos, g_est } => match o.args.get(*pos) {
                         Some(arg) => {
                             let w = se_type(arg, spec).width();
-                            let e =
-                                bv_of(se_to_z3(arg, spec, &sv, Some(tr.classes[0]), Some(w), true));
+                            let e = bv_of(se_to_z3(
+                                arg,
+                                spec,
+                                &sv,
+                                Some(tr.classes[0]),
+                                Some(w),
+                                true,
+                                None,
+                            ));
                             m = b_and(&m, &e.eq(&fld_vars[i][*g_est]));
                         }
                         None => {
@@ -623,6 +891,45 @@ fn output_atom_expr(
                             break;
                         }
                     },
+                }
+            }
+            // Task 8B.5: cross-step bound-name constraints - the emitted
+            // argument must equal the trigger-time capture (an alias Se whose
+            // step expression resolves against the anchor + loop environment).
+            for (pos_c, alias_se) in cross {
+                match o.args.get(*pos_c) {
+                    Some(arg) => {
+                        let w = se_type(arg, spec).width();
+                        let e = bv_of(se_to_z3(
+                            arg,
+                            spec,
+                            &sv,
+                            Some(tr.classes[0]),
+                            Some(w),
+                            true,
+                            None,
+                        ));
+                        let ac = AliasCtx {
+                            fld_all: fld_vars,
+                            cap_steps,
+                            anchor,
+                            env,
+                        };
+                        let a = bv_of(se_to_z3(
+                            alias_se,
+                            spec,
+                            &sv,
+                            None,
+                            Some(w),
+                            true,
+                            Some(&ac),
+                        ));
+                        m = b_and(&m, &e.eq(&a));
+                    }
+                    None => {
+                        m = Bool::from_bool(false);
+                        break;
+                    }
                 }
             }
             emit_match = b_or(&emit_match, &m);
@@ -684,6 +991,10 @@ fn on_error_emit_match(
     s_vars: &[BV],
     v_vars: &[Vec<BV>],
     fld_vars: &[Vec<BV>],
+    cap_steps: &[Vec<BV>],
+    anchor: usize,
+    env: &mut std::collections::HashMap<String, usize>,
+    cross: &[(usize, Se)],
 ) -> Bool {
     let (group, variant, constraints) = def;
     let sv = StepVars {
@@ -703,7 +1014,7 @@ fn on_error_emit_match(
                 SmtOutConstraint::Lit { pos, v, .. } => match o.args.get(*pos) {
                     Some(arg) => {
                         let w = se_type(arg, spec).width();
-                        let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true));
+                        let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true, None));
                         m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
                     }
                     None => {
@@ -715,7 +1026,7 @@ fn on_error_emit_match(
                 SmtOutConstraint::InputFieldEq { pos, g_est } => match o.args.get(*pos) {
                     Some(arg) => {
                         let w = se_type(arg, spec).width();
-                        let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true));
+                        let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true, None));
                         m = b_and(&m, &e.eq(&fld_vars[i][*g_est]));
                     }
                     None => {
@@ -723,6 +1034,35 @@ fn on_error_emit_match(
                         break;
                     }
                 },
+            }
+            // Task 8B.5: cross-step bound-name constraints (see output_atom_expr).
+            for (pos_c, alias_se) in cross {
+                match o.args.get(*pos_c) {
+                    Some(arg) => {
+                        let w = se_type(arg, spec).width();
+                        let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true, None));
+                        let ac = AliasCtx {
+                            fld_all: fld_vars,
+                            cap_steps,
+                            anchor,
+                            env,
+                        };
+                        let a = bv_of(se_to_z3(
+                            alias_se,
+                            spec,
+                            &sv,
+                            None,
+                            Some(w),
+                            true,
+                            Some(&ac),
+                        ));
+                        m = b_and(&m, &e.eq(&a));
+                    }
+                    None => {
+                        m = Bool::from_bool(false);
+                        break;
+                    }
+                }
             }
         }
         val = b_or(&val, &m);
@@ -918,6 +1258,28 @@ fn run_unrolled(
     for j in 0..spec.vars.len() {
         base.push(v_vars[0][j].eq(&BV::from_u64(spec.vars[j].init, spec.vars[j].width)));
     }
+    // Task 8B.6: enum payload fields are encoded in bit<ceil_log2(N)> - when
+    // N is not a power of two, values in that width name NO variant (N=3 ->
+    // value 3). Without a domain constraint the solver can take such a PHANTOM
+    // value for an unconstrained field, dodging cross-sample capture equalities
+    // (false FAILs) and panicking the witness display. Constrain every enum
+    // field to its variant domain at every step - exact mode enumerates only
+    // real variants, so this is the faithful encoding. The constraint is
+    // emitted ONLY when phantom values exist (N < 2^w): when N is exactly a
+    // power of two every width value names a variant and the literal N would
+    // not fit in w bits (it truncates to 0, making `fld < 0` UNSAT and
+    // vacuously passing every property).
+    for i in 0..k {
+        let mut g = 0usize;
+        for cls in &spec.classes {
+            for (_name, w, _is_bool, variants) in &cls.fields {
+                if !variants.is_empty() && (variants.len() as u64) < (1u64 << *w) {
+                    base.push(fld_vars[i][g].bvult(&BV::from_u64(variants.len() as u64, *w)));
+                }
+                g += 1;
+            }
+        }
+    }
     let mut alive: Vec<Bool> = vec![Bool::from_bool(true)];
     // Per-step atom storage (see SfCtx): sample s's atoms describe the
     // transition that PRODUCED config_s (SEMANTICS 5.1 - "the transition just
@@ -925,9 +1287,20 @@ fn run_unrolled(
     // and row i+1 is built from step i's fires in the loop below.
     let mut ii_steps: Vec<Vec<Bool>> = vec![vec![Bool::from_bool(false); spec.input_atoms.len()]];
     let mut oh_steps: Vec<Vec<Bool>> = vec![vec![Bool::from_bool(false); spec.output_atoms.len()]];
+    // Task 8B.5: per-transition-step fire predicates + per-sample capture
+    // storage (row 0 all-zero: no input/output at the initial sample).
+    let mut fires_steps: Vec<Vec<Bool>> = Vec::new();
+    let mut cap_steps: Vec<Vec<BV>> = vec![spec
+        .capture_atoms
+        .iter()
+        .map(|d| BV::from_u64(0, d.width))
+        .collect()];
     // on_error_fire per step (witness-trace display only - the [on_error]
     // marker on the steps that took the fallback).
     let mut oe_fires: Vec<Bool> = Vec::new();
+    // Task 8B.5: per-step on_error fire predicate for inline output_has
+    // evaluation (false at every step without a fallback).
+    let mut oe_steps: Vec<Bool> = Vec::new();
     for i in 0..k - 1 {
         // enabled_t = state match AND class match AND guard (firing order).
         let mut enableds: Vec<Bool> = Vec::new();
@@ -955,6 +1328,7 @@ fn run_unrolled(
                         Some(tr.classes[0]),
                         Some(1),
                         false,
+                        None,
                     )),
                 );
             }
@@ -977,6 +1351,9 @@ fn run_unrolled(
             fires.push(fire);
             prefix_or = Some(new_prefix);
         }
+        // Task 8B.5: record this step's fire predicates for inline atom
+        // evaluation (cross-step output_has constraints).
+        fires_steps.push(fires.to_vec());
         let any_fire = if fires.is_empty() {
             Bool::from_bool(false)
         } else {
@@ -1000,6 +1377,9 @@ fn run_unrolled(
         } else {
             Bool::from_bool(false)
         };
+        // Task 8B.5: per-step on_error fire predicate for inline output_has
+        // evaluation (false at every step without a fallback).
+        oe_steps.push(on_error_fire.clone());
         alive.push(if has_on_error {
             alive[i].clone()
         } else {
@@ -1033,7 +1413,22 @@ fn run_unrolled(
             .iter()
             .enumerate()
             .map(|(_a, def)| {
-                let mut val = output_atom_expr(spec, def, &fires, i, &s_vars, &v_vars, &fld_vars);
+                // Precomputed rows carry only literal / same-step bind
+                // constraints (cross-step ones force inline evaluation in
+                // sf_to_z3), so cross is empty and the anchor/env are unused.
+                let mut val = output_atom_expr(
+                    spec,
+                    def,
+                    &fires,
+                    i,
+                    &s_vars,
+                    &v_vars,
+                    &fld_vars,
+                    &cap_steps,
+                    i + 1,
+                    &mut std::collections::HashMap::new(),
+                    &[],
+                );
                 if has_on_error {
                     // The fallback's emits feed the step's output_has atoms
                     // exactly like a real transition's emits.
@@ -1042,7 +1437,19 @@ fn run_unrolled(
                         &val,
                         &b_and(
                             &on_error_fire,
-                            &on_error_emit_match(spec, oe, def, i, &s_vars, &v_vars, &fld_vars),
+                            &on_error_emit_match(
+                                spec,
+                                oe,
+                                def,
+                                i,
+                                &s_vars,
+                                &v_vars,
+                                &fld_vars,
+                                &cap_steps,
+                                i + 1,
+                                &mut std::collections::HashMap::new(),
+                                &[],
+                            ),
                         ),
                     );
                 }
@@ -1050,6 +1457,138 @@ fn run_unrolled(
             })
             .collect();
         oh_steps.push(oh_row);
+        // Task 8B.5: capture storage for sample i+1 - one BV per capture
+        // definition: the captured field's value in the FIRST matching output
+        // in firing+emission order (the recorded determinism rule). Built as an
+        // ite chain in REVERSE order so the earliest match wins; a no-match
+        // default of 0 is inert under the false trigger atom.
+        let mut cap_row: Vec<BV> = Vec::new();
+        for d in &spec.capture_atoms {
+            let sv = step_vars(i);
+            let mut val = BV::from_u64(0, d.width);
+            for t in (0..spec.transitions.len()).rev() {
+                let tr = &spec.transitions[t];
+                for o in tr.emits.iter().rev() {
+                    if o.group != d.group
+                        || d.variant.is_some() && o.variant.as_deref() != d.variant.as_deref()
+                    {
+                        continue;
+                    }
+                    let mut m = fires[t].clone();
+                    let mut ok = true;
+                    for (pos_c, v, _isb) in &d.lit_constraints {
+                        match o.args.get(*pos_c) {
+                            Some(arg) => {
+                                let w = se_type(arg, spec).width();
+                                let e = bv_of(se_to_z3(
+                                    arg,
+                                    spec,
+                                    &sv,
+                                    Some(tr.classes[0]),
+                                    Some(w),
+                                    true,
+                                    None,
+                                ));
+                                m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        for (pos_c, g_est) in &d.bind_constraints {
+                            match o.args.get(*pos_c) {
+                                Some(arg) => {
+                                    let w = se_type(arg, spec).width();
+                                    let e = bv_of(se_to_z3(
+                                        arg,
+                                        spec,
+                                        &sv,
+                                        Some(tr.classes[0]),
+                                        Some(w),
+                                        true,
+                                        None,
+                                    ));
+                                    m = b_and(&m, &e.eq(&fld_vars[i][*g_est]));
+                                }
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        if let Some(arg) = o.args.get(d.pos) {
+                            let w = se_type(arg, spec).width();
+                            let e = bv_of(se_to_z3(
+                                arg,
+                                spec,
+                                &sv,
+                                Some(tr.classes[0]),
+                                Some(w),
+                                true,
+                                None,
+                            ));
+                            val = m.ite(&e, &val);
+                        }
+                    }
+                }
+            }
+            // The on_error fallback's emits provide captures exactly like a
+            // real transition's (mutually exclusive with any fire).
+            if let Some(oe) = &spec.on_error {
+                for o in oe.emits.iter().rev() {
+                    if o.group != d.group
+                        || d.variant.is_some() && o.variant.as_deref() != d.variant.as_deref()
+                    {
+                        continue;
+                    }
+                    let mut m = on_error_fire.clone();
+                    let mut ok = true;
+                    for (pos_c, v, _isb) in &d.lit_constraints {
+                        match o.args.get(*pos_c) {
+                            Some(arg) => {
+                                let w = se_type(arg, spec).width();
+                                let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true, None));
+                                m = b_and(&m, &e.eq(&BV::from_u64(*v, w)));
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        for (pos_c, g_est) in &d.bind_constraints {
+                            match o.args.get(*pos_c) {
+                                Some(arg) => {
+                                    let w = se_type(arg, spec).width();
+                                    let e =
+                                        bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true, None));
+                                    m = b_and(&m, &e.eq(&fld_vars[i][*g_est]));
+                                }
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        if let Some(arg) = o.args.get(d.pos) {
+                            let w = se_type(arg, spec).width();
+                            let e = bv_of(se_to_z3(arg, spec, &sv, None, Some(w), true, None));
+                            val = m.ite(&e, &val);
+                        }
+                    }
+                }
+            }
+            cap_row.push(val);
+        }
+        cap_steps.push(cap_row);
         if spec.transitions.is_empty() {
             // No transitions: on_error (if any) is the ONLY successor; else
             // deadlocked from step 0 with state/vars frozen.
@@ -1099,6 +1638,7 @@ fn run_unrolled(
                             Some(spec.transitions[t].classes[0]),
                             Some(spec.vars[j].width),
                             true,
+                            None,
                         ));
                         acc = Some(match acc {
                             Some(a) => fires[t].ite(&e, &a),
@@ -1123,9 +1663,16 @@ fn run_unrolled(
         fld_vars: &fld_vars,
         ii_steps: &ii_steps,
         oh_steps: &oh_steps,
+        fires_steps: &fires_steps,
+        cap_steps: &cap_steps,
+        oe_steps: &oe_steps,
         alive: &alive,
         k,
     };
+    // Task 8B.5: loop-variable environment for trigger-step alias evaluation.
+    // One map for the whole run: every temporal arm rebinds its own
+    // conversion-assigned variable before use, so stale entries are harmless.
+    let mut env: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     let mut warnings: Vec<String> = Vec::new();
     // ---- Assumptions (task 3C, D3): per-sample base constraints ----
@@ -1166,7 +1713,10 @@ fn run_unrolled(
             continue; // no evaluable anchor within the bound
         }
         for i in 0..hi {
-            base.push(b_or(&alive[i].not(), &sf_to_z3(&a.formula, spec, &ctx, i)));
+            base.push(b_or(
+                &alive[i].not(),
+                &sf_to_z3(&a.formula, spec, &ctx, i, i, &mut env),
+            ));
         }
     }
 
@@ -1200,13 +1750,17 @@ fn run_unrolled(
                 let hi = k
                     .min(prop.bound.unwrap_or(k))
                     .min(k.saturating_sub(prop.next_depth));
+                // Task 8B.6: a top-level implication with a temporal
+                // consequent is ONE-SHOT (exact mode anchors the trigger at
+                // sample 0 only - SEMANTICS 5.5) - clamp the anchor range.
+                let hi = if prop.one_shot { hi.min(1) } else { hi };
                 if hi == 0 {
                     continue; // no evaluable anchor within the bound
                 }
                 // viol_p = OR over i<hi: alive_i AND NOT phi_p(i).
                 let mut viol: Option<Bool> = None;
                 for i in 0..hi {
-                    let phi = sf_to_z3(&prop.formula, spec, &ctx, i);
+                    let phi = sf_to_z3(&prop.formula, spec, &ctx, i, i, &mut env);
                     let bad = b_and(&alive[i], &phi.not());
                     viol = Some(match viol {
                         Some(v) => b_or(&v, &bad),
@@ -1224,7 +1778,10 @@ fn run_unrolled(
                         let mut vstep = 0usize;
                         for i in 0..hi {
                             if read_bool(&m, &alive[i])
-                                && !read_bool(&m, &sf_to_z3(&prop.formula, spec, &ctx, i))
+                                && !read_bool(
+                                    &m,
+                                    &sf_to_z3(&prop.formula, spec, &ctx, i, i, &mut env),
+                                )
                             {
                                 vstep = i;
                                 break;
@@ -1289,7 +1846,7 @@ fn run_unrolled(
                 let hi = k.saturating_sub(prop.next_depth);
                 let mut never: Option<Bool> = None;
                 for i in 0..hi {
-                    let phi = sf_to_z3(&prop.formula, spec, &ctx, i);
+                    let phi = sf_to_z3(&prop.formula, spec, &ctx, i, i, &mut env);
                     let n = b_and(&alive[i], &phi).not();
                     never = Some(match never {
                         Some(v) => b_and(&v, &n),
@@ -1415,7 +1972,16 @@ fn run_unrolled(
                 }
                 let mut sat = Bool::from_bool(false);
                 for j in 0..hi {
-                    sat = b_or(&sat, &sf_to_z3(&prop.formula, spec, &ctx, j));
+                    // Task 8B.5: the body's aliases reference "i + <loop_var>"
+                    // with the top-level anchor 0 - bind the conversion-assigned
+                    // loop variable to the candidate step.
+                    env.insert(
+                        prop.top_loop_var
+                            .clone()
+                            .expect("top-level BE carries its loop var"),
+                        j,
+                    );
+                    sat = b_or(&sat, &sf_to_z3(&prop.formula, spec, &ctx, j, 0, &mut env));
                 }
                 let solver = Solver::new();
                 for b in &base {
@@ -1491,7 +2057,7 @@ fn run_unrolled(
                 // Weak until over the horizon; a violation needs an infinite
                 // path (cycle) on which the until formula is false - the same
                 // liveness treatment as eventually.
-                let phi = sf_to_z3(&prop.formula, spec, &ctx, 0);
+                let phi = sf_to_z3(&prop.formula, spec, &ctx, 0, 0, &mut env);
                 let mut cyc: Option<Bool> = None;
                 for a in 0..k {
                     for b in (a + 1)..k {

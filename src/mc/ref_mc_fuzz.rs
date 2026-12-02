@@ -276,13 +276,13 @@ pub(crate) fn run(module: &Module, cfg: &FuzzConfig) -> Result<FuzzReport, Strin
         if contains_liveness(&p.formula) {
             continue;
         }
-        if let Ok(mon) = compile_formula(&p.formula) {
+        if let Ok(mon) = compile_formula(&p.formula, module) {
             prop_specs.push((p.name.clone(), mon));
         }
     }
     let mut assume_specs: Vec<(String, Mon)> = Vec::new();
     for a in &module.assumptions {
-        if let Ok(mon) = compile_formula(&a.formula) {
+        if let Ok(mon) = compile_formula(&a.formula, module) {
             assume_specs.push((a.name.clone(), mon));
         }
     }

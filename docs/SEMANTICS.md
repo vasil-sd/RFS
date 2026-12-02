@@ -364,8 +364,8 @@ given in section 6.
 | Atom | True at sample s iff |
 |---|---|
 | `<boolean expression>` | the expression evaluates to true on sample s's post-step values (`state` = target state, `vars` = new valuation; at s=0 the initial configuration) |
-| `input_is(EventPattern)` | the input consumed at sample s matches the pattern (false at s=0). Pattern matching is as in 3.1, but a named field BINDS its payload value into the formula body's scope - evaluation-order dominance: a use is legal only where every left-to-right short-circuit path reaching it has already matched the binding atom; `_` binds nothing |
-| `output_has(OutputPattern)` | AT LEAST ONE of the outputs emitted at sample s matches the pattern (false at s=0). A named field CONSTRAINS an already-bound name (type identity by name); a not-yet-bound name is a validation error naming Phase 18 task 8B (output capture) |
+| `input_is(EventPattern)` | the input consumed at sample s matches the pattern (false at s=0). Pattern matching is as in 3.1, but a named field BINDS its payload value into the formula body's scope - evaluation-order dominance: a use is legal only where every left-to-right short-circuit path reaching it has already matched the binding atom; `_` binds nothing. A bound name is referenceable at LATER samples inside temporal-operator bodies (`next`, `always`, `always[N]`, `bounded_eventually[N]`, `eventually`, `until`) that the establishing atom DOMINATES (outside-in flow, Phase 18 task 8B): the use refers to the TRIGGER-TIME capture - the value at the sample where the atom matched, not any value at the use's sample. A bind introduced INSIDE a temporal body never escapes it (inside-out barrier) |
+| `output_has(OutputPattern)` | AT LEAST ONE of the outputs emitted at sample s matches the pattern (false at s=0). A named field CONSTRAINS an already-bound name (type identity by name); a not-yet-bound name CAPTURES the field value of the FIRST output in the sample's emission order that matches the pattern (Phase 18 task 8B - the atom's truth condition is unchanged by the capture: `output_has(P(x))` holds exactly when `output_has(P(_))` does). Captures are referenceable at later samples under the same outside-in rule as `input_is` binds |
 
 ### 5.2 Boolean connectives
 
@@ -423,8 +423,25 @@ ONE-SHOT - `p(0)` starts the countdown and `p(i)` for i > 0 never triggers it.
 - **Inside `always`/`always[N]` bodies:** same trigger model, with anchors in
   that operator's range (all samples for `always`, samples `0..=N-1` for
   `always[N]`) - this is the reactive "whenever p, then f within N" form.
+- **Persistent consequents** `p -> always (f)` (and `p -> always[N] (f)`) are
+  ONE-SHOT at top level exactly like bounded-eventually consequents: the anchor
+  range is `{0}` only - `p(0)` activates a carried check of `f` at every later
+  sample until trace end or failure, and `p(i)` for i > 0 never activates it.
+  Wrapped in `always (...)` the same implication becomes REACTIVE (a fresh
+  carried check starts at every sample where `p` holds) - the monitor state
+  retains the trigger-time captures until the check fails or the trace ends,
+  the most demanding carried-state shape.
 - The obligation must not be negated (R1) and may not appear under another
   `bounded_eventually` or under `next` (R2).
+
+**Trigger-time capture in obligations (Phase 18 task 8B).** When the trigger or
+the body names bound fields, each trigger at sample i snapshots the binding
+environment - the values captured by dominating establishers AT SAMPLE i - and
+the body at a later sample j evaluates against that SNAPSHOT, not j's fresh
+environment. One snapshot per pending obligation (per-trigger capture): under
+`always`, every firing sample starts a fresh obligation carrying its own
+values. A `bounded_eventually[0]` body is same-sample as the trigger - no
+carried state, exactly the task 5B same-sample case.
 
 **Obligation stepping algorithm** (the exact model both backends render; sample
 s, trigger signal a, body signal b, bound N >= 1):
@@ -953,12 +970,20 @@ no sample in 0..N; if the path dies earlier (an unhandled input freezes the
 configuration before the deadline), the deadline sample does not exist and
 the obligation is unconfirmable - no violation claim (task 3A, matching
 section 5.5). `input_is`/`output_has` match exactly as in section 5.3
-(pattern matching per 3.1; a named `input_is` field binds its payload into the
-formula body - same-step aliasing to the establishing field's var, sound because
-every use is dominance-guarded - and a named `output_has` field constrains an
-already-bound name; wildcards constrain nothing, literal field arguments compare
-against the consumed input's / emitted output's payload - task 5B); they are false
-at sample 0 (no transition just taken). `next (p)`
+(pattern matching per 3.1; wildcards constrain nothing, literal field arguments
+compare against the consumed input's / emitted output's payload); they are false
+at sample 0 (no transition just taken). **Formula-pattern binding (tasks 5B,
+8B).** A named `input_is` field binds its payload into the formula body by
+aliasing every use to the ESTABLISHING SAMPLE's field var (`fld_{i}_{g}`) -
+same-step when the use is dominance-guarded at the same sample, TRIGGER-STEP
+when the use sits inside a temporal body the atom dominates (the unrolling
+keeps every step's field vars alive, so the cross-sample reference is a plain
+var index - no carried state, no new quantifiers). A named `output_has` field
+constrains an already-bound name the same way; a not-yet-bound name CAPTURES
+the first matching output's field value in emission order (the section 5.1
+determinism rule) via a per-step capture storage built as a reverse-order ite
+chain so the FIRST match wins. Type identity by name applies across samples;
+cross-width uses require the task 3L cast. `next (p)`
 holds at anchor i iff p holds at step i+1; anchors within one step of the
 horizon (i + depth >= k for the property's maximum `next` nesting depth)
 are DROPPED - sound (a dropped anchor can only miss a violation, never create
@@ -975,9 +1000,16 @@ The FULL class - `until`, `bounded_eventually[N]` under another temporal
 operator, and any temporal operator nested under another (including under
 `next`) - is checked only with `--full-properties` (both surfaces: `rfs mc-ref
 --mode smt-bounded --full-properties` and the generated SMT binaries). Its
-expansions are quantifier-free and horizon-truncated: `bounded_eventually[N]`
-at anchor q becomes the disjunction over j in q..min(q+N, k) of the body at
-j (a window exceeding the horizon is PENDING - no violation claim); `p until
+expansions are quantifier-free and horizon-truncated: an ANCHORED
+`bounded_eventually[N]` at anchor q (an implication consequent or a body under
+another temporal operator) becomes the disjunction over j in q..q+N-1 of the
+body at j, ORed with `NOT alive[q+N-1]` - weak at trace death: if the path
+dies before the deadline the obligation is unconfirmable, not a violation
+(task 3A D2, matching section 5.5's terminal-state rule); a window exceeding
+the horizon (q+N-1 >= k) is PENDING outright - no violation claim; bound 0
+checks the body at the anchor sample itself. A TOP-LEVEL one-shot
+`bounded_eventually[N]` keeps its plain horizon-clipped disjunction (its check
+site applies the deadline gate + pending guard itself). `p until
 q` becomes (some j < k with q(j) and p throughout 0..<j - strictly before,
 per the weak-until definition in section 6.1) OR (p throughout 0..<k) - the
 second disjunct is horizon-truncated, weaker than true "p forever", which
@@ -1033,7 +1065,13 @@ exact mode: an enum value is its variant's DECLARATION-ORDER INDEX in a
 `bit<ceil_log2(N)>` word - the same encoding exact mode uses at configuration
 build time (same index order, same width), so every boolean fact exact mode
 derives about enum values holds identically under smt-bounded. Witness traces
-print the variant NAME, not the index. A bare group pattern fires on ANY of
+print the variant NAME, not the index. When N is NOT a power of two, values in
+that width that name no variant (N=3 -> value 3) are PHANTOM: the unrolling
+asserts `fld < N` for every enum field at every step so the solver cannot take
+a phantom value for an unconstrained field (which would dodge cross-sample
+capture equalities and panic the witness display); when N is exactly a power of
+two every width value names a variant and no constraint is emitted (the literal
+N would not fit in the field width). A bare group pattern fires on ANY of
 the group's variants: `enabled_t(i)` is the OR over the group's classes of
 (state-match AND `ev_i == c` AND guard), and such a transition carries no
 payload bindings (validator rule - formula and transition patterns alike

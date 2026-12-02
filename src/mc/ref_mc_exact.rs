@@ -269,7 +269,7 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
         if contains_liveness(&p.formula) {
             continue; // liveness properties are checked post-BFS, not monitored
         }
-        match compile_formula(&p.formula) {
+        match compile_formula(&p.formula, module) {
             Ok(mon) => prop_mons.push((p.name.clone(), mon)),
             Err(_) => skip_warnings.push(format!(
                 "property '{}' is outside the monitor subset; skipped",
@@ -284,7 +284,7 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
         if !selected.iter().any(|x| x == &a.name) {
             continue;
         }
-        match compile_formula(&a.formula) {
+        match compile_formula(&a.formula, module) {
             Ok(mon) => assume_mons.push((a.name.clone(), mon)),
             Err(_) => skip_warnings.push(format!(
                 "assume '{}' is outside the monitor subset; skipped",
@@ -1368,7 +1368,7 @@ fn collect_min_labels(
         if contains_liveness(&p.formula) {
             continue;
         }
-        if let Ok(mon) = compile_formula(&p.formula) {
+        if let Ok(mon) = compile_formula(&p.formula, module) {
             prop_mons.push((p.name.clone(), mon));
         }
     }
@@ -1377,7 +1377,7 @@ fn collect_min_labels(
         if !selected.iter().any(|x| x == &a.name) {
             continue;
         }
-        if let Ok(mon) = compile_formula(&a.formula) {
+        if let Ok(mon) = compile_formula(&a.formula, module) {
             assume_mons.push((a.name.clone(), mon));
         }
     }

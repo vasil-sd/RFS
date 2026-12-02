@@ -14,8 +14,8 @@ use crate::codegen::backends::rust::{
 use crate::codegen::fsm::{self, FsmVariants, VariantInfo};
 use crate::codegen::ident::{rust_binding_ident, rust_ident, snake};
 use crate::codegen::monitor::{
-    self, collect_establishing, collect_used_bind_names, needs_fused_rendering, AnchorRange,
-    MonNode, MonitorPlan, SignalAtom, SignalExpr,
+    self, bind_used_elsewhere, collect_establishing, needs_fused_rendering, AnchorRange, MonNode,
+    MonitorPlan, SignalAtom, SignalExpr,
 };
 use crate::codegen::{AssumptionSelection, BackendOptions, CodegenOutput, PropertyMonitorMode};
 use crate::lang::fold::{fold_const, is_const_expr};
@@ -623,6 +623,7 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
         let mut sigs: Vec<String> = Vec::new();
         let mut blocks: Vec<String> = Vec::new();
         let mut next_id = 0usize;
+        let mut cap_fns: Vec<String> = Vec::new();
         self.render_node(
             &plan.root,
             &mut next_id,
@@ -630,6 +631,9 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
             &mut inits,
             &mut sigs,
             &mut blocks,
+            "",
+            &[],
+            &mut cap_fns,
         )?;
 
         let kind = if plan.is_assumption {
@@ -640,14 +644,17 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
         let sig_fns: Vec<String> = sigs
             .iter()
             .enumerate()
-            .map(|(i, e)| format!("    fn sig_{}(s: &Sample) -> bool {{ {} }}", i, e))
+            // Task 8B: sig functions are METHODS - a carried-capture body reads
+            // the monitor's capture fields through `self`.
+            .map(|(i, e)| format!("    fn sig_{}(&self, s: &Sample) -> bool {{ {} }}", i, e))
             .collect();
         Ok(format!(
-            "{cfg}/// Online monitor for {kind} '{label}' (compiled from the RFS formula).\n{cfg}#[derive(Debug, Clone)]\n{cfg}pub struct Mon_{m} {{\n{fields}\n}}\n{cfg}impl Mon_{m} {{\n{sigs}\n    pub fn new() -> Self {{ Self {{ {inits} }} }}\n    /// Step the monitor on sample `idx`. Returns true when the failure is\n    /// newly confirmed at this sample.\n    pub fn step(&mut self, s: &Sample, idx: usize) -> bool {{\n        let before = self.n0_failed;\n{blocks}\n        self.n0_failed && !before\n    }}\n    /// The sample that started the currently failing obligation (None for\n    /// plain per-sample check failures).\n    pub fn trigger_step(&self) -> Option<usize> {{ (self.n0_trigger_step >= 0).then(|| self.n0_trigger_step as usize) }}\n}}\n",
+            "{cfg}/// Online monitor for {kind} '{label}' (compiled from the RFS formula).\n{cfg}#[derive(Debug, Clone)]\n{cfg}pub struct Mon_{m} {{\n{fields}\n}}\n{cfg}impl Mon_{m} {{\n{sigs}\n{capfns}\n    pub fn new() -> Self {{ Self {{ {inits} }} }}\n    /// Step the monitor on sample `idx`. Returns true when the failure is\n    /// newly confirmed at this sample.\n    pub fn step(&mut self, s: &Sample, idx: usize) -> bool {{\n        let before = self.n0_failed;\n{blocks}\n        self.n0_failed && !before\n    }}\n    /// The sample that started the currently failing obligation (None for\n    /// plain per-sample check failures).\n    pub fn trigger_step(&self) -> Option<usize> {{ (self.n0_trigger_step >= 0).then(|| self.n0_trigger_step as usize) }}\n}}\n",
             label = plan.label,
             fields = fields.iter().map(|f| format!("    {f}")).collect::<Vec<_>>().join(",\n"),
             inits = inits.join(", "),
             sigs = sig_fns.join("\n"),
+            capfns = cap_fns.join("\n"),
             blocks = blocks.join("\n"),
         ))
     }
@@ -660,13 +667,26 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
         inits: &mut Vec<String>,
         sigs: &mut Vec<String>,
         blocks: &mut Vec<String>,
+        gate: &str,
+        caps: &[(String, String, ExprType)],
+        cap_fns: &mut Vec<String>,
     ) -> Result<(), String> {
         let id = *next_id;
         *next_id += 1;
+        // Task 8B: a node under a not-yet-activated Persistent must not step
+        // (the reference interpreter short-circuits `step_node(inner)` until
+        // activation) - wrap its per-sample block in the gate.
+        let push_block = |b: &mut Vec<String>, text: String| {
+            if gate.is_empty() {
+                b.push(text);
+            } else {
+                b.push(format!("        if {gate} {{\n{text}\n        }}"));
+            }
+        };
         match node {
             MonNode::RangeCheck { expr, range } => {
                 let sig = sigs.len();
-                sigs.push(self.gen_signal(expr)?);
+                sigs.push(self.gen_signal_capped(expr, caps)?);
                 fields.push(format!("n{id}_failed: bool"));
                 fields.push(format!("n{id}_trigger_step: i32"));
                 fields.push(format!("n{id}_now: bool"));
@@ -676,9 +696,12 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
                 let cond = Self::range_cond(range);
                 // Per-sample check: `now` is recomputed every sample (the
                 // child may recover); `failed` is sticky for reporting.
-                blocks.push(format!(
-                    "        self.n{id}_now = {cond} && !Self::sig_{sig}(s);\n        if self.n{id}_now {{ self.n{id}_failed = true; }}"
-                ));
+                push_block(
+                    blocks,
+                    format!(
+                        "        self.n{id}_now = {cond} && !self.sig_{sig}(s);\n        if self.n{id}_now {{ self.n{id}_failed = true; }}"
+                    ),
+                );
             }
             MonNode::Obligation {
                 bound,
@@ -687,9 +710,23 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
                 range,
             } => {
                 let tsig = sigs.len();
-                sigs.push(self.gen_signal(trigger)?);
+                sigs.push(self.gen_signal_capped(trigger, &[])?);
+                // Task 8B: the body resolves bound names to THIS node's capture
+                // fields (which shadow any outer carried names of the same name).
+                let own_caps: Vec<(String, String, ExprType)> =
+                    Self::trigger_captures(self.module, trigger)
+                        .iter()
+                        .map(|(n, _t, _d, e)| {
+                            (
+                                n.clone(),
+                                format!("self.n{id}_cap_{}", rust_ident(n)),
+                                e.clone(),
+                            )
+                        })
+                        .collect();
+                let body_caps = Self::merge_caps(caps, &own_caps);
                 let bsig = sigs.len();
-                sigs.push(self.gen_signal(body)?);
+                sigs.push(self.gen_signal_capped(body, &body_caps)?);
                 fields.push(format!("n{id}_failed: bool"));
                 fields.push(format!("n{id}_trigger_step: i32"));
                 inits.push(format!("n{id}_failed: false"));
@@ -700,19 +737,46 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
                     inits.push(format!("n{id}_pending: false"));
                     inits.push(format!("n{id}_remaining: 0"));
                 }
+                // Task 8B: carried captures - the trigger's fresh binds are
+                // snapshotted into per-node fields at the trigger transition.
+                let cap_names = Self::trigger_captures(self.module, trigger);
+                for (n, ty, dflt, _ety) in &cap_names {
+                    fields.push(format!("n{id}_cap_{}: {}", rust_ident(n), ty));
+                    inits.push(format!("n{id}_cap_{}: {}", rust_ident(n), dflt));
+                }
+                if !cap_names.is_empty() {
+                    let prefix = format!("n{id}_cap_");
+                    cap_fns.push(format!(
+                        "    /// Task 8B: snapshot the trigger's fresh captures (obligation n{id}).\n    fn cap_{tsig}(&mut self, s: &Sample) {{\n        {};\n    }}",
+                        render_signal_fused(self.module, &self.variants, trigger, &[], Some(&prefix))?
+                    ));
+                }
+                let store = if cap_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("self.cap_{tsig}(s); ")
+                };
                 fields.push(format!("n{id}_now: bool"));
                 inits.push(format!("n{id}_now: false"));
                 let cond = Self::range_cond(range);
                 if *bound == 0 {
                     // be[0]: the body must hold at the trigger sample itself.
-                    blocks.push(format!(
-                        "        if !self.n{id}_failed && {cond} && Self::sig_{tsig}(s) && !Self::sig_{bsig}(s) {{ self.n{id}_failed = true; self.n{id}_trigger_step = idx as i32; }}\n        self.n{id}_now = self.n{id}_failed;"
-                    ));
+                    // The snapshot lands before the body check so a body that
+                    // references the trigger's binds sees THIS sample's values.
+                    push_block(
+                        blocks,
+                        format!(
+                            "        if !self.n{id}_failed && {cond} && self.sig_{tsig}(s) {{ {store}if !self.sig_{bsig}(s) {{ self.n{id}_failed = true; self.n{id}_trigger_step = idx as i32; }} }}\n        self.n{id}_now = self.n{id}_failed;"
+                        ),
+                    );
                 } else {
                     // D-P3-3 pending model (the algorithm backends render).
-                    blocks.push(format!(
-                        "        if !self.n{id}_failed {{\n            let a = {cond} && Self::sig_{tsig}(s);\n            let b = Self::sig_{bsig}(s);\n            if !self.n{id}_pending && a {{ self.n{id}_pending = true; self.n{id}_remaining = {bound}; self.n{id}_trigger_step = idx as i32; }}\n            if self.n{id}_pending {{\n                if b {{ self.n{id}_pending = false; }}\n                else {{ self.n{id}_remaining -= 1; if self.n{id}_remaining == 0 {{ self.n{id}_failed = true; }} }}\n            }}\n        }}\n        // Obligation failures are terminal: once confirmed, the node is\n        // failing at every later sample.\n        self.n{id}_now = self.n{id}_failed;"
-                    ));
+                    push_block(
+                        blocks,
+                        format!(
+                            "        if !self.n{id}_failed {{\n            let a = {cond} && self.sig_{tsig}(s);\n            if !self.n{id}_pending && a {{ {store}self.n{id}_pending = true; self.n{id}_remaining = {bound}; self.n{id}_trigger_step = idx as i32; }}\n            let b = self.sig_{bsig}(s);\n            if self.n{id}_pending {{\n                if b {{ self.n{id}_pending = false; }}\n                else {{ self.n{id}_remaining -= 1; if self.n{id}_remaining == 0 {{ self.n{id}_failed = true; }} }}\n            }}\n        }}\n        // Obligation failures are terminal: once confirmed, the node is\n        // failing at every later sample.\n        self.n{id}_now = self.n{id}_failed;"
+                        ),
+                    );
                 }
             }
             MonNode::DelayedCheck {
@@ -721,30 +785,69 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
                 range,
             } => {
                 let asig = sigs.len();
-                sigs.push(self.gen_signal(antecedent)?);
+                sigs.push(self.gen_signal_capped(antecedent, &[])?);
+                // Task 8B: the consequent resolves bound names to THIS node's
+                // capture fields (which shadow any outer carried names).
+                let own_caps: Vec<(String, String, ExprType)> =
+                    Self::trigger_captures(self.module, antecedent)
+                        .iter()
+                        .map(|(n, _t, _d, e)| {
+                            (
+                                n.clone(),
+                                format!("self.n{id}_cap_{}", rust_ident(n)),
+                                e.clone(),
+                            )
+                        })
+                        .collect();
+                let cons_caps = Self::merge_caps(caps, &own_caps);
                 let csig = sigs.len();
-                sigs.push(self.gen_signal(consequent)?);
+                sigs.push(self.gen_signal_capped(consequent, &cons_caps)?);
                 fields.push(format!("n{id}_failed: bool"));
                 fields.push(format!("n{id}_trigger_step: i32"));
                 fields.push(format!("n{id}_prev_antecedent: bool"));
-                fields.push(format!("n{id}_now: bool"));
                 inits.push(format!("n{id}_failed: false"));
                 inits.push(format!("n{id}_trigger_step: -1"));
                 inits.push(format!("n{id}_prev_antecedent: false"));
+                // Task 8B: carried captures - the antecedent's fresh binds are
+                // re-snapshotted on every sample it holds, so the consequent at
+                // sample s reads sample s-1's values.
+                let cap_names = Self::trigger_captures(self.module, antecedent);
+                for (n, ty, dflt, _ety) in &cap_names {
+                    fields.push(format!("n{id}_cap_{}: {}", rust_ident(n), ty));
+                    inits.push(format!("n{id}_cap_{}: {}", rust_ident(n), dflt));
+                }
+                if !cap_names.is_empty() {
+                    let prefix = format!("n{id}_cap_");
+                    cap_fns.push(format!(
+                        "    /// Task 8B: snapshot the antecedent's fresh captures (delayed check n{id}).\n    fn cap_{asig}(&mut self, s: &Sample) {{\n        {};\n    }}",
+                        render_signal_fused(self.module, &self.variants, antecedent, &[], Some(&prefix))?
+                    ));
+                }
+                let store = if cap_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("if a {{ self.cap_{asig}(s); }}\n        ")
+                };
+                fields.push(format!("n{id}_now: bool"));
                 inits.push(format!("n{id}_now: false"));
                 let cond = Self::range_cond(range);
                 // Delayed check: the antecedent held at the PREVIOUS sample, so
                 // the consequent must hold now. Failure is terminal; there is
-                // no trigger sample to report (trigger_step stays -1).
-                blocks.push(format!(
-                    "        if !self.n{id}_failed && {cond} && self.n{id}_prev_antecedent && !Self::sig_{csig}(s) {{ self.n{id}_failed = true; }}\n        self.n{id}_prev_antecedent = Self::sig_{asig}(s);\n        // DelayedCheck failures are terminal: once confirmed, the node is\n        // failing at every later sample.\n        self.n{id}_now = self.n{id}_failed;"
-                ));
+                // no trigger sample to report (trigger_step stays -1). The
+                // consequent check runs BEFORE the snapshot update so it reads
+                // the previous sample's captures.
+                push_block(
+                    blocks,
+                    format!(
+                        "        if !self.n{id}_failed && {cond} && self.n{id}_prev_antecedent && !self.sig_{csig}(s) {{ self.n{id}_failed = true; }}\n        let a = self.sig_{asig}(s);\n        {store}self.n{id}_prev_antecedent = a;\n        // DelayedCheck failures are terminal: once confirmed, the node is\n        // failing at every later sample.\n        self.n{id}_now = self.n{id}_failed;"
+                    ),
+                );
             }
             MonNode::And(children) | MonNode::Or(children) => {
                 let mut child_ids: Vec<usize> = Vec::new();
                 for c in children {
                     child_ids.push(*next_id);
-                    self.render_node(c, next_id, fields, inits, sigs, blocks)?;
+                    self.render_node(c, next_id, fields, inits, sigs, blocks, gate, caps, cap_fns)?;
                 }
                 fields.push(format!("n{id}_failed: bool"));
                 fields.push(format!("n{id}_trigger_step: i32"));
@@ -773,10 +876,100 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
                         )
                     })
                     .collect();
-                blocks.push(format!(
-                    "        self.n{id}_now = ({any_all});\n        if self.n{id}_now && !self.n{id}_failed {{\n            self.n{id}_failed = true;\n            let mut ts = i32::MAX;\n{mins}\n            self.n{id}_trigger_step = if ts == i32::MAX {{ -1 }} else {{ ts }};\n        }}",
-                    mins = mins.join("\n")
-                ));
+                push_block(
+                    blocks,
+                    format!(
+                        "        self.n{id}_now = ({any_all});\n        if self.n{id}_now && !self.n{id}_failed {{\n            self.n{id}_failed = true;\n            let mut ts = i32::MAX;\n{mins}\n            self.n{id}_trigger_step = if ts == i32::MAX {{ -1 }} else {{ ts }};\n        }}",
+                        mins = mins.join("\n")
+                    ),
+                );
+            }
+            // Task 8B: `p -> always q` - persistent consequent. The trigger is
+            // checked only while not yet activated (one-shot at top level via
+            // the anchor range, reactive under an Always ancestor); on match,
+            // the trigger's fresh captures are snapshotted and the inner check
+            // runs at every later sample until it fails.
+            MonNode::Persistent {
+                trigger,
+                inner,
+                range,
+            } => {
+                let tsig = sigs.len();
+                sigs.push(self.gen_signal_capped(trigger, &[])?);
+                fields.push(format!("n{id}_activated: bool"));
+                fields.push(format!("n{id}_failed: bool"));
+                fields.push(format!("n{id}_trigger_step: i32"));
+                inits.push(format!("n{id}_activated: false"));
+                inits.push(format!("n{id}_failed: false"));
+                inits.push(format!("n{id}_trigger_step: -1"));
+                let cap_names = Self::trigger_captures(self.module, trigger);
+                for (n, ty, dflt, _ety) in &cap_names {
+                    fields.push(format!("n{id}_cap_{}: {}", rust_ident(n), ty));
+                    inits.push(format!("n{id}_cap_{}: {}", rust_ident(n), dflt));
+                }
+                if !cap_names.is_empty() {
+                    let prefix = format!("n{id}_cap_");
+                    cap_fns.push(format!(
+                        "    /// Task 8B: snapshot the trigger's fresh captures (persistent n{id}).\n    fn cap_{tsig}(&mut self, s: &Sample) {{\n        {};\n    }}",
+                        render_signal_fused(self.module, &self.variants, trigger, &[], Some(&prefix))?
+                    ));
+                }
+                let store = if cap_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("self.cap_{tsig}(s); ")
+                };
+                fields.push(format!("n{id}_now: bool"));
+                inits.push(format!("n{id}_now: false"));
+                let cond = Self::range_cond(range);
+                // 1. Activation - runs before the inner's block so the inner
+                //    steps at the trigger sample itself (reference parity).
+                push_block(
+                    blocks,
+                    format!(
+                        "        if !self.n{id}_failed && !self.n{id}_activated && {cond} && self.sig_{tsig}(s) {{ {store}self.n{id}_activated = true; self.n{id}_trigger_step = idx as i32; }}"
+                    ),
+                );
+                // 2. Inner check, gated on activation (the reference steps the
+                //    inner only once activated); bound names resolve to this
+                //    node's carried-capture fields.
+                let own_caps: Vec<(String, String, ExprType)> = cap_names
+                    .iter()
+                    .map(|(n, _ty, _dflt, ety)| {
+                        (
+                            n.clone(),
+                            format!("self.n{id}_cap_{}", rust_ident(n)),
+                            ety.clone(),
+                        )
+                    })
+                    .collect();
+                // Outer carried names stay visible inside the inner check unless
+                // shadowed by this node's own captures.
+                let inner_caps = Self::merge_caps(caps, &own_caps);
+                let inner_gate = if gate.is_empty() {
+                    format!("self.n{id}_activated")
+                } else {
+                    format!("{gate} && self.n{id}_activated")
+                };
+                let inner_id = *next_id;
+                self.render_node(
+                    inner,
+                    next_id,
+                    fields,
+                    inits,
+                    sigs,
+                    blocks,
+                    &inner_gate,
+                    &inner_caps,
+                    cap_fns,
+                )?;
+                // 3. Failure: the inner's current-sample failure confirms it.
+                push_block(
+                    blocks,
+                    format!(
+                        "        if !self.n{id}_failed && self.n{id}_activated && self.n{inner_id}_now {{ self.n{id}_failed = true; }}\n        // Persistent failures are terminal (the inner check never recovers).\n        self.n{id}_now = self.n{id}_failed;"
+                    ),
+                );
             }
         }
         Ok(())
@@ -796,7 +989,114 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
 
     /// Render a per-sample signal expression against `s: &Sample`.
     fn gen_signal(&self, sig: &SignalExpr) -> Result<String, String> {
-        render_signal_expr(self.module, &self.variants, sig)
+        self.gen_signal_capped(sig, &[])
+    }
+
+    /// Task 8B: render a signal with carried captures in scope - bound names
+    /// resolve to the monitor's capture-field expressions instead of being
+    /// freshly captured from the current sample.
+    fn gen_signal_capped(
+        &self,
+        sig: &SignalExpr,
+        caps: &[(String, String, ExprType)],
+    ) -> Result<String, String> {
+        // Task 8B: a signal that CONSTRAINTS a carried bind (the bind is not
+        // otherwise referenced, so the 5B used-filter would miss it) must also
+        // take the fused path - the plain renderer would drop the constraint.
+        let cap_names: std::collections::HashSet<&str> =
+            caps.iter().map(|(n, _, _)| n.as_str()).collect();
+        let needs_caps_fusion = !cap_names.is_empty() && {
+            let mut establishing = Vec::new();
+            collect_establishing(sig, &mut establishing);
+            establishing
+                .iter()
+                .any(|(_, _, binds)| binds.iter().any(|(n, _)| cap_names.contains(n.as_str())))
+        };
+        // Any non-empty `caps` takes the fused path: a bare expression body
+        // (`x == 5`) has no pattern atoms at all, so the establishing-based
+        // checks above would miss it and the plain renderer would not know x.
+        if needs_fused_rendering(sig) || needs_caps_fusion || !caps.is_empty() {
+            render_signal_fused(self.module, &self.variants, sig, caps, None)
+        } else {
+            render_signal_expr(self.module, &self.variants, sig)
+        }
+    }
+
+    /// Task 8B: the trigger signal's fresh bind names with their Rust field
+    /// type and neutral default - one carried-capture field per name.
+    fn trigger_captures(
+        module: &Module,
+        sig: &SignalExpr,
+    ) -> Vec<(String, String, String, ExprType)> {
+        let mut establishing = Vec::new();
+        collect_establishing(sig, &mut establishing);
+        if establishing.is_empty() {
+            return Vec::new();
+        }
+        // Every established bind gets a carried-capture field: the body signal
+        // (a SEPARATE rendering) is where the use lives, so this signal's own
+        // used-filter would drop exactly the names the body needs. An unused
+        // field is harmless (struct fields do not trip unused warnings).
+        let mut out: Vec<(String, String, String, ExprType)> = Vec::new();
+        for (_g, _v, binds) in &establishing {
+            for (n, _) in binds {
+                if out.iter().any(|(x, _, _, _)| x == n) {
+                    continue;
+                }
+                let ety = lookup_bind_type(module, &establishing, n).unwrap_or(ExprType::IntLit);
+                let ty = Self::bind_rust_type(&ety);
+                let dflt = Self::bind_default_expr(module, &ety);
+                out.push((n.clone(), ty, dflt, ety));
+            }
+        }
+        out
+    }
+
+    /// Task 8B: merge carried-capture mappings - `inner` (this node's trigger
+    /// captures) shadows `outer` (an enclosing temporal node's captures) on a
+    /// name collision.
+    fn merge_caps(
+        outer: &[(String, String, ExprType)],
+        inner: &[(String, String, ExprType)],
+    ) -> Vec<(String, String, ExprType)> {
+        let mut out: Vec<(String, String, ExprType)> = outer.to_vec();
+        for c in inner {
+            if let Some(slot) = out.iter_mut().find(|(n, _, _)| n == &c.0) {
+                *slot = c.clone();
+            } else {
+                out.push(c.clone());
+            }
+        }
+        out
+    }
+
+    /// Rust type for a bound name's expression type.
+    fn bind_rust_type(ty: &ExprType) -> String {
+        match ty {
+            ExprType::Bool => "bool".into(),
+            ExprType::Bit(w) => bit_rust_type(*w).into(),
+            // A bind always takes its type from a declared field (never an
+            // IntLit); the fallback width matches the validator's default.
+            ExprType::IntLit => bit_rust_type(8).into(),
+            ExprType::Enum(n) => rust_ident(n),
+        }
+    }
+
+    /// Neutral default for a carried-capture field (only read after a real
+    /// snapshot has landed - the initial value exists to type-check `new()`).
+    fn bind_default_expr(module: &Module, ty: &ExprType) -> String {
+        match ty {
+            ExprType::Bool => "false".into(),
+            ExprType::Bit(w) => format!("0{}", bit_rust_type(*w)),
+            ExprType::IntLit => format!("0{}", bit_rust_type(8)),
+            ExprType::Enum(n) => module
+                .enums
+                .iter()
+                .find(|e| e.name.as_str() == n.as_str())
+                .and_then(|e| e.variants.first())
+                .map(|v| format!("{}::{}", rust_ident(n), rust_ident(v)))
+                .unwrap_or_else(|| "0u8".into()),
+        }
     }
 
     /// Emit the `AssumeMonitors` aggregate (always present, even when empty).
@@ -1452,7 +1752,8 @@ pub(crate) fn render_signal_expr(
     // a bind-free or all-binds-unused signal takes the plain path below
     // (byte-identical to before).
     if needs_fused_rendering(sig) {
-        return render_signal_fused(module, variants, sig);
+        // The plain path has no carried captures (task 8B): empty `caps`, no store.
+        return render_signal_fused(module, variants, sig, &[], None);
     }
     match sig {
         SignalExpr::Atom(SignalAtom::True) => Ok("true".into()),
@@ -1485,21 +1786,31 @@ pub(crate) fn render_signal_expr(
     }
 }
 
-/// Task 5B: render a bind-bearing signal as ONE fused construct. A sample carries
-/// exactly one input, so the preamble matches `s.input` over the establishing
-/// variants, captures every bound field into a local (defaults elsewhere), and sets
-/// a per-atom matched flag; the boolean structure is then rendered once with those
-/// locals in scope. Signals without binds take the plain path (byte-identical).
+/// Task 5B/8B: render a bind-bearing signal as ONE fused construct. `caps` maps
+/// already-captured names to expressions yielding their values (the monitor's
+/// carried-capture state fields - task 8B); empty for same-sample signals
+/// (task 5B). Names not in `caps` are freshly captured from the current sample:
+/// input binds via one match per establishing atom over `s.input`, output binds
+/// via one find_map per establishing atom over the emission-ordered outputs
+/// vector (first match captures - the recorded determinism rule). Atoms whose
+/// binds are all carried render as pure constraints (no preamble, no flag).
+/// `store_prefix` (task 8B): when set, each establishing atom's fresh captures
+/// are also stored into the monitor's carried-capture fields
+/// (`self.{prefix}{name}`), gated on that atom's matched flag - the snapshot
+/// at trigger time.
 fn render_signal_fused(
     module: &Module,
     variants: &FsmVariants,
     sig: &SignalExpr,
+    caps: &[(String, String, ExprType)],
+    store_prefix: Option<&str>,
 ) -> Result<String, String> {
     let mut establishing = Vec::new();
     collect_establishing(sig, &mut establishing);
-    if establishing.is_empty() {
+    if establishing.is_empty() && caps.is_empty() {
         return render_signal_expr(module, variants, sig);
     }
+    let caps_set: HashSet<&str> = caps.iter().map(|(n, _, _)| n.as_str()).collect();
     // Distinct bind names in collection order -> one local each.
     let mut locals_order: Vec<String> = Vec::new();
     for (_g, _v, binds) in &establishing {
@@ -1509,136 +1820,220 @@ fn render_signal_fused(
             }
         }
     }
-    // Capture only the bound names the body actually references - a pure bind
-    // nothing uses would be a dead store (rustc unused_variables).
-    let mut used = std::collections::HashSet::new();
-    collect_used_bind_names(sig, &mut used);
-    let locals_order: Vec<String> = locals_order
+    // Task 8B: the FIRST establishing atom that names a bind is its provider;
+    // later atoms naming the same bind are constraints against the captured
+    // value (a re-capture would shadow the provider's value - e.g. the 5B echo
+    // property, where output_has constrains the input_is capture). A name
+    // carried in `caps` is provided by NO atom of this signal (the sentinel
+    // index matches none) - every atom naming it is a constraint.
+    let mut first_provider: HashMap<String, usize> = HashMap::new();
+    for (n, _e, _t) in caps {
+        first_provider.entry(n.clone()).or_insert(usize::MAX);
+    }
+    for (i, (_g, _v, binds)) in establishing.iter().enumerate() {
+        for (name, _pos) in binds {
+            first_provider.entry(name.clone()).or_insert(i);
+        }
+    }
+    // Capture only the bound names referenced OUTSIDE their own establishing
+    // position - a pure capture nothing else reads would be a dead store.
+    // Task 8B: a name carried in `caps` is needed even when unreferenced (it
+    // is constrained by a pattern against the carried value). With a snapshot
+    // store (`store_prefix` set), EVERY established name is stored - the store
+    // is its use, since the body that reads it lives in another signal.
+    let mut locals_order: Vec<String> = locals_order
         .into_iter()
-        .filter(|n| used.contains(n))
-        .collect();
-    let local_names: Vec<String> = locals_order
-        .iter()
-        .map(|n| format!("__b_{}", rust_ident(n)))
-        .collect();
-    let flag_names: Vec<String> = (0..establishing.len()).map(|i| format!("__m{i}")).collect();
-    // For each local, which variant provides it and at what field position.
-    let mut provider: HashMap<String, (String, String, usize)> = HashMap::new();
-    for (g, v, binds) in &establishing {
-        for (name, pos) in binds {
-            provider
-                .entry(name.clone())
-                .or_insert_with(|| (g.clone(), v.clone(), *pos));
-        }
-    }
-    // Distinct establishing variants (group, variant) in collection order.
-    let mut distinct: Vec<(String, String)> = Vec::new();
-    for (g, v, _b) in &establishing {
-        if !distinct.iter().any(|(dg, dv)| dg == g && dv == v) {
-            distinct.push((g.clone(), v.clone()));
-        }
-    }
-    // Preamble match arms: one per distinct variant + a catch-all.
-    let mut arms = Vec::new();
-    for (g, v) in &distinct {
-        let vi = variants
-            .input_variant(g, v)
-            .ok_or_else(|| format!("unresolvable input variant {g}.{v}"))?;
-        // Bind every field of the variant by its real name; project the bound ones.
-        let field_binds: Vec<String> = vi.fields.iter().map(|(f, _)| rust_ident(f)).collect();
-        let tuple_vals: Vec<String> = locals_order
-            .iter()
-            .map(|name| {
-                let (pg, pv, pos) = &provider[name];
-                if pg == g && pv == v {
-                    // This arm provides the local - capture the real field value.
-                    format!("{} .clone()", field_binds[*pos])
-                } else {
-                    // Another variant provides it - a type-correct default from the
-                    // PROVIDING variant's field (never read: that atom's flag is false).
-                    let pvi = variants.input_variant(pg, pv).expect("provider resolves");
-                    default_val_expr(module, pvi.fields.get(*pos).map(|f| &f.1))
-                }
-            })
-            .collect();
-        let flag_vals: Vec<String> = establishing
-            .iter()
-            .enumerate()
-            .map(|(_i, (ag, av, _))| (ag == g && av == v).to_string())
-            .collect();
-        arms.push(format!(
-            "Some(Input::{} {{ {} }}) => ({}, {})",
-            rust_ident(&vi.unique_name),
-            field_binds.join(", "),
-            tuple_vals.join(", "),
-            flag_vals.join(", ")
-        ));
-    }
-    let catch_tuple: Vec<String> = locals_order
-        .iter()
-        .map(|name| {
-            // Default from the PROVIDING variant's field type (the value is never
-            // read when that variant did not match - it only types the tuple).
-            let (pg, pv, pos) = &provider[name];
-            let vi = variants
-                .input_variant(pg, pv)
-                .expect("provider variant resolves");
-            default_val_expr(module, vi.fields.get(*pos).map(|f| &f.1))
+        .filter(|n| {
+            if caps_set.contains(n.as_str()) || store_prefix.is_some() {
+                return true;
+            }
+            bind_used_elsewhere(sig, n, first_provider.get(n).copied().unwrap_or(usize::MAX))
         })
         .collect();
-    let catch_flags: Vec<String> = vec!["false".to_string(); establishing.len()];
-    arms.push(format!(
-        "_ => ({}, {})",
-        catch_tuple.join(", "),
-        catch_flags.join(", ")
-    ));
-    let preamble = format!(
-        "let ({}, {}) = match s.input.as_ref() {{\n{}\n}};",
-        local_names.join(", "),
-        flag_names.join(", "),
-        arms.iter()
-            .map(|a| format!("    {a},"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    // The bound names' types (from their providing fields) - gen_expr re-types
-    // every expression through validator::type_expr, so the typing Env must
-    // carry them exactly as the C side's env.bindings does.
+    // Task 8B: carried names referenced by a bare expression body (no pattern
+    // atoms in this signal) still need their alias local.
+    for (n, _e, _t) in caps {
+        if !locals_order.contains(n) && bind_used_elsewhere(sig, n, usize::MAX) {
+            locals_order.push(n.clone());
+        }
+    }
+    // Per-atom classification: an atom ESTABLISHES fresh captures iff it is the
+    // first provider of a used bind not already carried in `caps`; otherwise it
+    // is a constraint and renders without preamble or flag.
+    let mut preamble: Vec<String> = Vec::new();
+    for (n, e, _t) in caps {
+        if locals_order.contains(n) {
+            preamble.push(format!("let __b_{} = {};", rust_ident(n), e));
+        }
+    }
+    let mut atom_flags: HashMap<usize, String> = HashMap::new();
+    let mut stores: Vec<String> = Vec::new();
+    for (i, (g, v, binds)) in establishing.iter().enumerate() {
+        let fresh: Vec<&(String, usize)> = binds
+            .iter()
+            .filter(|(n, _)| {
+                locals_order.contains(n)
+                    && !caps_set.contains(n.as_str())
+                    && first_provider.get(n) == Some(&i)
+            })
+            .collect();
+        if fresh.is_empty() {
+            continue; // carried constraint - no preamble, no flag
+        }
+        let flag = format!("__m{}", atom_flags.len());
+        atom_flags.insert(i, flag.clone());
+        let is_input = module.events.iter().any(|gr| gr.name == *g);
+        let vi = if is_input {
+            variants.input_variant(g, v)
+        } else {
+            variants.output_variant(g, v)
+        }
+        .ok_or_else(|| {
+            format!(
+                "unresolvable {} variant {}.{}",
+                if is_input { "input" } else { "output" },
+                g,
+                v
+            )
+        })?;
+        let field_binds: Vec<String> = vi.fields.iter().map(|(f, _)| rust_ident(f)).collect();
+        // Guards: carried binds of THIS atom must equal their aliases (the
+        // capture came from an earlier sample's input/output).
+        let mut guards: Vec<String> = Vec::new();
+        for (name, pos) in binds {
+            if caps_set.contains(name.as_str()) && locals_order.contains(name) {
+                // The match binds by reference (match ergonomics on `as_ref()` /
+                // `iter()`), so deref to compare against the owned local.
+                guards.push(format!(
+                    "*{} == __b_{}",
+                    field_binds[*pos],
+                    rust_ident(name)
+                ));
+            }
+        }
+        let fresh_locals: Vec<String> = fresh
+            .iter()
+            .map(|(n, _)| format!("__b_{}", rust_ident(n)))
+            .collect();
+        // Task 8B: snapshot the fresh captures into carried-capture fields,
+        // gated on this atom's matched flag (a non-match must not clobber a
+        // previous trigger's snapshot with defaults).
+        if let Some(prefix) = store_prefix {
+            let stmts: Vec<String> = fresh
+                .iter()
+                .map(|(n, _)| {
+                    format!(
+                        "self.{}{} = __b_{} .clone();",
+                        prefix,
+                        rust_ident(n),
+                        rust_ident(n)
+                    )
+                })
+                .collect();
+            stores.push(format!("if {flag} {{ {} }}", stmts.join(" ")));
+        }
+        let tuple_vals: Vec<String> = fresh
+            .iter()
+            .map(|(_, pos)| format!("{} .clone()", field_binds[*pos]))
+            .collect();
+        let defaults: Vec<String> = fresh
+            .iter()
+            .map(|(_, pos)| default_val_expr(module, vi.fields.get(*pos).map(|f| &f.1)))
+            .collect();
+        let guard_str = if guards.is_empty() {
+            String::new()
+        } else {
+            format!(" if {}", guards.join(" && "))
+        };
+        if is_input {
+            preamble.push(format!(
+                "let ({}, {}) = match s.input.as_ref() {{\n    Some(Input::{} {{ {} }}){} => ({}, true),\n    _ => ({}, false),\n}};",
+                fresh_locals.join(", "),
+                flag,
+                rust_ident(&vi.unique_name),
+                field_binds.join(", "),
+                guard_str,
+                tuple_vals.join(", "),
+                defaults.join(", ")
+            ));
+        } else {
+            preamble.push(format!(
+                "let ({}, {}) = s.outputs.iter().find_map(|o| match o {{\n    Output::{} {{ {} }}{} => Some(({}, true)),\n    _ => None,\n}}).unwrap_or(({}, false));",
+                fresh_locals.join(", "),
+                flag,
+                rust_ident(&vi.unique_name),
+                field_binds.join(", "),
+                guard_str,
+                tuple_vals.join(", "),
+                defaults.join(", ")
+            ));
+        }
+    }
+    preamble.extend(stores);
+    // The bound names' types - gen_expr re-types every expression through
+    // validator::type_expr, so the typing Env must carry them.
     let mut bind_types: HashMap<String, ExprType> = HashMap::new();
     for name in &locals_order {
-        let (g, v, pos) = &provider[name];
-        let ty = module
-            .events
-            .iter()
-            .find(|gr| gr.name == *g)
-            .and_then(|group| {
-                group.variants.iter().find_map(|cv| {
-                    if let ConstructorVariant::Struct { name: vn, fields } = cv {
-                        (vn == v && *pos < fields.len())
-                            .then(|| validator::type_to_expr_type(&fields[*pos].ty))
-                    } else {
-                        None
-                    }
-                })
-            })
-            // The validator already proved the field exists with a type; the
-            // fallback only keeps this total (mirrors the C side's expr_type_of).
-            .unwrap_or(ExprType::Bit(8));
-        bind_types.insert(name.clone(), ty);
+        if let Some(ty) = lookup_bind_type(module, &establishing, name) {
+            bind_types.insert(name.clone(), ty);
+        }
+    }
+    // Task 8B: carried names not established in THIS signal (bare expression
+    // bodies) take their type from the caps tuple.
+    for (n, _e, t) in caps {
+        bind_types.entry(n.clone()).or_insert_with(|| t.clone());
     }
     // Render the boolean structure with the fused context.
     let mut ctx = FusedCtx {
         bind_locals: locals_order
             .iter()
-            .zip(local_names.iter())
-            .map(|(n, l)| (n.clone(), l.clone()))
+            .zip(
+                locals_order
+                    .iter()
+                    .map(|n| format!("__b_{}", rust_ident(n))),
+            )
+            .map(|(n, l)| (n.clone(), l))
             .collect(),
         bind_types,
-        atom_idx: 0,
-        flag_names,
+        est_idx: 0,
+        flag_names: atom_flags,
     };
     let body = render_fused_node(module, variants, sig, &mut ctx)?;
-    Ok(format!("{{\n{preamble}\n{body}\n}}"))
+    Ok(format!("{{\n{}\n{body}\n}}", preamble.join("\n")))
+}
+
+/// The establishing field's type for a bound name (first provider in the
+/// collection order); the validator already proved it exists.
+fn lookup_bind_type(
+    module: &Module,
+    establishing: &[(String, String, Vec<(String, usize)>)],
+    name: &str,
+) -> Option<ExprType> {
+    for (g, v, binds) in establishing {
+        let pos = match binds.iter().find(|(n, _)| n == name) {
+            Some((_, p)) => *p,
+            None => continue,
+        };
+        let is_input = module.events.iter().any(|gr| gr.name == *g);
+        let groups: &[crate::lang::ir::ConstructorGroup] = if is_input {
+            &module.events
+        } else {
+            &module.outputs
+        };
+        let dfields = groups.iter().find(|gr| gr.name == *g).and_then(|group| {
+            group.variants.iter().find_map(|cv| {
+                if let ConstructorVariant::Struct { name: vn, fields } = cv {
+                    (vn == v).then(|| fields.clone())
+                } else {
+                    None
+                }
+            })
+        })?;
+        if let Some(f) = dfields.get(pos) {
+            return Some(validator::type_to_expr_type(&f.ty));
+        }
+    }
+    None
 }
 
 /// A field's neutral default for a fused-capture preamble (only read when the
@@ -1672,8 +2067,13 @@ fn default_val_expr(module: &Module, ty: Option<&Type>) -> String {
 struct FusedCtx {
     bind_locals: HashMap<String, String>,
     bind_types: HashMap<String, ExprType>,
-    atom_idx: usize,
-    flag_names: Vec<String>,
+    /// Running ESTABLISHING-atom index (bind-bearing InputIs AND OutputHas
+    /// atoms - tree order must match [`collect_establishing`]).
+    est_idx: usize,
+    /// Task 8B: establishing-atom index -> matched flag. Constraint atoms
+    /// (their bind is provided by an earlier atom, or carried from another
+    /// sample) have no entry and render as field-equality matches.
+    flag_names: HashMap<usize, String>,
 }
 
 /// Render one node of a bind-bearing signal with the fused context in scope.
@@ -1699,48 +2099,56 @@ fn render_fused_node(
             Ok(rendered)
         }
         SignalExpr::Atom(SignalAtom::InputIs(p)) => {
-            // An establishing atom renders as its matched flag AND its literal
-            // constraints on the captured locals. A bind-less atom renders plainly.
             let has_binds = matches!(&p.variant, Some(PatternVariant::Struct { fields, .. }) if fields.iter().any(|f| matches!(f.pattern, PatternExpr::Bind { .. })));
             if !has_binds {
                 return input_is_sample_expr(variants, p)
                     .ok_or_else(|| "unresolvable input pattern".to_string());
             }
-            let flag = ctx.flag_names[ctx.atom_idx].clone();
-            ctx.atom_idx += 1;
-            // Literal constraints (Int/Bool/EnumVariant) on the captured locals.
-            let mut conjs = vec![flag.clone()];
-            if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
-                for pf in fields {
-                    match &pf.pattern {
-                        PatternExpr::Int { value } => {
-                            if let Some(name) = &pf.name {
-                                let local = &ctx.bind_locals[name];
-                                conjs.push(format!("{local} == {value}"));
+            // Bind-bearing: occupies an establishing slot (tree order must
+            // match [`collect_establishing`]).
+            let idx = ctx.est_idx;
+            ctx.est_idx += 1;
+            match ctx.flag_names.get(&idx) {
+                // Establishing atom: its matched flag AND literal constraints on
+                // the freshly captured locals.
+                Some(flag) => {
+                    let mut conjs = vec![flag.clone()];
+                    if let Some(PatternVariant::Struct { fields, .. }) = &p.variant {
+                        for pf in fields {
+                            match &pf.pattern {
+                                PatternExpr::Int { value } => {
+                                    if let Some(name) = &pf.name {
+                                        let local = &ctx.bind_locals[name];
+                                        conjs.push(format!("{local} == {value}"));
+                                    }
+                                }
+                                PatternExpr::Bool { value } => {
+                                    if let Some(name) = &pf.name {
+                                        let local = &ctx.bind_locals[name];
+                                        conjs.push(format!("{local} == {value}"));
+                                    }
+                                }
+                                PatternExpr::EnumVariant { path } => {
+                                    if let Some(name) = &pf.name {
+                                        let local = &ctx.bind_locals[name];
+                                        let e = path
+                                            .iter()
+                                            .map(|x| rust_ident(x))
+                                            .collect::<Vec<_>>()
+                                            .join("::");
+                                        conjs.push(format!("{local} == {e}"));
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        PatternExpr::Bool { value } => {
-                            if let Some(name) = &pf.name {
-                                let local = &ctx.bind_locals[name];
-                                conjs.push(format!("{local} == {value}"));
-                            }
-                        }
-                        PatternExpr::EnumVariant { path } => {
-                            if let Some(name) = &pf.name {
-                                let local = &ctx.bind_locals[name];
-                                let e = path
-                                    .iter()
-                                    .map(|x| rust_ident(x))
-                                    .collect::<Vec<_>>()
-                                    .join("::");
-                                conjs.push(format!("{local} == {e}"));
-                            }
-                        }
-                        _ => {}
                     }
+                    Ok(conjs.join(" && "))
                 }
+                // Carried-constraint atom (task 8B): every bind resolves to a
+                // captured value - render the variant match with field equalities.
+                None => input_is_constraint_expr(variants, p, &ctx.bind_locals),
             }
-            Ok(conjs.join(" && "))
         }
         SignalExpr::Atom(SignalAtom::OutputHas(p)) => {
             // A constraint bind renders as a field-equality against the captured
@@ -1749,6 +2157,14 @@ fn render_fused_node(
             if !has_bind {
                 return output_has_sample_expr(variants, p)
                     .ok_or_else(|| "unresolvable output pattern".to_string());
+            }
+            // Task 8B: an ESTABLISHING output atom (first provider of its
+            // binds) renders as its matched flag - the preamble's find_map
+            // already performed the first-match-in-emission-order capture.
+            let idx = ctx.est_idx;
+            ctx.est_idx += 1;
+            if let Some(flag) = ctx.flag_names.get(&idx) {
+                return Ok(format!("({flag})"));
             }
             let inner = render_output_has_fused(variants, p, &ctx.bind_locals)?;
             Ok(format!("s.outputs.iter().any(|o| {{ {} }})", inner))
@@ -1833,10 +2249,11 @@ fn render_output_has_fused(
                         .join("::")
                 )),
                 // Task 5B: a bound-name constraint - the field equals the captured local.
-                PatternExpr::Bind { name } => {
-                    let local = bind_locals.get(name)?;
-                    Some(format!("*{b} == {local}"))
-                }
+                PatternExpr::Bind { name } => bind_locals
+                    .get(name)
+                    .map(|local| format!("*{b} == {local}")),
+                // Task 8B: a pure capture with no other reference has no
+                // local - it constrains nothing (wildcard).
                 _ => None,
             }
         })
@@ -1874,6 +2291,64 @@ fn gen_fused_expr(
         fctx.names.insert(name.clone(), local.clone());
     }
     gen_expr(e, env, &fctx)
+}
+
+/// Task 8B: render a carried-constraint `input_is` atom - every bind resolves
+/// to a value captured in an earlier sample, so the atom is a pure constraint:
+/// match the current input against the variant and require each bound field to
+/// equal its captured local (literals guard as in the plain renderer).
+fn input_is_constraint_expr(
+    variants: &FsmVariants,
+    pattern: &EventPattern,
+    bind_locals: &HashMap<String, String>,
+) -> Result<String, String> {
+    let Some(PatternVariant::Struct { name, fields }) = &pattern.variant else {
+        // No binds possible - the plain renderer covers it.
+        return input_is_sample_expr(variants, pattern)
+            .ok_or_else(|| "unresolvable input pattern".to_string());
+    };
+    let v = variants
+        .input_variant(&pattern.group, name)
+        .ok_or_else(|| "unresolvable input variant".to_string())?;
+    if v.fields.len() != fields.len() {
+        return Err("input pattern arity mismatch".to_string());
+    }
+    let conjs: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, pf)| {
+            let f = rust_ident(&v.fields[i].0);
+            match &pf.pattern {
+                PatternExpr::Bind { name } => match bind_locals.get(name) {
+                    Some(local) => Ok(format!("*{} == {}", f, local)),
+                    // Task 8B: a pure capture with no other reference has no
+                    // local - it constrains nothing (wildcard).
+                    None => Ok("true".to_string()),
+                },
+                PatternExpr::Int { value } => Ok(format!("*{} == {}", f, value)),
+                PatternExpr::Bool { value } => Ok(format!("*{} == {}", f, value)),
+                PatternExpr::EnumVariant { path } => Ok(format!(
+                    "*{} == {}",
+                    f,
+                    path.iter()
+                        .map(|x| rust_ident(x))
+                        .collect::<Vec<_>>()
+                        .join("::")
+                )),
+                PatternExpr::Wildcard => Ok("true".to_string()),
+            }
+        })
+        .collect::<Result<Vec<String>, String>>()?;
+    Ok(format!(
+        "match s.input.as_ref() {{ Some(Input::{} {{ {} }}) => {}, _ => false }}",
+        rust_ident(&v.unique_name),
+        v.fields
+            .iter()
+            .map(|(f, _)| rust_ident(f))
+            .collect::<Vec<_>>()
+            .join(", "),
+        conjs.join(" && ")
+    ))
 }
 
 fn input_is_sample_expr(variants: &FsmVariants, pattern: &EventPattern) -> Option<String> {

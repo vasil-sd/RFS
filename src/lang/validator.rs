@@ -926,6 +926,17 @@ pub fn is_safety_formula(f: &Formula) -> bool {
 struct BoundInfo {
     ty: ExprType,
     group: String,
+    /// Task 8B: which atom kind established the binding. The degenerate
+    /// same-name-different-group warning applies only to two `input_is` atoms
+    /// (at most one input fires per sample, so their conjunction can never
+    /// hold); an `output_has` capture never makes a cross-group conjunction
+    /// unsatisfiable (a sample carries a vector of outputs).
+    from_input: bool,
+    /// Task 8B.6: true once the binding has crossed a temporal barrier - the
+    /// use is at a DIFFERENT sample than the establishment (trigger-time
+    /// capture), so a cross-group constraint there is the flagship correlation,
+    /// not a same-sample degeneracy: the warning is suppressed.
+    barriered: bool,
 }
 
 pub fn type_formula(
@@ -934,20 +945,24 @@ pub fn type_formula(
     env: &Env,
     warns: &mut Vec<String>,
 ) -> Result<(), String> {
-    // Task 5B: formula `input_is` patterns bind named fields (V1 same-sample
-    // scope, evaluation-order dominance). The walk starts with no bindings in
-    // scope; each dominating `input_is` extends the set for the positions to its
-    // right. `output_has` constrains already-bound names only.
+    // Task 5B + 8B: formula `input_is` / `output_has` patterns bind named fields
+    // (evaluation-order dominance). The walk starts with no bindings in scope;
+    // each dominating atom extends the set for the positions to its right. A
+    // temporal body sees the bindings established OUTSIDE it (task 8B's outside-in
+    // flow - the use references the trigger-time capture), but binds introduced
+    // inside never escape it.
     let mut bound: HashMap<String, BoundInfo> = HashMap::new();
     type_formula_dom(f, module, env, &mut bound, warns)
 }
 
-/// The evaluation-order-dominance walk (task 5B). A bound name is in scope at a
-/// position iff every left-to-right short-circuit path reaching it has already
-/// matched the binding atom. `bound` carries the names established by atoms that
-/// dominate the current position; it is extended as the walk proceeds left to
-/// right through `And`/`Implies` antecedents, and reset across `Or`/`Not`/temporal
-/// boundaries where a bind cannot reach.
+/// The evaluation-order-dominance walk (task 5B, extended to cross-sample uses by
+/// task 8B). A bound name is in scope at a position iff every left-to-right
+/// short-circuit path reaching it has already matched the binding atom. `bound`
+/// carries the names established by atoms that dominate the current position; it
+/// is extended as the walk proceeds left to right through `And`/`Implies`
+/// antecedents, and reset across `Or` boundaries where a bind cannot reach.
+/// Temporal nodes pass the outer bindings INTO their bodies (outside-in) but
+/// discard any captures introduced inside (the inside-out barrier).
 fn type_formula_dom(
     f: &Formula,
     module: &Module,
@@ -995,68 +1010,43 @@ fn type_formula_dom(
             let mut r_bound = bound.clone();
             type_formula_dom(right, module, env, &mut r_bound, warns)
         }
-        // Temporal nodes: the V1 co-evaluation gate. A use of a name established
-        // OUTSIDE this node (i.e. in `bound`) inside the body is rejected - the
-        // establishing atom is not co-evaluated with the use (cross-sample binding
-        // is task 8B). Binds introduced inside never escape, and outer binds are not
-        // available inside (they are not co-evaluated), so the body walks a fresh set.
+        // Temporal nodes (task 8B): the V1 co-evaluation gate is deleted - outer
+        // bindings flow INTO the body (outside-in: a use inside references the
+        // trigger-time capture established outside), but binds introduced INSIDE
+        // never escape it (the parent's other side is reached independently of any
+        // inner capture) - walk a clone, discard its extensions.
         Formula::Next { inner }
         | Formula::Always { inner }
         | Formula::BoundedAlways { inner, .. }
         | Formula::Eventually { inner }
         | Formula::BoundedEventually { inner, .. } => {
-            if let Some(name) = formula_refs_bound(inner, bound) {
-                return Err(format!(
-                    "use of bound name '{name}' inside a temporal operator whose establishing input_is is outside it - cross-sample binding is not supported in this version (Phase 18 task 8B)"
-                ));
+            let mut inner_bound = bound.clone();
+            // Task 8B.6: the body evaluates at a LATER sample than the
+            // establishment - mark inherited bindings barriered so a cross-group
+            // constraint inside is the flagship correlation, not a same-sample
+            // degeneracy (the warning is suppressed for them).
+            for info in inner_bound.values_mut() {
+                info.barriered = true;
             }
-            let mut inner_bound: HashMap<String, BoundInfo> = HashMap::new();
             type_formula_dom(inner, module, env, &mut inner_bound, warns)
         }
-        // `Until`: both operands sit under the temporal node; the gate applies to
-        // each, and neither operand's captures are co-evaluated with the other.
+        // `Until`: both operands sit under the temporal node and see the outer
+        // bindings (outside-in), but neither operand's captures leak to the other
+        // - each walks its own clone of the outer set. Both operands evaluate at
+        // later samples than the establishment, so their inherited bindings are
+        // barriered too (task 8B.6).
         Formula::Until { left, right } => {
-            if let Some(name) =
-                formula_refs_bound(left, bound).or_else(|| formula_refs_bound(right, bound))
-            {
-                return Err(format!(
-                    "use of bound name '{name}' inside a temporal operator whose establishing input_is is outside it - cross-sample binding is not supported in this version (Phase 18 task 8B)"
-                ));
+            let mut l_bound = bound.clone();
+            for info in l_bound.values_mut() {
+                info.barriered = true;
             }
-            let mut l_bound: HashMap<String, BoundInfo> = HashMap::new();
             type_formula_dom(left, module, env, &mut l_bound, warns)?;
-            let mut r_bound: HashMap<String, BoundInfo> = HashMap::new();
+            let mut r_bound = bound.clone();
+            for info in r_bound.values_mut() {
+                info.barriered = true;
+            }
             type_formula_dom(right, module, env, &mut r_bound, warns)
         }
-    }
-}
-
-/// True (returning the name) iff the formula subtree contains an expression use of
-/// a name in `bound` - the V1 co-evaluation gate's detection (task 5B). Only
-/// single-segment path uses count (a bind is referenced as a bare identifier).
-fn formula_refs_bound(f: &Formula, bound: &HashMap<String, BoundInfo>) -> Option<String> {
-    match f {
-        Formula::Expr { expr } => {
-            let mut names = HashSet::new();
-            collect_names(expr, &mut names);
-            names.iter().find(|n| bound.contains_key(*n)).cloned()
-        }
-        Formula::Not { inner } => formula_refs_bound(inner, bound),
-        Formula::And { left, right }
-        | Formula::Or { left, right }
-        | Formula::Implies { left, right } => {
-            formula_refs_bound(left, bound).or_else(|| formula_refs_bound(right, bound))
-        }
-        Formula::Next { inner }
-        | Formula::Always { inner }
-        | Formula::BoundedAlways { inner, .. }
-        | Formula::Eventually { inner }
-        | Formula::BoundedEventually { inner, .. } => formula_refs_bound(inner, bound),
-        Formula::Until { left, right } => {
-            formula_refs_bound(left, bound).or_else(|| formula_refs_bound(right, bound))
-        }
-        // Atoms introduce bindings but do not USE a name as an expression path.
-        Formula::InputIs { .. } | Formula::OutputHas { .. } => None,
     }
 }
 
@@ -1106,6 +1096,8 @@ fn check_pattern_group(
                         BoundInfo {
                             ty: fty,
                             group: pattern.group.clone(),
+                            from_input: true,
+                            barriered: false,
                         },
                     );
                 }
@@ -1116,7 +1108,17 @@ fn check_pattern_group(
                             existing.ty, existing.group, fty
                         ));
                     }
-                    if existing.group != pattern.group {
+                    // Task 8B: the degenerate warning extends to cross-group
+                    // constraints generally - it fires exactly when TWO input_is
+                    // atoms of different groups share a name AT THE SAME SAMPLE
+                    // (at most one input fires per sample, so their conjunction
+                    // can never hold). An output_has-established binding
+                    // constrained here is the flagship correlation and stays
+                    // satisfiable - no warning. A barriered binding (task 8B.6)
+                    // is constrained at a LATER sample than it was established,
+                    // so the two groups never co-occur - no warning either.
+                    if existing.from_input && existing.group != pattern.group && !existing.barriered
+                    {
                         warns.push(format!(
                             "bound name '{name}' is established by input_is group '{}' and constrained by a different group '{}' - at most one input fires per sample, so this conjunction can never hold",
                             existing.group, pattern.group
@@ -1129,9 +1131,10 @@ fn check_pattern_group(
     Ok(())
 }
 
-/// Task 5B: an `output_has` pattern's named fields CONSTRAIN already-bound names
-/// (type identity by name); a name not bound by an `input_is` is an error naming
-/// task 8B (output capture is deferred). Structural validation runs first.
+/// Task 8B: an `output_has` pattern's named fields BIND when not yet in scope
+/// (the first matching output in emission order establishes the value - the
+/// atom's truth is unchanged by the capture) and CONSTRAIN when already bound
+/// (type identity by name). Structural validation runs first.
 fn check_output_pattern_group(
     pattern: &OutputPattern,
     module: &Module,
@@ -1170,9 +1173,18 @@ fn check_output_pattern_group(
             let fty = type_to_expr_type(&f.ty);
             match bound.get(name) {
                 None => {
-                    return Err(format!(
-                        "output_has pattern field '{name}' is not bound by an input_is in this formula - output_has capture is not supported in this version (bind the value with input_is, or see Phase 18 task 8B)"
-                    ));
+                    // Task 8B: a not-yet-bound name CAPTURES (first-match-in-
+                    // emission-order; the decision record is in the task file's
+                    // Changes in design decisions).
+                    bound.insert(
+                        name.clone(),
+                        BoundInfo {
+                            ty: fty,
+                            group: pattern.group.clone(),
+                            from_input: false,
+                            barriered: false,
+                        },
+                    );
                 }
                 Some(existing) => {
                     if existing.ty != fty {
@@ -2057,40 +2069,142 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------------
+    // Task 8B: cross-sample binding (V2) - the V1 co-evaluation gate is
+    // deleted; outside-in temporal uses validate, the inside-out barrier
+    // still rejects, and output_has captures.
+    // ------------------------------------------------------------------
+
     #[test]
-    fn task5b_temporal_use_of_outer_bind_names_8b() {
-        // A use of a bind under a temporal node whose establishing atom is OUTSIDE
-        // that node is the V1 co-evaluation gate - rejected, naming task 8B.
-        let m = module_from(
+    fn task8b_outside_in_temporal_uses_validate() {
+        // The forms 5B's gate rejected now validate: a use of a bind under a
+        // temporal node whose establishing atom is OUTSIDE that node references
+        // the trigger-time capture.
+        let ok = [
+            // persistent always-consequent (the flagship V2 shape).
             "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : input_is(E(V(x))) -> always (x == 5) ; }",
-        );
-        let errs = validate_module(&m);
-        assert!(
-            errs.iter().any(|e| e.message.contains("Phase 18 task 8B")),
-            "temporal use of an outer bind must name task 8B: {errs:?}"
-        );
-        // A `next` body using the outer bind is likewise rejected.
-        let m = module_from(
+            // next body using the outer bind.
             "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) -> next (x == 5)) ; }",
+            // bounded_eventually body correlating two payloads across samples
+            // (the task file's motivating example, always-wrapped).
+            "module m { enum State { A } initial A event E(Payload(x: bit<8>, y: bit<8>)) event F(Payload2(y: bit<8>, x: bit<8>)) prop p : always (input_is(E(Payload(x, y))) -> bounded_eventually[5](input_is(F(Payload2(y, x))))) ; }",
+            // per-trigger capture under always.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) -> bounded_eventually[3](x == 5)) ; }",
+            // nested temporals: x crosses two barriers outside-in.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : input_is(E(V(x))) -> always (bounded_eventually[3](x == 5)) ; }",
+            // until body sees the outer bind.
+            "module m { enum State { A, B } initial A event E(V(x: bit<8>)) prop p : input_is(E(V(x))) -> (state == A until x == 5) ; }",
+        ];
+        for src in ok {
+            let m = module_from(src);
+            assert!(
+                validate_module(&m).is_empty(),
+                "outside-in temporal use must validate: {src} -> {:?}",
+                validate_module(&m)
+            );
+        }
+    }
+
+    #[test]
+    fn task8b_inside_out_escape_still_rejected() {
+        // A bind introduced INSIDE a temporal body never escapes it - the outer
+        // use references a capture that does not exist before the body runs.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : bounded_eventually[5](input_is(E(V(x))) && x == 5) -> x == 7 ; }",
         );
         let errs = validate_module(&m);
         assert!(
-            errs.iter().any(|e| e.message.contains("Phase 18 task 8B")),
-            "next-body use of an outer bind must name task 8B: {errs:?}"
+            errs.iter()
+                .any(|e| e.message.contains("unknown identifier 'x'")),
+            "inside-out escape must be rejected: {errs:?}"
+        );
+        // Likewise under always.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) prop p : always (input_is(E(V(x))) && x == 5) -> x == 7 ; }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("unknown identifier 'x'")),
+            "inside-out escape under always must be rejected: {errs:?}"
         );
     }
 
     #[test]
-    fn task5b_output_has_unbound_name_names_8b() {
-        // An unbound name in an output_has pattern is a capture attempt - rejected,
-        // naming task 8B (output capture is deferred).
+    fn task8b_output_has_capture_accepted() {
+        // An unbound name in an output_has pattern now CAPTURES (first-match-in-
+        // emission-order) - 5B's constrain-only error is gone.
         let m = module_from(
             "module m { enum State { A } initial A output O(W(x: bit<8>)) prop p : always (output_has(O(W(x)))) ; }",
         );
+        assert!(
+            validate_module(&m).is_empty(),
+            "output_has capture must validate: {:?}",
+            validate_module(&m)
+        );
+        // Output capture feeding a cross-sample use: every request output is
+        // answered with the same id within 5 steps.
+        let m = module_from(
+            "module m { enum State { A } initial A output Req(Id(id: bit<8>)) output Resp(Id(id: bit<8>)) prop p : always (output_has(Req(Id(id))) -> bounded_eventually[5](output_has(Resp(Id(id))))) ; }",
+        );
+        assert!(
+            validate_module(&m).is_empty(),
+            "output-capture correlation must validate: {:?}",
+            validate_module(&m)
+        );
+    }
+
+    #[test]
+    fn task8b_cross_sample_type_identity_enforced() {
+        // The task file's rejected shape: Payload(bit<4>, bit<8>) vs
+        // Payload2(bit<8>, bit<4>) with pattern Payload2(y, x) - y bound bit<4>
+        // used at a bit<8> field, x bound bit<8> used at a bit<4> field.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(Payload(a: bit<4>, b: bit<8>)) event F(Payload2(c: bit<8>, d: bit<4>)) prop p : always (input_is(E(Payload(y, x))) -> bounded_eventually[5](input_is(F(Payload2(y, x))))) ; }",
+        );
         let errs = validate_module(&m);
         assert!(
-            errs.iter().any(|e| e.message.contains("Phase 18 task 8B")),
-            "output_has capture must name task 8B: {errs:?}"
+            errs.iter()
+                .any(|e| e.message.contains("bound names require identical types")),
+            "cross-sample type mismatch must be rejected: {errs:?}"
+        );
+        // The matching-width twin validates.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(Payload(a: bit<8>, b: bit<4>)) event F(Payload2(c: bit<8>, d: bit<4>)) prop p : always (input_is(E(Payload(x, y))) -> bounded_eventually[5](input_is(F(Payload2(x, y))))) ; }",
+        );
+        assert!(
+            validate_module(&m).is_empty(),
+            "matching-width cross-sample correlation must validate: {:?}",
+            validate_module(&m)
+        );
+    }
+
+    #[test]
+    fn task8b_degenerate_warning_only_for_input_is_pairs() {
+        // Two input_is atoms of different groups sharing a name still warn
+        // (at most one input fires per sample). The warning surfaces through
+        // module_warnings (validate_module discards non-fatal warns).
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) event F(W(x: bit<8>)) prop p : always (input_is(E(V(x))) && input_is(F(W(x)))) ; }",
+        );
+        let warns = module_warnings(&m);
+        assert!(
+            warns.iter().any(|w| w.contains("can never hold")),
+            "input_is pair of different groups must warn: {warns:?}"
+        );
+        // An output_has-established binding constrained by an input_is (or vice
+        // versa) is satisfiable - NO warning.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O(W(x: bit<8>)) prop p : always (output_has(O(W(x))) && input_is(E(V(x)))) ; }",
+        );
+        assert!(
+            validate_module(&m).is_empty()
+                && !module_warnings(&m)
+                    .iter()
+                    .any(|w| w.contains("can never hold")),
+            "output-capture + input-constraint must not carry the degenerate warning: {:?} / {:?}",
+            validate_module(&m),
+            module_warnings(&m)
         );
     }
 

@@ -309,6 +309,25 @@ fn print_expr_min(e: &Expr, min_prec: u8) -> String {
             };
             (format!("bit<{}>({})", width, inner), PREC_PRIMARY)
         }
+        // Task 8C: sample-designated evaluation. The inner is a full expression
+        // (parsed by `expr`), so it is parenthesized unless it is a bare primary
+        // (round-trip fidelity: parse(print(e)) == e).
+        Expr::ValueAt { time, inner } => {
+            let t = match time {
+                ValueAtTime::Now => "now",
+                ValueAtTime::Prev => "prev",
+                ValueAtTime::Trigger => "trigger",
+                ValueAtTime::TriggerPrev => "trigger_prev",
+            };
+            let bare = matches!(inner.as_ref(), Expr::Int { .. } | Expr::Bool { .. })
+                || matches!(inner.as_ref(), Expr::Path { path } if path.len() == 1);
+            let inner = if bare {
+                print_expr_min(inner, PREC_PRIMARY)
+            } else {
+                format!("({})", print_expr_min(inner, 0))
+            };
+            (format!("value_at({}, {})", t, inner), PREC_PRIMARY)
+        }
     };
     if prec < min_prec {
         format!("({})", core)
@@ -356,6 +375,8 @@ fn expr_has_boolean_op(e: &Expr) -> bool {
         Expr::Int { .. } | Expr::Bool { .. } | Expr::Path { .. } => false,
         Expr::Unary { expr, .. } => expr_has_boolean_op(expr),
         Expr::Cast { expr, .. } => expr_has_boolean_op(expr),
+        // Task 8C: value_at delegates to its inner expression.
+        Expr::ValueAt { inner, .. } => expr_has_boolean_op(inner),
         Expr::Binary { op, left, right } => {
             matches!(op, BinOp::LogicAnd | BinOp::LogicOr)
                 || expr_has_boolean_op(left)

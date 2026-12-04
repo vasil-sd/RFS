@@ -2414,9 +2414,11 @@ fn raft_election_log_single_leader_per_term_and_the_majority_vote_defect() {
     let dir = repo_root().join("crates/examples/raft_election_log");
     let (code, out) = run_script(&dir, "run.sh");
     assert_eq!(code, 0, "run.sh failed:\n{out}");
-    // The passing spec: PASS complete with the pinned state count.
+    // The passing spec: PASS complete with the pinned state count. (Task 8C
+    // retired the append_advanced witness variable, halving the state space from
+    // 8064 to 4096.)
     assert!(
-        out.contains("status=pass-complete states=8064"),
+        out.contains("status=pass-complete states=4096"),
         "pinned PASS summary missing:\n{out}"
     );
     // The failing variant: single_leader_per_term violated by the introduced defect.
@@ -2425,7 +2427,7 @@ fn raft_election_log_single_leader_per_term_and_the_majority_vote_defect() {
         "pinned FAIL summary missing:\n{out}"
     );
     assert!(
-        out.contains("from=State::Candidate to=State::Leader vars=Vars { term: 1, votes: 2, last_log_index: 0, append_advanced: false }"),
+        out.contains("from=State::Candidate to=State::Leader vars=Vars { term: 1, votes: 2, last_log_index: 0 }"),
         "pinned CE defect step missing:\n{out}"
     );
     assert!(
@@ -2434,8 +2436,8 @@ fn raft_election_log_single_leader_per_term_and_the_majority_vote_defect() {
     );
     // The fix re-runs to PASS; both generated backends agree (byte-identical reports).
     assert!(
-        out.matches("status=pass-complete states=8064").count() >= 3,
-        "expected pass + both-backend parity (3x states=8064), got:\n{out}"
+        out.matches("status=pass-complete states=4096").count() >= 3,
+        "expected pass + both-backend parity (3x states=4096), got:\n{out}"
     );
     // Production codegen compiles in both backends.
     assert!(

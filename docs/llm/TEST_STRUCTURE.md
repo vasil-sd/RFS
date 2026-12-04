@@ -1,4 +1,4 @@
-<!-- llm-budget: 1602 -->
+<!-- llm-budget: 1615 -->
 # RFS Test Structure - function and type inventory
 
 Complete, dependency-annotated inventory of every function and every data
@@ -503,6 +503,7 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | tests/smt_bounded_test.rs::smt_bounded_task3m_sample0_violated_assumption | tests/smt_bounded_test.rs::rust_e2e_project, tests/smt_bounded_test.rs::root, tests/smt_bounded_test.rs::generate, tests/smt_bounded_test.rs::compile_c, tests/smt_bounded_test.rs::build_rust, tests/smt_bounded_test.rs::run_bin_full | SMT bounded end-to-end suite | model-checking | task 3M generated-backends leg: both backends run the sample-0-violating spec - identical error line + exit 1, C output gcc -Wall clean |  |
 | tests/smt_bounded_test.rs::smt_bounded_task8b_full_class_captures |  |  |  |  |  |
 | tests/smt_bounded_test.rs::smt_bounded_task8b_temporal_captures |  |  |  |  |  |
+| tests/smt_bounded_test.rs::smt_bounded_task8c_value_at_prev_corpus |  |  |  | Task 8C: the corpus prev-demo (example 59) under both generated SMT backends - PASS within bound, byte-parity. |  |
 | tests/ref_mc_sweep_test.rs::prep | src/lang/parser.rs::parse_file, src/lang/validator.rs::validate_ir, src/mc/ref_mc.rs::RefConfig, src/mc/ref_mc.rs::run, src/mc/ref_mc.rs::render_text, src/mc/ref_mc.rs::to_json_report, src/codegen/mod.rs::get_backend, src/codegen/mod.rs::BackendOptions, tests/ref_mc_sweep_test.rs::Prep | Ref-MC soundness suites, Reference MC, Shared MC concepts, Rust backend | differential soundness | all in-process phases for one sample (parse, validate, ref_mc run, text+JSON rendering, Rust MC codegen); runs in a watchdog thread so a stuck ref_mc cannot stall the suite. |  |
 | tests/ref_mc_sweep_test.rs::wait_watchdog | tests/ref_mc_sweep_test.rs::SampleErr, tests/ref_mc_sweep_test.rs::Prep | Ref-MC soundness suites, Reference MC, Shared MC concepts, Rust backend | differential soundness | wait for the watchdog result, honoring stop + deadline in 50ms ticks. |  |
 | tests/ref_mc_sweep_test.rs::run_bounded | tests/ref_mc_sweep_test.rs::SampleErr | Ref-MC soundness suites, Reference MC, Shared MC concepts, Rust backend | differential soundness | run a subprocess with stdout/stderr captured, bounded by a deadline; the child is killed on timeout or when stop is observed. |  |
@@ -890,6 +891,10 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/lang/validator.rs::tests::task8b_inside_out_escape_still_rejected |  |  |  |  |  |
 | src/lang/validator.rs::tests::task8b_output_has_capture_accepted |  |  |  |  |  |
 | src/lang/validator.rs::tests::task8b_outside_in_temporal_uses_validate |  |  |  |  |  |
+| src/lang/validator.rs::tests::task8c_value_at_now_prev_validate_and_type_as_inner |  |  |  | Task 8C: value_at(now/prev, e) validates in formula position and types as its inner expression's type (bool, bit<N>, enum). |  |
+| src/lang/validator.rs::tests::task8c_nested_value_at_is_rejected |  |  |  | Task 8C: a nested value_at is rejected with the pinned single-step-reference diagnostic. |  |
+| src/lang/validator.rs::tests::task8c_trigger_designators_do_not_parse_yet |  |  |  | Task 8C: trigger/trigger_prev do not parse yet (task 8D) - the parser accepts only now/prev. |  |
+| src/lang/validator.rs::tests::task8c_value_at_rejected_outside_formula_position |  |  |  | Task 8C: value_at is rejected in guards, assignments, and initializers (formula-language operator) with pinned diagnostics. |  |
 | src/json/json_rw.rs::tests::writer_escapes_specials | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | quote/backslash and the six control escapes render as \" \\ \b \t \n \f \r. |  |
 | src/json/json_rw.rs::tests::writer_escapes_control_chars_as_u00xx | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | U+0001 and U+001B become \u00XX; DEL (0x7F) stays raw - JSON only mandates escaping U+0000..=U+001F. |  |
 | src/json/json_rw.rs::tests::writer_keeps_non_ascii_raw | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | non-ASCII text (accented, arrow, CJK, emoji) is emitted unescaped. |  |
@@ -1286,6 +1291,10 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | tests/ref_mc_smt_test.rs::task8b6_persistent_consequent_pair |  |  |  |  |  |
 | tests/ref_mc_smt_test.rs::task8b6_sample0_bind_assumption_error |  |  |  |  |  |
 | tests/ref_mc_smt_test.rs::task8b6_trace_death_weak_pair |  |  |  |  |  |
+| tests/ref_mc_smt_test.rs::task8c_value_at_prev_pass_vacuity |  |  |  | Task 8C: five-surface parity - a prev-bearing universal PASSes at every bound only because anchor 0 is dropped (sample-0 vacuity pin). |  |
+| tests/ref_mc_smt_test.rs::task8c_value_at_prev_fail |  |  |  | Task 8C: five-surface parity - value_at(prev) FAILs (the pre-step read is real; a current-value prev would PASS). |  |
+| tests/ref_mc_smt_test.rs::task8c_value_at_now_identity |  |  |  | Task 8C: five-surface parity - value_at(now, e) behaves identically to bare e. |  |
+| tests/ref_mc_smt_test.rs::task8c_next_prev_identity |  |  |  | Task 8C: five-surface parity - a prev under next is shifted (anchor 0 not dropped) and reads the pre-step value. |  |
 | tests/ref_mc_fuzz_test.rs::root |  | Ref-MC fuzz parity suite, Reference MC, Shared MC concepts, Rust backend, C backend, mc-ref command | differential soundness | the repo root (CARGO_MANIFEST_DIR) | llm:test-structure |
 | tests/ref_mc_fuzz_test.rs::rustc |  | Ref-MC fuzz parity suite, Reference MC, Shared MC concepts, Rust backend, C backend, mc-ref command | differential soundness | rustc override - the RUSTC env var or "rustc" | llm:test-structure |
 | tests/ref_mc_fuzz_test.rs::eligible_examples | tests/ref_mc_fuzz_test.rs::root, src/lib.rs::collect_rfs_files | Ref-MC fuzz parity suite, Reference MC, Shared MC concepts, Rust backend, C backend, mc-ref command | differential soundness | all valid examples except the pinned exclusions (budget-bound pair + 29_empty_module, a no-event module where the two generated backends disagree in fuzz mode) | llm:test-structure |

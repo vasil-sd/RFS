@@ -198,6 +198,9 @@ pub(crate) fn expr_type(
                 _ => Err("cast operand must be a bitvector".into()),
             }
         }
+        // Task 8C: sample-designated evaluation - types as its inner
+        // expression's type (WORD-FOR-WORD the validator's ValueAt arm).
+        Expr::ValueAt { inner, .. } => expr_type(inner, module, binds),
         Expr::Unary { op, expr } => {
             let ty = expr_type(expr, module, binds)?;
             match op {
@@ -351,6 +354,11 @@ pub struct EvalCtx<'a> {
     pub binds: HashMap<String, Val>,
     /// Types of the pattern bindings in scope (for typing).
     pub bind_types: HashMap<String, Type>,
+    /// Task 8C: the PREVIOUS sample's post-step valuation (state + vars), or
+    /// `None` at sample 0 (no previous sample - a `value_at(prev, ...)` there
+    /// is vacuous; the enclosing construct drops the check / omits the disjunct).
+    pub prev_state: Option<Val>,
+    pub prev_vars: Option<HashMap<String, Val>>,
 }
 
 pub(crate) fn mask(w: u32) -> u128 {
@@ -358,6 +366,24 @@ pub(crate) fn mask(w: u32) -> u128 {
         u128::MAX
     } else {
         (1u128 << w) - 1
+    }
+}
+
+/// Task 8C: a neutral (well-typed, meaningless) value of `ty` - rendered when a
+/// `value_at(prev, ...)` reference is vacuous at sample 0. The enclosing
+/// construct makes the whole check/disjunct false or dropped, so only the type
+/// must be right: `false` for bool, `0` for bit<N>, the first variant for enums.
+fn neutral_val(ty: &RType, module: &Module) -> Val {
+    match ty {
+        RType::Bool => Val::Bool(false),
+        RType::Bit(_) | RType::IntLit => Val::Bit(0),
+        RType::Enum(name) => module
+            .enums
+            .iter()
+            .find(|e| e.name == *name)
+            .and_then(|e| e.variants.first().cloned())
+            .map(Val::Enum)
+            .unwrap_or_else(|| Val::Enum("?".into())),
     }
 }
 
@@ -400,6 +426,36 @@ pub(crate) fn eval_expr(e: &Expr, ctx: &EvalCtx) -> Result<Val, String> {
                 .ok_or("cast operand not numeric")?;
             Ok(Val::Bit((n as u128 & mask(*width)) as u64))
         }
+        // Task 8C: sample-designated evaluation. `now` is the bare expression;
+        // `prev` evaluates the inner against the PREVIOUS sample's post-step
+        // valuation (the current sample's pre-step valuation). At sample 0 there
+        // is no previous sample - the reference is vacuous; the enclosing
+        // construct handles it (universal checks drop anchor 0, BE disjuncts at
+        // sample 0 are omitted), so we render a neutral value of the inner's
+        // type to keep the term well-typed. `trigger`/`trigger_prev` are task 8D.
+        Expr::ValueAt { time, inner } => match time {
+            ValueAtTime::Now => eval_expr(inner, ctx),
+            ValueAtTime::Prev => match (&ctx.prev_state, &ctx.prev_vars) {
+                (Some(ps), Some(pv)) => {
+                    let pctx = EvalCtx {
+                        module: ctx.module,
+                        state: ps.clone(),
+                        vars: pv.clone(),
+                        binds: ctx.binds.clone(),
+                        bind_types: ctx.bind_types.clone(),
+                        // No further nesting (the validator rejects nested
+                        // value_at), so the sub-context carries no prev of its own.
+                        prev_state: None,
+                        prev_vars: None,
+                    };
+                    eval_expr(inner, &pctx)
+                }
+                _ => Ok(neutral_val(&ty, ctx.module)),
+            },
+            ValueAtTime::Trigger | ValueAtTime::TriggerPrev => Err(
+                "value_at(trigger, ...) / value_at(trigger_prev, ...) are not yet implemented (task 8D)".into(),
+            ),
+        },
         Expr::Int { value } => Ok(Val::Bit(*value)),
         Expr::Bool { value } => Ok(Val::Bool(*value)),
         Expr::Path { path } => {
@@ -585,6 +641,13 @@ pub struct Sample {
     pub to_state: usize,
     /// Post-step variable valuation (declaration order).
     pub vars: Vec<Val>,
+    /// Task 8C: the PREVIOUS sample's post-step valuation, for
+    /// `value_at(prev, ...)`. `None` at sample 0 (no previous sample - the
+    /// reference is vacuous there) and in contexts that do not thread it
+    /// (liveness re-evaluation, fuzz). The BFS successor fills it with the
+    /// parent configuration's state + vars.
+    pub prev_state: Option<usize>,
+    pub prev_vars: Option<Vec<Val>>,
 }
 
 impl Sample {
@@ -597,12 +660,31 @@ impl Sample {
             Some(en) => Val::Enum(en.variants[self.to_state].clone()),
             None => Val::Enum("?".into()),
         };
+        // Task 8C: the previous sample's valuation, if threaded (None at
+        // sample 0 / in contexts that do not carry it).
+        let prev_state = self.prev_state.and_then(|ps| {
+            module
+                .enums
+                .iter()
+                .find(|e| e.name == "State")
+                .map(|en| Val::Enum(en.variants[ps].clone()))
+        });
+        let prev_vars = self.prev_vars.as_ref().map(|pv| {
+            module
+                .vars
+                .iter()
+                .zip(pv.iter())
+                .map(|(v, val)| (v.name.clone(), val.clone()))
+                .collect()
+        });
         EvalCtx {
             module,
             state,
             vars,
             binds: HashMap::new(),
             bind_types: HashMap::new(),
+            prev_state,
+            prev_vars,
         }
     }
 }
@@ -906,10 +988,14 @@ impl Range {
 /// semantics require).
 #[derive(Debug, Clone)]
 pub(crate) enum Mon {
-    /// `expr` must hold at every sample in `range`.
+    /// `expr` must hold at every sample in `range`. Task 8C: `has_prev` is true
+    /// when `expr` contains a `value_at(prev, ...)` - such a check is vacuous at
+    /// sample 0 (no previous sample), so anchor 0 is dropped (sound, like
+    /// next_depth clipping).
     Check {
         expr: Sig,
         range: Range,
+        has_prev: bool,
     },
     /// `antecedent(i) -> consequent(i+1)` for anchors in `range`, with a
     /// one-sample delay register (starts false). Task 8B: the bind-internment
@@ -1184,6 +1270,17 @@ pub(crate) fn compile_formula(f: &Formula, module: &Module) -> Result<Mon, Strin
     compile_check(f, Range::all(), false, module)
 }
 
+/// Task 8C: true when a signal contains a `value_at(prev, ...)` anywhere - the
+/// flag that makes a universal [`Mon::Check`] drop its sample-0 anchor.
+fn sig_uses_prev(sig: &Sig) -> bool {
+    match sig {
+        Sig::Var(e) => crate::lang::validator::expr_uses_value_at_prev(e),
+        Sig::Not(i) => sig_uses_prev(i),
+        Sig::And(l, r) | Sig::Or(l, r) | Sig::Implies(l, r) => sig_uses_prev(l) || sig_uses_prev(r),
+        Sig::InputIs(_) | Sig::OutputHas(_) | Sig::True => false,
+    }
+}
+
 pub(crate) fn compile_signal(f: &Formula) -> Option<Sig> {
     match f {
         Formula::Expr { expr } => Some(Sig::Var(expr.clone())),
@@ -1327,6 +1424,7 @@ fn compile_check(
                 Ok(Mon::Check {
                     expr: Sig::Implies(Box::new(l), Box::new(r)),
                     range,
+                    has_prev: false, // temporal-free antecedent/consequent; a prev inside would be under a temporal operator (handled by its own node)
                 })
             }
         },
@@ -1352,9 +1450,14 @@ fn compile_check(
         Formula::Next { inner } => {
             let s = compile_signal(inner)
                 .ok_or_else(|| "next requires a temporal-operator-free body".to_string())?;
+            // The shifted range already excludes sample 0, so a prev in the body
+            // is never vacuous here (net shift 0) - has_prev is irrelevant but
+            // computed for uniformity.
+            let has_prev = sig_uses_prev(&s);
             Ok(Mon::Check {
                 expr: s,
                 range: range.shifted(),
+                has_prev,
             })
         }
         // Task 5B: a boolean And/Or whose children are BOTH temporal-operator-
@@ -1368,9 +1471,11 @@ fn compile_check(
                     .ok_or_else(|| "and child must be temporal-operator-free".to_string())?;
                 let r = compile_signal(right)
                     .ok_or_else(|| "and child must be temporal-operator-free".to_string())?;
+                let has_prev = sig_uses_prev(&l) || sig_uses_prev(&r);
                 Ok(Mon::Check {
                     expr: Sig::And(Box::new(l), Box::new(r)),
                     range,
+                    has_prev,
                 })
             } else {
                 Ok(Mon::And(vec![
@@ -1385,9 +1490,11 @@ fn compile_check(
                     .ok_or_else(|| "or child must be temporal-operator-free".to_string())?;
                 let r = compile_signal(right)
                     .ok_or_else(|| "or child must be temporal-operator-free".to_string())?;
+                let has_prev = sig_uses_prev(&l) || sig_uses_prev(&r);
                 Ok(Mon::Check {
                     expr: Sig::Or(Box::new(l), Box::new(r)),
                     range,
+                    has_prev,
                 })
             } else {
                 Ok(Mon::Or(vec![
@@ -1400,9 +1507,11 @@ fn compile_check(
             let s = compile_signal(inner).ok_or_else(|| {
                 "negation of a temporal formula is outside the monitor subset".to_string()
             })?;
+            let has_prev = sig_uses_prev(&s);
             Ok(Mon::Check {
                 expr: Sig::Not(Box::new(s)),
                 range,
+                has_prev,
             })
         }
         Formula::Eventually { .. } | Formula::Until { .. } => {
@@ -1411,7 +1520,12 @@ fn compile_check(
         _ => {
             let s = compile_signal(f)
                 .ok_or_else(|| "formula is outside the monitor subset".to_string())?;
-            Ok(Mon::Check { expr: s, range })
+            let has_prev = sig_uses_prev(&s);
+            Ok(Mon::Check {
+                expr: s,
+                range,
+                has_prev,
+            })
         }
     }
 }
@@ -1546,10 +1660,22 @@ fn mon_step_env(
     bind_types: &HashMap<String, Type>,
 ) -> Result<bool, String> {
     match (st, spec) {
-        (MonSt::Check { failed }, Mon::Check { expr, range }) => {
+        (
+            MonSt::Check { failed },
+            Mon::Check {
+                expr,
+                range,
+                has_prev,
+            },
+        ) => {
             let mut env = binds.clone();
             let mut envt = bind_types.clone();
-            let now = range.contains(s) && !eval_sig_b(expr, sample, module, &mut env, &mut envt)?;
+            // Task 8C: a prev-bearing universal check is vacuous at sample 0
+            // (no previous sample exists) - drop anchor 0. Sound exactly like
+            // next_depth trailing-anchor clipping: dropping an anchor can only
+            // miss a violation, never create a false FAIL.
+            let active = range.contains(s) && !(s == 0 && *has_prev);
+            let now = active && !eval_sig_b(expr, sample, module, &mut env, &mut envt)?;
             if now {
                 *failed = true;
             }
@@ -1767,6 +1893,8 @@ pub(crate) fn initial_configuration(module: &Module) -> Result<(usize, Vec<Val>)
             vars: HashMap::new(),
             binds: HashMap::new(),
             bind_types: HashMap::new(),
+            prev_state: None,
+            prev_vars: None,
         };
         match eval_expr(&v.init, &ctx) {
             Ok(val) => {
@@ -1810,6 +1938,8 @@ pub(crate) fn sample0_violated_assumptions(
         outputs: Vec::new(),
         to_state: q0,
         vars: init_vars,
+        prev_state: None,
+        prev_vars: None,
     };
     let mut violated = Vec::new();
     for a in &module.assumptions {
@@ -2458,6 +2588,8 @@ pub(crate) fn match_effect(
             vars: var_map(module, vars),
             binds,
             bind_types,
+            prev_state: None,
+            prev_vars: None,
         };
         if let Some(g) = &t.guard {
             // Validated specs always evaluate; an internal failure means "no
@@ -2507,6 +2639,8 @@ pub(crate) fn match_effect(
             vars: var_map(module, vars),
             binds: HashMap::new(),
             bind_types: HashMap::new(),
+            prev_state: None,
+            prev_vars: None,
         };
         let mut outputs = Vec::new();
         for o in &oe.emits {
@@ -2984,6 +3118,8 @@ fn expr_has_boolean_op(e: &Expr) -> bool {
         Expr::Int { .. } | Expr::Bool { .. } | Expr::Path { .. } => false,
         Expr::Unary { expr, .. } => expr_has_boolean_op(expr),
         Expr::Cast { expr, .. } => expr_has_boolean_op(expr),
+        // Task 8C: value_at delegates to its inner expression.
+        Expr::ValueAt { inner, .. } => expr_has_boolean_op(inner),
         Expr::Binary { op, left, right } => {
             matches!(op, BinOp::LogicAnd | BinOp::LogicOr)
                 || expr_has_boolean_op(left)
@@ -3050,6 +3186,23 @@ fn print_expr_min(e: &Expr, min_prec: u8) -> String {
         Expr::Int { value } => (value.to_string(), PREC_PRIMARY),
         Expr::Bool { value } => (value.to_string(), PREC_PRIMARY),
         Expr::Path { path } => (path.join("::"), PREC_PRIMARY),
+        // Task 8C: sample-designated evaluation - `value_at(time, inner)`.
+        Expr::ValueAt { time, inner } => {
+            let t = match time {
+                ValueAtTime::Now => "now",
+                ValueAtTime::Prev => "prev",
+                ValueAtTime::Trigger => "trigger",
+                ValueAtTime::TriggerPrev => "trigger_prev",
+            };
+            let bare = matches!(inner.as_ref(), Expr::Int { .. } | Expr::Bool { .. })
+                || matches!(inner.as_ref(), Expr::Path { path } if path.len() == 1);
+            let inner = if bare {
+                print_expr_min(inner, PREC_PRIMARY)
+            } else {
+                format!("({})", print_expr_min(inner, 0))
+            };
+            (format!("value_at({}, {})", t, inner), PREC_PRIMARY)
+        }
         // Explicit conversion cast (task 3L): `bit<N>(operand)`, tightest binding.
         Expr::Cast { width, expr } => {
             let inner = if matches!(expr.as_ref(), Expr::Path { path } if path.len() == 1) {
@@ -3674,6 +3827,8 @@ pub(crate) fn initial_config(module: &Module) -> Result<(usize, Vec<Val>), Strin
             vars: HashMap::new(),
             binds: HashMap::new(),
             bind_types: HashMap::new(),
+            prev_state: None,
+            prev_vars: None,
         };
         init_vars.push(
             eval_expr(&v.init, &ctx)
@@ -3794,6 +3949,8 @@ pub fn step_trace(
         outputs: Vec::new(),
         to_state: state,
         vars: vars.clone(),
+        prev_state: None,
+        prev_vars: None,
     }];
     for (k, step) in steps.iter().enumerate() {
         let input = io_to_input(module, &step.input)?;
@@ -3833,6 +3990,8 @@ pub fn step_trace(
                 outputs: claimed_outputs,
                 to_state: to_idx,
                 vars: claimed_vars.clone(),
+                prev_state: None,
+                prev_vars: None,
             });
             state = to_idx;
             vars = claimed_vars;
@@ -3848,6 +4007,8 @@ pub fn step_trace(
                 outputs: eff.outputs,
                 to_state: eff.next_state,
                 vars: eff.next_vars.clone(),
+                prev_state: None,
+                prev_vars: None,
             });
             state = eff.next_state;
             vars = eff.next_vars;
@@ -4371,6 +4532,8 @@ fn verify_deadlock(
             outputs: eff.outputs,
             to_state: eff.next_state,
             vars: eff.next_vars,
+            prev_state: None,
+            prev_vars: None,
         };
         // Assumptions first, at the successor's sample index (depth + 1) -
         // exactly as run() does; a confirmed violation prunes the successor.
@@ -4934,6 +5097,8 @@ mod tests {
             outputs: Vec::new(),
             to_state: 0,
             vars,
+            prev_state: None,
+            prev_vars: None,
         }
     }
 
@@ -4949,6 +5114,8 @@ mod tests {
             outputs,
             to_state,
             vars,
+            prev_state: None,
+            prev_vars: None,
         }
     }
 

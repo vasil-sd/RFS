@@ -3308,3 +3308,22 @@ PHASE 8 IS NOW COMPLETE.
 - Inventory: added ~85 rows (SRC + TEST), removed 4 stale rows (retired 5B gate tests, deleted helper, split matcher); moved 16 inline-test rows from SRC to TEST inventory (they belong to the cfg-gated side of the audit); llm-budgets bumped (SRC 1957, TEST 1602). `rfs-dev inventory audit` EXACT.
 - Created `INEXPRESSIBLE.md` (project root): C1 (log-append invariant - pre-step valuation gap, 4 failed variants, `prev()` proposal) + C5 (no-data-loss - unbounded history + guard-irreducible witness, 3 failed variants, no-fix rationale). C1/C5 rewrite decision: SKIPPED (recorded in the task file's Task corrections).
 - Verification: cargo build --features smt OK; cargo test all suites green (lib 345, backend_parity 12, codegen_test 60, info_format 38, dev_docs 9, docs_md 5, psl_translation 1); ref_mc_smt_test 35/35 + smt_bounded_test 8/8 under z3; clippy 0 errors no new warnings; fmt clean; cargo test-generated-code 1774 passed; inventory audit EXACT (SRC 1146 fns / 227 types, TEST 1254 fns / 35 types).
+
+## 2026-12-03 22:30 — Task 8C: value_at(now/prev, expr) operator; retire the C1 append_advanced witness natively
+
+### Interpretation & plan
+
+- Requested: execute Phase 18 task 8C (add `value_at(time, expr)` with the `now`/`prev` designators; IR carries all four so 8D only extends parser/validator/engines). Context was compacted mid-execution, so re-read START.md + roadmap set + the 8C task file and assessed the already-landed state before continuing.
+- The core (IR/parser/validator/SMT/exact/generated monitors) was already implemented pre-compaction; this session finished it: fixed three found engine gaps, added the corpus demo + SMT parity pins + generated-backend leg, re-pinned raft_election_log, synced docs + INEXPRESSIBLE C1 + inventory, and ran the full verification.
+
+### Report
+
+- Fixed three found-and-fixed engine gaps: (1) C fused-path signal rendering lacked `prev_names` (a bind-bearing signal with value_at(prev) failed codegen); (2) generated Rust/C SMT runtimes did not drop anchor 0 for prev-bearing universals (false-failed at sample 0 where the ref passed) - added PROP_HAS_PREV/ASSUME_HAS_PREV + `lo` start in both backends; (3) C production `rfs_commit` read prev_vars from the POST-step `s.vars` instead of pre-step `f->vars` (the exact C1 failure mode) - fixed.
+- Removed dead `sf_uses_next` emitter helper (clippy). Added a ValueAt arm to the independent PSL evaluator (well-defined; no PSL spec exercises it yet).
+- New corpus demo `examples/valid/59_value_at_prev.rfs` (counter advances by one from its pre-step value; pass-complete exact + smt-bounded). Retired the raft_election_log `append_advanced` witness in all three variants -> native `idx > value_at(prev, last_log_index)`; re-pinned captures (state space 8064->4096); updated README + spec headers.
+- Tests: 4 five-surface SMT parity pins (prev PASS vacuity / prev FAIL / now identity / next(prev) shifted) in ref_mc_smt_test; example-59 generated-backend leg in smt_bounded_test; example-59 exact pin + pass/fail split 23/7->24/7 in backend_parity; corpus-count pins 58->59 (test_plan, codegen_test no_std sweep); threaded prev through the Rust/C test harnesses + prod_driver.
+- Docs: SEMANTICS.md new 5.6 value_at subsection + 9.9 SMT encoding note; PROPERTIES.md operator entry + 11.8 raft_election_log walkthrough; MODEL_CHECKING.md summary row + SMT what-it-checks note; INEXPRESSIBLE.md C1 marked RESOLVED/expressible; A_P_CLASSIFICATION.md append_advanced citation annotated retired.
+- Inventory EXACT (SRC 1153 fns/228 types, TEST 1263 fns/35 types); llm-budgets bumped SRC 1957->1970, TEST 1602->1615.
+- Verification: cargo build --features smt OK; cargo test all green (lib 349, backend_parity 12, codegen_test 60, dev_docs 9, example_projects 67 incl. re-pinned raft leg); cargo test --features smt green (ref_mc_smt 39, smt_bounded 9, sweep/diff/diag OK); clippy 0 errors no new warnings; fmt clean; cargo test-generated-code 1783 OK.
+- Training non-fencing re-verified: no raft_election_log/append_advanced/last_log_index match in any training jsonl/snippet -> no regeneration needed.
+- Wrote PHASE_18_TASK_8C_STATUS.md + task-corrections rows; CURRENT_STATE.md NEXT now 8D. BUILD.md root-count paragraph is pre-existingly stale (247 lib vs actual 349) - deferred to phase close-out (task 10).

@@ -1232,6 +1232,14 @@ fn eval_expr(e: &Expr, env: &EvalEnv) -> Option<VarValue> {
             VarValue::Int(x) => Some(VarValue::Int((x as u128 & mask(*w)) as u64)),
             other => Some(other),
         },
+        // Task 8C: sample-designated evaluation. `now` is the bare expression;
+        // `prev`/`trigger` reference other samples, which this single-
+        // configuration evaluator does not carry (value_at is formula-only, so
+        // it never reaches test-plan guard/assignment evaluation) - unknown.
+        Expr::ValueAt { time, inner } => match time {
+            ValueAtTime::Now => eval_expr(inner, env),
+            _ => None,
+        },
         Expr::Path { path } => {
             if path.len() == 1 {
                 let name = &path[0];
@@ -2057,7 +2065,7 @@ mod tests {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let files: Vec<std::path::PathBuf> =
             crate::collect_rfs_files(root.join("examples/valid")).expect("examples");
-        assert_eq!(files.len(), 58, "corpus size");
+        assert_eq!(files.len(), 59, "corpus size");
         for file in &files {
             let src = std::fs::read_to_string(file).expect("read spec");
             let ir = parse_source(&src).expect("parse spec");
@@ -2199,7 +2207,7 @@ mod tests {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let files: Vec<std::path::PathBuf> =
             crate::collect_rfs_files(root.join("examples/valid")).expect("examples");
-        assert_eq!(files.len(), 58, "corpus size");
+        assert_eq!(files.len(), 59, "corpus size");
         // Recursive signal evaluator for the reference monitors (VarExpr atoms
         // only - the planned traces carry no input/output samples beyond the
         // step input, which is not part of a state/vars atom).

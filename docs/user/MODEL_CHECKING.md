@@ -115,6 +115,10 @@ bound name or captures the first matching output's value in emission order;
 wildcards constrain nothing, literal field arguments compare - tasks 5B/8B).
 Variable initializers may be constant expressions
 (`init 2 + 3`), folded to the same constant exact mode produces (tasks 3H/3L).
+`value_at(now, expr)` / `value_at(prev, expr)` are supported: `now` desugars to
+the bare expression, and `prev` reads the previous step's var/state arrays (a
+plain index into the unrolled configuration - no carry). A prev-bearing universal
+check drops anchor 0 (vacuous at sample 0), exactly as exact mode does (task 8C).
 Section 10 lists what still differs from exact mode and how to close each gap. `next` anchors within one step of the horizon are dropped
 (sound: they can only miss a violation, never create a false FAIL), and a
 `next` obligation is weak when the path has died - if an unhandled input
@@ -688,5 +692,6 @@ assumptions unroll to O(k*N) constraints.
 | Named fields in formula `input_is` / `output_has` | bind / capture / constrain bound names; cross-sample trigger-time captures inside dominated temporal bodies (tasks 5B/8B) | identical encoding - trigger-step aliasing to the establishing sample's field var, first-match output capture storage (task 8B) | none - unified |
 | Bare / top-level `next` property forms | anchored at every sample | desugared to `always(...)` (task 3G) | none - unified |
 | Constant-expression var initializers | folded at init, rule-4 fit check (tasks 3H/3L) | identical fold + fit check | none - unified |
+| `value_at(now/prev, expr)` - sample-designated expression read | the monitor carries the previous sample's var valuation; a prev-bearing universal check drops anchor 0 (vacuous - no previous sample) (task 8C) | step-i-1 var references (no carry); the identical anchor-0 drop + BE disjunct-0 omission (task 8C) | none - unified (five-surface parity) |
 | Sample-0 input-constraining assumption | rejected, exit 1: "violated at initial configuration" (mc-ref) / constructor panic (generated) | identical pre-solve rejection, byte-identical line (task 3M) | none - unified (task 3M) |
 | Completeness of a passing verdict | exhaustive over all reachable configurations | paths of length <= k only | inherent - no bound makes bounded MC complete; use fuzz as a complement |

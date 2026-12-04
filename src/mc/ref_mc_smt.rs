@@ -84,6 +84,12 @@ struct AliasCtx<'a> {
     cap_steps: &'a [Vec<BV>],
     anchor: usize,
     env: &'a std::collections::HashMap<String, usize>,
+    /// Task 8C: all steps' state + var arrays and the CURRENT rendering step -
+    /// `value_at(prev, ...)` renders its inner against step-1's arrays (a plain
+    /// index into the unrolling; no carried state).
+    s_all: &'a [BV],
+    v_all: &'a [Vec<BV>],
+    step: usize,
 }
 
 /// Task 8B.5: evaluate a canonical step expression ("i", "i + 3", "i + j0",
@@ -350,6 +356,40 @@ fn se_to_z3(
                 SeAst::V(leaf)
             }
         }
+        // Task 8C: value_at(prev, e) - render the inner against the PREVIOUS
+        // step's state + var arrays (a plain index into the unrolling). At
+        // absolute sample 0 there is no previous sample: emit a neutral value of
+        // the inner's type (the enclosing construct makes the check/disjunct
+        // false or dropped - universal anchors drop 0, BE disjuncts at 0 are
+        // omitted), so only the type must be right.
+        Se::ValueAtPrev(inner) => {
+            let ac = alias.expect("ValueAtPrev outside a formula context");
+            if ac.step == 0 {
+                let t = se_type(inner, spec);
+                return match t {
+                    SeType::Bool => {
+                        if bool_as_bv {
+                            SeAst::V(BV::from_u64(0, 1))
+                        } else {
+                            SeAst::B(Bool::from_bool(false))
+                        }
+                    }
+                    _ => {
+                        let w = expected.unwrap_or(t.width());
+                        SeAst::V(BV::from_u64(0, w))
+                    }
+                };
+            }
+            let prev_sv = StepVars {
+                s: &ac.s_all[ac.step - 1],
+                v: &ac.v_all[ac.step - 1],
+                // The inner is a formula expression (vars/state/constants/
+                // binds) - no raw transition Fields, so sv.fld is unused; the
+                // current step's row is a safe default.
+                fld: &ac.fld_all[ac.step],
+            };
+            se_to_z3(inner, spec, &prev_sv, class, expected, bool_as_bv, alias)
+        }
         Se::Field { idx, .. } => {
             let g = global_field_index(spec, class.expect("field outside transition"), *idx);
             let leaf = sv.fld[g].clone();
@@ -540,6 +580,9 @@ fn sf_to_z3(
         cap_steps: ctx.cap_steps,
         anchor,
         env,
+        s_all: ctx.s_vars,
+        v_all: ctx.v_vars,
+        step,
     };
     match sf {
         Sf::Se(inner) => bool_of(se_to_z3(inner, spec, &sv, None, Some(1), false, Some(&ac))),
@@ -914,6 +957,12 @@ fn output_atom_expr(
                             cap_steps,
                             anchor,
                             env,
+                            // Cross-step capture aliases are FieldAt/FirstMatch
+                            // only - never ValueAtPrev, so the step arrays are
+                            // unused (empty) and the step is the current row.
+                            s_all: &[],
+                            v_all: &[],
+                            step: i,
                         };
                         let a = bv_of(se_to_z3(
                             alias_se,
@@ -1046,6 +1095,12 @@ fn on_error_emit_match(
                             cap_steps,
                             anchor,
                             env,
+                            // Cross-step capture aliases are FieldAt/FirstMatch
+                            // only - never ValueAtPrev, so the step arrays are
+                            // unused (empty) and the step is the current row.
+                            s_all: &[],
+                            v_all: &[],
+                            step: i,
                         };
                         let a = bv_of(se_to_z3(
                             alias_se,
@@ -1709,10 +1764,13 @@ fn run_unrolled(
         let hi = k
             .min(a.bound.unwrap_or(k))
             .min(k.saturating_sub(a.next_depth));
-        if hi == 0 {
+        // Task 8C: a prev-bearing assumption body is vacuous at sample 0 - the
+        // per-sample assertion starts at 1 (sound, like next_depth clipping).
+        let lo = if a.has_prev { 1 } else { 0 };
+        if hi <= lo {
             continue; // no evaluable anchor within the bound
         }
-        for i in 0..hi {
+        for i in lo..hi {
             base.push(b_or(
                 &alive[i].not(),
                 &sf_to_z3(&a.formula, spec, &ctx, i, i, &mut env),
@@ -1754,12 +1812,16 @@ fn run_unrolled(
                 // consequent is ONE-SHOT (exact mode anchors the trigger at
                 // sample 0 only - SEMANTICS 5.5) - clamp the anchor range.
                 let hi = if prop.one_shot { hi.min(1) } else { hi };
-                if hi == 0 {
+                // Task 8C: a prev-bearing universal check is vacuous at sample
+                // 0 (no previous sample) - drop anchor 0 (sound, like next_depth
+                // clipping). The loop starts at 1 instead.
+                let lo = if prop.has_prev { 1 } else { 0 };
+                if hi <= lo {
                     continue; // no evaluable anchor within the bound
                 }
-                // viol_p = OR over i<hi: alive_i AND NOT phi_p(i).
+                // viol_p = OR over lo<=i<hi: alive_i AND NOT phi_p(i).
                 let mut viol: Option<Bool> = None;
-                for i in 0..hi {
+                for i in lo..hi {
                     let phi = sf_to_z3(&prop.formula, spec, &ctx, i, i, &mut env);
                     let bad = b_and(&alive[i], &phi.not());
                     viol = Some(match viol {
@@ -1775,8 +1837,8 @@ fn run_unrolled(
                 match solver.check() {
                     SatResult::Sat => {
                         let m = solver.get_model().expect("model");
-                        let mut vstep = 0usize;
-                        for i in 0..hi {
+                        let mut vstep = lo;
+                        for i in lo..hi {
                             if read_bool(&m, &alive[i])
                                 && !read_bool(
                                     &m,

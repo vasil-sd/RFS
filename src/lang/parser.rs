@@ -34,10 +34,12 @@ pub const KEYWORDS: &[&str] = &[
     "input_is",
     "module",
     "next",
+    "now",
     "on",
     "on_error",
     "output",
     "output_has",
+    "prev",
     "priority",
     "prop",
     "set",
@@ -45,6 +47,7 @@ pub const KEYWORDS: &[&str] = &[
     "transition",
     "true",
     "until",
+    "value_at",
     "var",
     "version",
     "where",
@@ -1358,6 +1361,39 @@ fn primary_expr(i: &str) -> IResult<&str, Expr> {
     }
     if let Ok((i2, _)) = soft_keyword(i, "false") {
         return Ok((i2, Expr::Bool { value: false }));
+    }
+    // Task 8C: sample-designated evaluation `value_at(time, expr)`. `time` is
+    // one of the keywords `now` / `prev` (task 8D adds `trigger` /
+    // `trigger_prev`). The inner is a FULL expression (parsed by `expr`), so it
+    // may itself be compound - parentheses around the whole call are inherited
+    // from the caller's precedence handling.
+    if let Ok((i2, _)) = soft_keyword(i, "value_at") {
+        let (i3, _) = p_space0(i2)?;
+        let (i4, _) = p_tag("(", i3)?;
+        let (i5, _) = p_space0(i4)?;
+        // `time` is one of the keywords `now` / `prev` (task 8D adds
+        // `trigger` / `trigger_prev`). Any other token is a syntax error at the
+        // time position.
+        let (i_t, time) = if let Ok((i_t, _)) = soft_keyword(i5, "now") {
+            (i_t, ValueAtTime::Now)
+        } else if let Ok((i_t, _)) = soft_keyword(i5, "prev") {
+            (i_t, ValueAtTime::Prev)
+        } else {
+            return Err(syntax_err(i5));
+        };
+        let (i6, _) = p_space0(i_t)?;
+        let (i7, _) = p_tag(",", i6)?;
+        let (i8, _) = p_space0(i7)?;
+        let (i9, inner) = expr(i8)?;
+        let (i10, _) = p_space0(i9)?;
+        let (i11, _) = p_tag(")", i10)?;
+        return Ok((
+            i11,
+            Expr::ValueAt {
+                time,
+                inner: Box::new(inner),
+            },
+        ));
     }
     if let Ok((i2, _)) = p_tag("(", i) {
         let (i3, e) = expr(i2)?;

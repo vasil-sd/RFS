@@ -283,6 +283,30 @@ pub enum Expr {
         width: u32,
         expr: Box<Expr>,
     },
+    /// Task 8C: sample-designated evaluation - `expr` evaluated at the
+    /// configuration designated by `time` instead of the current sample's
+    /// post-step valuation. A formula-language operator (legal only in
+    /// property/assumption bodies, never in transition guards/assignments).
+    /// All four designators land now; the parser accepts only `now`/`prev`
+    /// until task 8D adds `trigger`/`trigger_prev`. Additive variant: old IR
+    /// documents never contain it, so `IR_VERSION` stays 1.
+    ValueAt {
+        time: ValueAtTime,
+        inner: Box<Expr>,
+    },
+}
+
+/// Task 8C: the time designator of [`Expr::ValueAt`]. `Now` is a symmetry
+/// no-op (identical to the bare expression); `Prev` is the previous sample's
+/// post-step valuation (= the current sample's pre-step valuation); `Trigger`
+/// / `TriggerPrev` are the enclosing obligation's trigger sample (and the
+/// sample before it) - implemented by task 8D.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueAtTime {
+    Now,
+    Prev,
+    Trigger,
+    TriggerPrev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1355,6 +1379,11 @@ impl IrJson for Expr {
                 ("width".into(), uint_json(*width as u64, "width")?),
                 ("expr".into(), expr.to_json()?),
             ]),
+            Expr::ValueAt { time, inner } => Json::obj(vec![
+                ("kind".into(), Json::Str("value_at".into())),
+                ("time".into(), time.to_json()?),
+                ("expr".into(), inner.to_json()?),
+            ]),
         })
     }
 
@@ -1394,11 +1423,18 @@ impl IrJson for Expr {
                     &format!("{path}.expr"),
                 )?),
             }),
+            "value_at" => Ok(Expr::ValueAt {
+                time: ValueAtTime::from_json(field(v, path, "time")?, &format!("{path}.time"))?,
+                inner: Box::new(Expr::from_json(
+                    field(v, path, "expr")?,
+                    &format!("{path}.expr"),
+                )?),
+            }),
             got => Err(unknown_kind(
                 "Expr",
                 got,
                 path,
-                &["int", "bool", "path", "unary", "binary", "cast"],
+                &["int", "bool", "path", "unary", "binary", "cast", "value_at"],
             )),
         }
     }
@@ -1420,6 +1456,30 @@ impl IrJson for UnaryOp {
             Some("neg") => Ok(UnaryOp::Neg),
             Some(got) => Err(format!(
                 "unknown UnaryOp '{got}' at {path} (expected one of: not, bit_not, neg)"
+            )),
+            None => Err(type_err(v, path, "string")),
+        }
+    }
+}
+
+impl IrJson for ValueAtTime {
+    fn to_json(&self) -> Result<Json, String> {
+        Ok(Json::Str(match self {
+            ValueAtTime::Now => "now".into(),
+            ValueAtTime::Prev => "prev".into(),
+            ValueAtTime::Trigger => "trigger".into(),
+            ValueAtTime::TriggerPrev => "trigger_prev".into(),
+        }))
+    }
+
+    fn from_json(v: &Json, path: &str) -> Result<Self, String> {
+        match v.as_str() {
+            Some("now") => Ok(ValueAtTime::Now),
+            Some("prev") => Ok(ValueAtTime::Prev),
+            Some("trigger") => Ok(ValueAtTime::Trigger),
+            Some("trigger_prev") => Ok(ValueAtTime::TriggerPrev),
+            Some(got) => Err(format!(
+                "unknown ValueAtTime '{got}' at {path} (expected one of: now, prev, trigger, trigger_prev)"
             )),
             None => Err(type_err(v, path, "string")),
         }
@@ -1589,6 +1649,13 @@ pub fn simplify_expr(e: &Expr) -> Expr {
         Expr::Cast { width, expr } => Expr::Cast {
             width: *width,
             expr: Box::new(simplify_expr(expr)),
+        },
+        // Task 8C: value_at is a passthrough - simplify the inner expression,
+        // keep the time designator. (Nesting is rejected by the validator, so
+        // the inner never contains another ValueAt in validated specs.)
+        Expr::ValueAt { time, inner } => Expr::ValueAt {
+            time: *time,
+            inner: Box::new(simplify_expr(inner)),
         },
     }
 }

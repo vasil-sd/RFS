@@ -1277,3 +1277,46 @@ module be_cap {
         );
     }
 }
+
+/// Task 8C: the corpus prev-demo (examples/valid/59_value_at_prev.rfs) under
+/// BOTH generated SMT backends - the counter advances by exactly one from its
+/// pre-step value on every increment, stated natively with value_at(prev, ...).
+/// It PASSES within bound; both backends must agree byte-for-byte and with the
+/// in-process verdict (the five-surface parity convention). Sample 0 is vacuous
+/// for prev (no previous sample) - the anchor-0 drop keeps it green.
+#[test]
+fn smt_bounded_task8c_value_at_prev_corpus() {
+    if !common::toolchain::z3_available() {
+        eprintln!("note: z3 not available - SMT bounded suite skipped");
+        return;
+    }
+    let project = rust_e2e_project("task8c");
+    let dir = root().join("target").join("rfs_smt_bounded");
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let ex59 = std::fs::read_to_string(root().join("examples/valid/59_value_at_prev.rfs"))
+        .expect("read example 59");
+    for what in ["ex59_value_at_prev"] {
+        // C backend.
+        let c_src = dir.join(format!("smt_8c_{what}.c"));
+        std::fs::write(&c_src, generate("c", &ex59, what)).expect("write C source");
+        let c_bin = dir.join(format!("smt_8c_{what}_c"));
+        compile_c(&c_src, &c_bin);
+        // Rust backend.
+        let r_bin = build_rust(&project, &generate("rust", &ex59, what));
+        let (rc, cout) = run_bin(&c_bin, &["--bound", "4"]);
+        let (rr, rout) = run_bin(&r_bin, &["--bound", "4"]);
+        assert_eq!(
+            rr, rc,
+            "{what}: exit codes differ (rust={rr} c={rc})\nrust:\n{rout}\nc:\n{cout}"
+        );
+        assert_eq!(
+            rout, cout,
+            "{what}: stdout differs between backends\n--- rust ---\n{rout}--- c ---\n{cout}"
+        );
+        assert_eq!(rc, 0, "{what}: must PASS within bound:\n{cout}");
+        assert!(
+            cout.contains("PASS WITHIN BOUND 4 (incomplete - no completeness claim)"),
+            "{what}: pass-within-bound line missing:\n{cout}"
+        );
+    }
+}

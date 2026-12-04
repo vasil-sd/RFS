@@ -16,7 +16,7 @@
 use crate::json::json_rw::Json;
 use crate::lang::ir::{
     BinOp, Expr, Formula, Ir, Module, OnError, OutputExpr, PatternExpr, PatternVariant, Type,
-    UnaryOp,
+    UnaryOp, ValueAtTime,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -122,6 +122,16 @@ pub(crate) fn render_expr(e: &Expr) -> String {
             )
         }
         Expr::Cast { width, expr } => format!("bit<{}>({})", width, render_expr(expr)),
+        // Task 8C: sample-designated evaluation - render the designator + inner.
+        Expr::ValueAt { time, inner } => {
+            let t = match time {
+                ValueAtTime::Now => "now",
+                ValueAtTime::Prev => "prev",
+                ValueAtTime::Trigger => "trigger",
+                ValueAtTime::TriggerPrev => "trigger_prev",
+            };
+            format!("value_at({}, {})", t, render_expr(inner))
+        }
     }
 }
 

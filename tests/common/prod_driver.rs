@@ -435,17 +435,23 @@ pub fn rust_driver_source(module: &rfs::Module, artifact: &str) -> String {
     // Probe section: fresh property monitors over the committed trace.
     m.push_str("    {\n");
     m.push_str("        let mut mon = PropMonitors::new();\n");
-    m.push_str("        let s0 = Sample { input: None, outputs: Vec::new(), from_state: fsm.trace.initial_state, to_state: fsm.trace.initial_state, vars: fsm.trace.initial_vars.clone() };\n");
+    // Task 8C: thread the previous sample's post-step valuation so value_at(prev, ...)
+    // monitors read the pre-step config (saturates to the initial config at sample 0).
+    m.push_str("        let mut prev_st = fsm.trace.initial_state;\n");
+    m.push_str("        let mut prev_v = fsm.trace.initial_vars.clone();\n");
+    m.push_str("        let s0 = Sample { input: None, outputs: Vec::new(), from_state: fsm.trace.initial_state, to_state: fsm.trace.initial_state, vars: fsm.trace.initial_vars.clone(), prev_state: prev_st, prev_vars: prev_v };\n");
     m.push_str("        match mon.step(&s0, 0) {\n");
     m.push_str("            Some(pv) => println!(\"M0 FAIL {} step={} trig={}\", pv.label, pv.step, trig_str(pv.trigger_step)),\n");
     m.push_str("            None => println!(\"M0 OK\"),\n");
     m.push_str("        }\n");
     m.push_str("        for (k, st) in fsm.trace.steps.iter().enumerate() {\n");
-    m.push_str("            let s = Sample { input: Some(st.input.clone()), outputs: st.outputs.clone(), from_state: st.from_state, to_state: st.to_state, vars: st.vars.clone() };\n");
+    m.push_str("            let s = Sample { input: Some(st.input.clone()), outputs: st.outputs.clone(), from_state: st.from_state, to_state: st.to_state, vars: st.vars.clone(), prev_state: prev_st, prev_vars: prev_v };\n");
     m.push_str("            match mon.step(&s, k + 1) {\n");
     m.push_str("                Some(pv) => println!(\"M{} FAIL {} step={} trig={}\", k + 1, pv.label, pv.step, trig_str(pv.trigger_step)),\n");
     m.push_str("                None => println!(\"M{} OK\", k + 1),\n");
     m.push_str("            }\n");
+    m.push_str("            prev_st = st.to_state;\n");
+    m.push_str("            prev_v = st.vars.clone();\n");
     m.push_str("        }\n");
     m.push_str("    }\n");
     m.push_str("    if let Some(pv) = &fsm.property_violation {\n");
@@ -831,7 +837,10 @@ pub fn rust_sample_driver_source(module: &rfs::Module, artifact: &str) -> String
     g.push_str(&format!("        let st = match name {{\n{arms}            _ => panic!(\"unknown state {{}}\", name),\n        }};\n"));
     g.push_str("        let f: Vec<u64> = if rest.is_empty() { Vec::new() } else { rest.split(',').map(|s| s.parse::<u64>().expect(\"field value\")).collect() };\n");
     g.push_str(&format!("        {vars_init}\n"));
-    g.push_str("        let sample = Sample { input: None, outputs: Vec::new(), from_state: prev, to_state: st, vars };\n");
+    // Task 8C: prev_state/prev_vars saturate to the current sample - no spec driven
+    // by this sample-level driver uses value_at(prev), so the carried valuation is
+    // never read; it only needs to be a well-formed Vars to compile.
+    g.push_str("        let sample = Sample { input: None, outputs: Vec::new(), from_state: prev, to_state: st, vars: vars.clone(), prev_state: prev, prev_vars: vars };\n");
     g.push_str("        match mon.step(&sample, k) {\n");
     g.push_str("            Some(pv) => { println!(\"M{} FAIL {} step={} trig={}\", k, pv.label, pv.step, pv.trigger_step.map(|x| x.to_string()).unwrap_or_else(|| \"-1\".to_string())); if first.is_none() { first = Some(pv); } }\n");
     g.push_str("            None => println!(\"M{} OK\", k),\n        }\n");

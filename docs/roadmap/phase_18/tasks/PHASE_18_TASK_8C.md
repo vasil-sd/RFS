@@ -323,6 +323,9 @@ normative for the next session (8D) and the close-out.
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| C fused path needs prev accessors | The task's "Affected source files" listed `c/fsm.rs` for the Sample/prev work but did not call out that the FUSED signal-rendering entry (bind-bearing `input_is`) builds its own `Ctx` and must ALSO set up `prev_names` - without it a bind-bearing signal containing `value_at(prev, ...)` fails C codegen. The plain `VarExpr` arm already had it; the fused entry did not. |
+| Generated SMT backends need the anchor-0 drop too | The task described the vacuity clipping for the in-process ref engine (`lo = if has_prev {1} else {0}`) but the generated Rust/C SMT runtimes' always-kind loop and assumption assertion ALSO start at 0 unconditionally - so they false-failed a prev-bearing property at sample 0 where the ref passed. Fixed by emitting `PROP_HAS_PREV`/`ASSUME_HAS_PREV` and starting both loops at `lo` in both generated backends (caught by the new sample-0 vacuity pin). |
+| C production `rfs_commit` prev_vars was post-step | The generated C production step set the sample's `prev_vars` to `s.vars` (= `*new_vars`, the POST-step vars) instead of the pre-step `f->vars` - so C's `value_at(prev, var)` returned the already-updated value (the exact C1 failure mode), false-failing the append property and reporting "no progress" in the generated C test where Rust passed. Fixed to `f->vars`. |
 
 ### Changes in design decisions (optional)
 

@@ -33,7 +33,7 @@
 //! Docs: dev:mc-engine-overview, dev:mc-engine-smt, dev:algorithms-mc-engine, llm:mc-engine
 
 use crate::lang::fold::{fold_const, is_const_expr};
-use crate::lang::ir::{Expr, Formula, Module};
+use crate::lang::ir::{Expr, Formula, Module, ValueAtTime};
 use crate::mc::plan::{McPlan, ValueDomain};
 
 /// Expression node over (state, vars, payload fields) with references already
@@ -96,6 +96,14 @@ pub enum Se {
         width: u32,
         inner: Box<Se>,
     },
+    /// Task 8C: `value_at(prev, e)` - the inner expression evaluated at the
+    /// PREVIOUS sample's post-step valuation (the current sample's pre-step
+    /// valuation). The engines render `inner` against step-1's var/state arrays
+    /// (a plain index into the unrolling - no new quantifiers, no carried
+    /// state). At absolute sample 0 there is no previous sample: the enclosing
+    /// construct handles the vacuity (universal anchors drop 0; BE disjuncts at
+    /// 0 render false), so the renderer emits a neutral value there.
+    ValueAtPrev(Box<Se>),
     Bin(Sb, Box<Se>, Box<Se>),
 }
 
@@ -452,6 +460,12 @@ pub struct SmtProp {
     /// are checked only at steps i with i + depth < k (the shifted horizon
     /// must exist - dropping trailing anchors is sound, no false FAILs).
     pub next_depth: usize,
+    /// Task 8C: true when the formula contains a `value_at(prev, ...)` in a
+    /// position checked at the anchor sample itself (not under `next`, not
+    /// inside a bounded_eventually body). Such a universal check is vacuous at
+    /// sample 0 (no previous sample), so the anchor loop starts at 1 - sound,
+    /// like next_depth clipping.
+    pub has_prev: bool,
     /// Task 8B.5: the conversion-assigned loop variable of a routed
     /// top-level `bounded_eventually` body (the emitter's synthetic
     /// [`Sf::BoundedEventually`] wrapper must bind exactly this name - the
@@ -489,6 +503,10 @@ pub struct SmtAssumption {
     /// properties - without it a `next`-bearing assumption would read
     /// `alive[k]` out of bounds at the last sample).
     pub next_depth: usize,
+    /// Task 8C: true when the body contains a `value_at(prev, ...)` checked at
+    /// the anchor sample itself - the per-sample assertion is vacuous at sample
+    /// 0 (no previous sample), so the assertion loop starts at 1.
+    pub has_prev: bool,
     /// FULL class: top-level eventually/bounded_eventually/until, or a
     /// temporal operator nested under another (O(k*N) formula growth). Asserted
     /// only when the engine runs with `--full-assumptions`; omitted with a
@@ -691,6 +709,8 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
                     vars: std::collections::HashMap::new(),
                     binds: std::collections::HashMap::new(),
                     bind_types: std::collections::HashMap::new(),
+                    prev_state: None,
+                    prev_vars: None,
                 };
                 match crate::mc::ref_mc::eval_expr(other, &ctx) {
                     // Task 3L rule 4: mask the folded constant to the var's
@@ -1243,6 +1263,7 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             bound,
             full: classify_full(&top),
             next_depth: next_depth(&top),
+            has_prev: formula_has_unshifted_prev(&top),
             top_loop_var,
             one_shot,
             formula,
@@ -1479,6 +1500,7 @@ fn convert_assumption(
         formula,
         bound,
         next_depth: next_depth(&a.formula),
+        has_prev: formula_has_unshifted_prev(&a.formula),
         full,
     })
 }
@@ -1523,6 +1545,18 @@ fn convert_expr(
             width: *width,
             inner: Box::new(convert_expr(expr, ctx, variant, binds)?),
         }),
+        // Task 8C: sample-designated evaluation. `now` desugars to the bare
+        // expression; `prev` wraps the converted inner in ValueAtPrev (the
+        // engines render it against step-1). `trigger`/`trigger_prev` are 8D.
+        Expr::ValueAt { time, inner } => match time {
+            ValueAtTime::Now => convert_expr(inner, ctx, variant, binds),
+            ValueAtTime::Prev => Ok(Se::ValueAtPrev(Box::new(convert_expr(
+                inner, ctx, variant, binds,
+            )?))),
+            ValueAtTime::Trigger | ValueAtTime::TriggerPrev => Err(
+                "value_at(trigger, ...) / value_at(trigger_prev, ...) are not yet implemented (task 8D)".into(),
+            ),
+        },
         Expr::Int { value } => Ok(Se::Lit {
             value: *value as u128,
             is_bool: false,
@@ -2246,6 +2280,32 @@ fn contains_temporal(f: &Formula) -> bool {
 /// Maximum nesting depth of `next` in the formula (0 = none). Every temporal
 /// wrapper is descended through explicitly - a `next` under `always`/`eventually`
 /// still shifts its evaluation one step and must be clipped at the horizon.
+/// Task 8C: true when `f` contains a `value_at(prev, ...)` in a position
+/// checked at the anchor sample itself - i.e. NOT under `next` (which shifts
+/// past sample 0) and NOT inside a `bounded_eventually`/`eventually`/`until`
+/// body (deferred to a window, where the sample-0 disjunct is handled by the
+/// neutral-value rendering instead of an anchor drop). Such a universal check
+/// is vacuous at sample 0, so its anchor loop must start at 1.
+fn formula_has_unshifted_prev(f: &Formula) -> bool {
+    match f {
+        Formula::Expr { expr } => crate::lang::validator::expr_uses_value_at_prev(expr),
+        Formula::Always { inner }
+        | Formula::BoundedAlways { inner, .. }
+        | Formula::Not { inner } => formula_has_unshifted_prev(inner),
+        Formula::And { left, right }
+        | Formula::Or { left, right }
+        | Formula::Implies { left, right } => {
+            formula_has_unshifted_prev(left) || formula_has_unshifted_prev(right)
+        }
+        // Deferred or shifted: the prev is not checked at the anchor sample.
+        Formula::Next { .. }
+        | Formula::BoundedEventually { .. }
+        | Formula::Eventually { .. }
+        | Formula::Until { .. } => false,
+        Formula::InputIs { .. } | Formula::OutputHas { .. } => false,
+    }
+}
+
 fn next_depth(f: &Formula) -> usize {
     match f {
         Formula::Next { inner } => 1 + next_depth(inner),
@@ -2360,6 +2420,8 @@ pub fn se_type(se: &Se, spec: &SmtSpec) -> SeType {
         // bitvectors of their recorded width (bool fields encode as bit<1>).
         Se::FieldAt { width, .. } => SeType::Bit(*width),
         Se::FirstMatch { width, .. } => SeType::Bit(*width),
+        // Task 8C: value_at(prev, e) has its inner expression's type.
+        Se::ValueAtPrev(inner) => se_type(inner, spec),
         Se::Not(_) => SeType::Bool,
         // Explicit conversion cast (task 3L): the result is Bit(width); the
         // operand must be a bitvector (a constant is legal - the validator

@@ -350,6 +350,23 @@ fn eval_expr(ctx: &Ctx, e: &rfs::Expr, s: &PslSample, binds: &HashMap<String, Va
             },
             other => other,
         },
+        // Task 8C: sample-designated evaluation. `now` is the bare expression at
+        // this sample; `prev`/`trigger`/`trigger_prev` read an adjacent sample.
+        // The PSL evaluator is single-sample per call, so locate this sample's
+        // index (every caller passes a reference into ctx.samples) to reach the
+        // previous one. No PSL translation spec exercises value_at yet, so this
+        // arm only needs to be well-defined and correct if reached.
+        ValueAt { time, inner } => match time {
+            rfs::ValueAtTime::Now => eval_expr(ctx, inner, s, binds),
+            _ => {
+                let si = ctx
+                    .samples
+                    .iter()
+                    .position(|x| std::ptr::eq(x, s))
+                    .unwrap_or(0);
+                eval_expr(ctx, inner, &ctx.samples[si.saturating_sub(1)], binds)
+            }
+        },
         Unary { op, expr } => {
             let v = eval_expr(ctx, expr, s, binds);
             match (*op, &v) {

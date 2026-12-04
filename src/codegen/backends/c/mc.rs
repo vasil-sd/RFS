@@ -1071,6 +1071,8 @@ static int mc_step_successor(const mc_node_t* node, int depth, const input_t* in
     sample.from_state = node->state;
     sample.to_state = eff->next_state;
     sample.vars = eff->next_vars;
+    sample.prev_state = node->state; /* Task 8C: prev = parent config */
+    sample.prev_vars = node->vars;
     int idx = depth + 1;
     const char* al = assume_monitors_step(&out_node->assume, &sample, idx, active_assumes, n_active);
     if (al) return 1;
@@ -1337,6 +1339,8 @@ static uint32_t liv_bits_at(const liv_graph_t* g, uint32_t* cache, unsigned char
     sample.from_state = node->state;
     sample.to_state = eff ? eff->next_state : node->state;
     sample.vars = eff ? eff->next_vars : node->vars;
+    sample.prev_state = node->state; /* Task 8C: prev = parent config */
+    sample.prev_vars = node->vars;
     uint32_t bits = 0;
     for (int k = 0; k < prop->n_leaves; k++) {
         const liv_leaf_t* leaf = &prop->leaves[k];
@@ -1590,6 +1594,8 @@ static int liv_analyze(const liv_graph_t* g, const liv_property_t* prop, uint32_
     s0.from_state = g->nodes[0].state;
     s0.to_state = g->nodes[0].state;
     s0.vars = g->nodes[0].vars;
+    s0.prev_state = g->nodes[0].state; /* Task 8C: prev saturates to initial */
+    s0.prev_vars = g->nodes[0].vars;
     uint32_t init_bits = 0;
     for (int k = 0; k < n_leaves; k++) {
         if (prop->leaves[k].eval_a(&s0)) init_bits |= 1u << (2 * k);
@@ -2806,7 +2812,7 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
             "{ASSUME_CONSTRAINTS}",
             if has_assumptions {
                 Some(
-                    "    // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n    int active_assumes[N_ASSUME];\n    int n_active = 0;\n    unsigned aomitted = 0;\n    for (unsigned a = 0; a < N_ASSUME; a++) {\n        int sel = 0;\n        for (int s2 = 0; s2 < n_selected; s2++) if (strcmp(selected_assumes[s2], ASSUME_NAMES[a]) == 0) sel = 1;\n        if (!sel) continue;\n        if (ASSUME_FULL[a] && !full_assumptions) {\n            fprintf(stderr, \"warning: smt-bounded mode omits assumption '%s' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\\n\", ASSUME_NAMES[a]);\n            aomitted++;\n            continue;\n        }\n        active_assumes[n_active++] = (int)a;\n    }\n    for (int ai2 = 0; ai2 < n_active; ai2++) {\n        unsigned a = (unsigned)active_assumes[ai2];\n        // always[N] clips at N; next_depth drops the trailing anchors whose\n        // shifted horizon does not exist (same clipping as properties).\n        unsigned hi = k;\n        if (ASSUME_BOUNDS[a] != 0 && ASSUME_BOUNDS[a] < hi) hi = ASSUME_BOUNDS[a];\n        if (ASSUME_NEXT_DEPTH[a] < hi) hi -= ASSUME_NEXT_DEPTH[a]; else hi = 0;\n        if (hi == 0) continue; // no evaluable anchor within the bound\n        for (unsigned i = 0; i < hi; i++) {\n            const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];\n            const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];\n            Z3_ast phi = ASSUME_FNS[a](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);\n            Z3_ast gate[2] = { Z3_mk_not(c, alive[i]), phi };\n            BASE_PUSH(Z3_mk_or(c, 2, gate));\n        }\n    }\n\n",
+                    "    // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n    int active_assumes[N_ASSUME];\n    int n_active = 0;\n    unsigned aomitted = 0;\n    for (unsigned a = 0; a < N_ASSUME; a++) {\n        int sel = 0;\n        for (int s2 = 0; s2 < n_selected; s2++) if (strcmp(selected_assumes[s2], ASSUME_NAMES[a]) == 0) sel = 1;\n        if (!sel) continue;\n        if (ASSUME_FULL[a] && !full_assumptions) {\n            fprintf(stderr, \"warning: smt-bounded mode omits assumption '%s' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\\n\", ASSUME_NAMES[a]);\n            aomitted++;\n            continue;\n        }\n        active_assumes[n_active++] = (int)a;\n    }\n    for (int ai2 = 0; ai2 < n_active; ai2++) {\n        unsigned a = (unsigned)active_assumes[ai2];\n        // always[N] clips at N; next_depth drops the trailing anchors whose\n        // shifted horizon does not exist (same clipping as properties).\n        unsigned hi = k;\n        if (ASSUME_BOUNDS[a] != 0 && ASSUME_BOUNDS[a] < hi) hi = ASSUME_BOUNDS[a];\n        if (ASSUME_NEXT_DEPTH[a] < hi) hi -= ASSUME_NEXT_DEPTH[a]; else hi = 0;\n        /* Task 8C: a prev-bearing assumption body is vacuous at sample 0 - the per-sample assertion starts at 1. */\n        unsigned lo = ASSUME_HAS_PREV[a] ? 1 : 0;\n        if (hi <= lo) continue; // no evaluable anchor within the bound\n        for (unsigned i = lo; i < hi; i++) {\n            const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];\n            const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];\n            Z3_ast phi = ASSUME_FNS[a](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);\n            Z3_ast gate[2] = { Z3_mk_not(c, alive[i]), phi };\n            BASE_PUSH(Z3_mk_or(c, 2, gate));\n        }\n    }\n\n",
                 )
             } else {
                 None
@@ -3136,9 +3142,11 @@ static int run_smt(int argc, char **argv) {
              * is ONE-SHOT (exact mode anchors the trigger at sample 0 only -
              * SEMANTICS 5.5). */
             if (PROP_ONESHOT[p] && hi > 1) hi = 1;
-            if (hi == 0) continue;
+            /* Task 8C: a prev-bearing universal check is vacuous at sample 0 - drop anchor 0 (sound, like next_depth clipping). */
+            unsigned lo = PROP_HAS_PREV[p] ? 1 : 0;
+            if (hi <= lo) continue;
             Z3_ast viol = 0;
-            for (unsigned i = 0; i < hi; i++) {
+            for (unsigned i = lo; i < hi; i++) {
                 const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];
                 const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];
                 Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);
@@ -3157,8 +3165,8 @@ static int run_smt(int argc, char **argv) {
             Z3_lbool r = Z3_solver_check(c, solver);
             if (r == Z3_L_TRUE) {
                 Z3_model m = Z3_solver_get_model(c, solver);
-                unsigned vstep = 0;
-                for (unsigned i = 0; i < hi; i++) {
+                unsigned vstep = lo;
+                for (unsigned i = lo; i < hi; i++) {
                     const Z3_ast *vi = &v_vars[(size_t)i * N_VARS];
                     const Z3_ast *fldi = &fld_vars[(size_t)i * N_FIELDS];
                     Z3_ast phi = PROP_FNS[p](c, i, k, s_vars[i], vi, fldi, alive, ii_flat, oh_flat, caps_flat, fires_flat, oe_flat);

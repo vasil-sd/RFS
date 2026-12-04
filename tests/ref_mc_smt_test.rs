@@ -717,6 +717,121 @@ module smt_next_fail {
 }
 "#;
 
+/// Task 8C value_at(prev) PASS - the sample-0 vacuity pin. The counter grows by
+/// one every Tick, so at every sample s >= 1 the pre-step value is strictly
+/// smaller: `value_at(prev, counter) < counter` holds. At sample 0 there is no
+/// previous sample, so the anchor is DROPPED (not checked against a saturating
+/// read). This spec stays green at every bound ONLY because anchor 0 is dropped:
+/// if it were checked with prev saturating to the initial value (counter = 0),
+/// `0 < 0` would false-fail. A broken prev that read the CURRENT value instead
+/// would also fail (`counter < counter`).
+const SMT_VA_PASS_SRC: &str = r#"
+module smt_va_pass {
+  enum State { A, B }
+  initial A
+
+  event Tick
+
+  var counter: bit<8> init 0
+
+  transition A on Tick {
+    next B;
+    set counter = counter + 1;
+  }
+  transition B on Tick {
+    next A;
+    set counter = counter + 1;
+  }
+
+  prop prev_strictly_smaller : always (value_at(prev, counter) < counter) ;
+}
+"#;
+
+/// Task 8C value_at(prev) FAIL - the pre-step read is real. The counter grows
+/// by one every Tick, so at sample s >= 1 `value_at(prev, counter)` (the value
+/// at s-1) differs from `counter` (the value at s): the equality fails at the
+/// first checked anchor (sample 1). A broken prev that read the CURRENT value
+/// would make this PASS - so only a correct pre-step reference yields the
+/// pinned violation.
+const SMT_VA_FAIL_SRC: &str = r#"
+module smt_va_fail {
+  enum State { A, B }
+  initial A
+
+  event Tick
+
+  var counter: bit<8> init 0
+
+  transition A on Tick {
+    next B;
+    set counter = counter + 1;
+  }
+  transition B on Tick {
+    next A;
+    set counter = counter + 1;
+  }
+
+  prop prev_equals_now : always (value_at(prev, counter) == counter) ;
+}
+"#;
+
+/// Task 8C value_at(now) identity - `value_at(now, e)` is the bare expression
+/// `e` (a symmetry no-op). This fails exactly like `always (counter == 0)`
+/// would: true at sample 0, false from sample 1 on. A broken `now` that
+/// returned a constant or errored would change this verdict.
+const SMT_VA_NOW_SRC: &str = r#"
+module smt_va_now {
+  enum State { A, B }
+  initial A
+
+  event Tick
+
+  var counter: bit<8> init 0
+
+  transition A on Tick {
+    next B;
+    set counter = counter + 1;
+  }
+  transition B on Tick {
+    next A;
+    set counter = counter + 1;
+  }
+
+  prop now_is_bare : always (value_at(now, counter) == 0) ;
+}
+"#;
+
+/// Task 8C next(prev(e)) - the prev under a next is NOT vacuous at the top-level
+/// anchor: `next` moves the check to sample s+1 and `prev` reads back to sample
+/// s, so it compares counter(s) against counter(s+1). The counter grows by one
+/// every Tick, so the equality FAILS at the first checked anchor. Two things are
+/// pinned: (a) a broken prev that read the CURRENT (post-next) value would check
+/// counter(s+1) == counter(s+1) and PASS - so only a correct pre-step reference
+/// yields the violation; (b) the prev is under a next, so it is SHIFTED (not
+/// unshifted at the anchor) and anchor 0 is NOT dropped - has_prev stays false.
+/// next_depth clipping drops the sole anchor at bound 1, so it fails from bound 2.
+const SMT_VA_NEXT_PREV_SRC: &str = r#"
+module smt_va_next_prev {
+  enum State { A, B }
+  initial A
+
+  event Tick
+
+  var counter: bit<8> init 0
+
+  transition A on Tick {
+    next B;
+    set counter = counter + 1;
+  }
+  transition B on Tick {
+    next A;
+    set counter = counter + 1;
+  }
+
+  prop prev_under_next : always (next (value_at(prev, counter) == counter)) ;
+}
+"#;
+
 /// Renamed event parameter: the pattern `Reply(R(rk))` renames declared field
 /// `rkey` to binding `rk`; the guard `rk == key` must resolve through the
 /// alias. A green FAIL pin proves it: if the alias were broken, codegen would
@@ -970,6 +1085,58 @@ fn task1a_next_pass_boundary_skip_and_fail() {
     parity_task1a(SMT_NEXT_PASS_SRC, "next_pass", false, |_| 0);
     // Anchor 0 exists only for k >= 2; counter(1) = 1 != 0 fails it.
     parity_task1a(SMT_NEXT_FAIL_SRC, "next_fail", false, |b| {
+        if b >= 2 {
+            1
+        } else {
+            0
+        }
+    });
+}
+
+/// Task 8C: value_at(prev) five-surface parity - the sample-0 vacuity pin.
+/// PASS at every bound (anchor 0 dropped; a saturating or current-value prev
+/// would false-fail, see SMT_VA_PASS_SRC).
+#[test]
+fn task8c_value_at_prev_pass_vacuity() {
+    parity_task1a(SMT_VA_PASS_SRC, "va_pass", false, |_| 0);
+}
+
+/// Task 8C: value_at(prev) FAIL - the pre-step read is real (the equality
+/// fails at the first checked anchor). Bound 1 has only sample 0 (anchor 0 is
+/// vacuous for prev), so it passes; from bound 2 on, anchor 1 is checked and
+/// counter(0) != counter(1) fails. All five surfaces must agree.
+#[test]
+fn task8c_value_at_prev_fail() {
+    parity_task1a(SMT_VA_FAIL_SRC, "va_fail", false, |b| {
+        if b >= 2 {
+            1
+        } else {
+            0
+        }
+    });
+}
+
+/// Task 8C: value_at(now) is the bare expression - fails exactly like
+/// `always (counter == 0)` would (true at sample 0, false from sample 1; bound
+/// 1 has only sample 0, so it passes there).
+#[test]
+fn task8c_value_at_now_identity() {
+    parity_task1a(
+        SMT_VA_NOW_SRC,
+        "va_now",
+        false,
+        |b| if b >= 2 { 1 } else { 0 },
+    );
+}
+
+/// Task 8C: next(prev(e)) - the prev under a next is shifted (not unshifted at
+/// the anchor), so anchor 0 is NOT dropped and the pre-step read is real:
+/// counter(s) != counter(s+1) fails from bound 2 (next_depth clipping drops the
+/// sole anchor at bound 1). A current-value prev would PASS - so only a correct
+/// pre-step reference yields this pinned violation.
+#[test]
+fn task8c_next_prev_identity() {
+    parity_task1a(SMT_VA_NEXT_PREV_SRC, "va_next_prev", false, |b| {
         if b >= 2 {
             1
         } else {

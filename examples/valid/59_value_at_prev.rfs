@@ -1,0 +1,26 @@
+# rfs 1.0
+# Task 8C corpus demo for value_at(prev, ...): the counter advances by exactly
+# one from its PRE-step value on every increment - stated natively with a
+# previous-sample read. A post-step read of `count` would equal the new value,
+# so `count == count + 1` could never hold; only the pre-step referent makes the
+# invariant expressible (the C1 class, INEXPRESSIBLE.md). Passes under exact and
+# smt-bounded (sample 0 is vacuous - no previous sample - and every increment
+# wraps 255 -> 0, which is +1 mod 256, so the comparison holds on the wrap too).
+module value_at_prev_demo {
+  enum State { Counting }
+  initial Counting
+  event Inc
+  output Reached
+  var count: bit<8> init 0
+  transition Counting on Inc where count < 255 {
+    next Counting;
+    set count = count + 1;
+  }
+  transition Counting on Inc where count == 255 {
+    next Counting;
+    emit Reached;
+    set count = 0;
+  }
+
+  prop advances_by_one : always (input_is(Inc) -> count == value_at(prev, count) + 1) ;
+}

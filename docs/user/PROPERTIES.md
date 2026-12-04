@@ -101,6 +101,47 @@ Restrictions:
   may not be negated and may not nest under another `bounded_eventually` or
   under `next` (restrictions R1-R4, section 7).
 
+### `value_at(time, expr)` - read a variable at another sample
+
+Unlike the temporal operators above (which take a FORMULA and shift WHEN it is
+checked), `value_at` is an EXPRESSION operator: it takes an expression and
+evaluates it at a designated sample, returning that sample's value for use in
+the CURRENT sample's comparison. It has its inner expression's type (bool,
+bit<N>, enum) and appears anywhere an expression may - inside atoms, comparisons,
+arithmetic.
+
+| `time` | the expression is evaluated at |
+|---|---|
+| `now` | the current sample's post-step value - identical to writing the bare expression (a symmetry no-op) |
+| `prev` | the PREVIOUS sample's post-step value (= the current sample's pre-step value) |
+| `trigger` / `trigger_prev` | reserved for a future release (the enclosing obligation's trigger sample, and the sample before it) - not yet parseable |
+
+Why it exists: property bodies read variables at the current sample's POST-step
+value. To compare a payload against a variable's value from BEFORE the current
+step ("did this append advance the log index beyond what it was?"), you need the
+pre-step referent - that is `prev`. Example:
+
+```rfs
+// every emitted AppendEntry advanced last_log_index beyond its PRE-step value
+prop log_append_only_advances :
+  always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx > value_at(prev, last_log_index)) ;
+```
+
+A post-step read of `last_log_index` would return the very value being compared,
+so only `prev` states this invariant. See `examples/valid/59_value_at_prev.rfs`
+and the worked walkthrough in section 11.
+
+Rules:
+- **No nested `value_at`** inside the expression - each is a single-step reference.
+- **Temporal operators cannot appear inside** the expression (they are formula
+  constructors, not expressions).
+- **Sample 0 is vacuous for `prev`**: there is no previous sample, so a
+  prev-bearing universal check is simply not performed at sample 0 (it can only
+  miss a violation there, never false-fail). Under `next`, the check moves to
+  sample s+1 >= 1, so `next (value_at(prev, e))` is never vacuous.
+- `value_at` is a formula-language operator: it is rejected in transition guards,
+  assignments, initializers, and emit arguments.
+
 ## 5. Bounded eventually: the obligation model
 
 `bounded_eventually[N] (f)` is a countdown OBLIGATION:
@@ -1122,6 +1163,53 @@ armed at sample 0, not at some later anchor) and `violation step: 3` (confirmed
 at N-1 = 4-1). Compare with 11.1's reactive form, where the trigger step is the
 first AwaitingAck sample (step 1) and re-arming can happen at every subsequent
 anchor.
+
+### 11.8 raft_election_log `log_append_only_advances` - value_at(prev) and the pre-step referent
+
+This is the operator's flagship use: comparing a payload against a variable's
+value from BEFORE the current step. The Raft leader emits `AppendEntry` exactly
+on the transition `Leader on AppendOk(A(idx)) where idx > last_log_index`, and
+that same transition sets `last_log_index = idx`. So at the sample that emits
+`AppendEntry`, the POST-step `last_log_index` already equals `idx` - a post-step
+read returns the very value being compared, and every formulation that compares
+the payload to a post-step variable false-fails on legitimate appends (the four
+failed variants are catalogued in `INEXPRESSIBLE.md`, row C1).
+
+The invariant needs the PRE-step value of `last_log_index` - the index as it was
+BEFORE this append. That is exactly `value_at(prev, last_log_index)`:
+
+```rfs
+prop log_append_only_advances :
+  always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx > value_at(prev, last_log_index)) ;
+```
+
+Reading it sample by sample: at a sample s that emits `AppendEntry`, the
+antecedent binds `idx` from the `AppendOk` payload, and the consequent requires
+`idx` to exceed `last_log_index` as it was at sample s-1 (the pre-step value).
+A genuine forward advance has `idx > last_log_index(s-1)`; a stale or duplicate
+append (`idx <= last_log_index(s-1)`) that wrongly emitted `AppendEntry`
+violates the property. Before this operator the spec carried a witness variable
+`append_advanced` (set true on the advancing transition, false on the stale one)
+and stated `always (output_has(AppendEntry) -> append_advanced)` - an invariant
+about a bookkeeping flag rather than the actual index comparison. The witness is
+now retired; the property is native.
+
+Two subtleties worth internalizing:
+- **Sample 0 is vacuous.** There is no sample -1, so `value_at(prev, ...)` has
+  nothing to read at the initial sample. A prev-bearing universal check is simply
+  not performed there - it can only miss a violation at sample 0, never
+  false-fail. (An `AppendEntry` cannot be emitted at sample 0 anyway: no input is
+  consumed there, so `output_has(AppendEntry)` is false and the implication holds
+  vacuously.)
+- **The comparison is against the pre-step value, not the payload's own step.**
+  `idx > value_at(prev, last_log_index)` asks "is this append's index greater than
+  where the log was one step ago?" - a cross-sample correlation that no same-step
+  formula can state. This is the general "payload vs prior state" pattern (sequence-
+  number monotonicity, counter non-regression, protocol progress checks).
+
+The full example project is `crates/examples/raft_election_log` (pass/fail/fixed
+variants); a minimal standalone demo of the operator is
+`examples/valid/59_value_at_prev.rfs`.
 
 ## 12. Pattern language reference: bindings, constraints, wildcards
 

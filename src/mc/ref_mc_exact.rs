@@ -131,6 +131,8 @@ pub(crate) fn match_effects_all(
             vars: var_map(module, vars),
             binds,
             bind_types,
+            prev_state: None,
+            prev_vars: None,
         };
         if let Some(g) = &t.guard {
             // Validated specs always evaluate; an internal failure means "no
@@ -208,6 +210,8 @@ pub(crate) fn match_effects_all(
                 vars: var_map(module, vars),
                 binds: HashMap::new(),
                 bind_types: HashMap::new(),
+                prev_state: None,
+                prev_vars: None,
             };
             let mut outputs: Vec<OutputVal> = Vec::new();
             let mut ok = true;
@@ -345,6 +349,8 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
         outputs: Vec::new(),
         to_state: q0,
         vars: init_vars.clone(),
+        prev_state: None, // sample 0: no previous sample (value_at(prev) vacuous)
+        prev_vars: None,
     };
     // Assumptions first (the generated constructors panic on a sample-0
     // assumption violation; here: a clean error). The shared helper computes
@@ -489,6 +495,11 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
                         outputs: eff.outputs.clone(),
                         to_state: eff.next_state,
                         vars: eff.next_vars.clone(),
+                        // Task 8C: the previous sample's post-step valuation is
+                        // the parent configuration (depth d) - what
+                        // value_at(prev, ...) reads.
+                        prev_state: Some(node.state),
+                        prev_vars: Some(node.vars.clone()),
                     };
                     // Step the monitors at sample d + 1 (assumptions first: a
                     // pruned successor is never reported as a property violation).
@@ -883,6 +894,8 @@ fn liv_analyze(
         outputs: Vec::new(),
         to_state: nodes[0].state,
         vars: nodes[0].vars.clone(),
+        prev_state: None,
+        prev_vars: None,
     };
     let mut bits_at: Vec<u32> = vec![0u32; n_pos];
     bits_at[0] = leaf_bits(&leaves, &init_sample, module).ok()?;
@@ -896,6 +909,8 @@ fn liv_analyze(
                 outputs: eff.outputs.clone(),
                 to_state: eff.next_state,
                 vars: eff.next_vars.clone(),
+                prev_state: Some(node.state),
+                prev_vars: Some(node.vars.clone()),
             };
             bits_at[pos_of_edge(cid, i)] = leaf_bits(&leaves, &sample, module).ok()?;
         }
@@ -1224,6 +1239,8 @@ fn liv_note(
                 outputs: Vec::new(),
                 to_state: nodes[0].state,
                 vars: nodes[0].vars.clone(),
+                prev_state: None,
+                prev_vars: None,
             })
         } else {
             let (cid, iidx, _tid) = w.lasso[pos - 1];
@@ -1236,6 +1253,8 @@ fn liv_note(
                 outputs: eff.outputs.clone(),
                 to_state: eff.next_state,
                 vars: eff.next_vars.clone(),
+                prev_state: Some(node.state),
+                prev_vars: Some(node.vars.clone()),
             })
         }
     };
@@ -1403,6 +1422,8 @@ fn collect_min_labels(
             vars: HashMap::new(),
             binds: HashMap::new(),
             bind_types: HashMap::new(),
+            prev_state: None,
+            prev_vars: None,
         };
         init_vars.push(eval_expr(&v.init, &ctx)?);
     }
@@ -1416,6 +1437,8 @@ fn collect_min_labels(
         outputs: Vec::new(),
         to_state: q0,
         vars: init_vars.clone(),
+        prev_state: None,
+        prev_vars: None,
     };
     let mut mons0: Vec<MonSt> = mon_specs.iter().copied().map(mon_init).collect();
     let mut failed_at_0: Vec<bool> = Vec::new();
@@ -1470,6 +1493,8 @@ fn collect_min_labels(
                         outputs: eff.outputs.clone(),
                         to_state: eff.next_state,
                         vars: eff.next_vars.clone(),
+                        prev_state: Some(node.state),
+                        prev_vars: Some(node.vars.clone()),
                     };
                     let mut mons = node.mons.clone();
                     let mut pruned = false;

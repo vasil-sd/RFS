@@ -538,7 +538,11 @@ fn render_invariant_test(
         let mut fsm = Fsm::new();
         const BOUND: Option<u64> = {bound};
         let check = |s: &Sample| -> bool {{ {sig} }};
-        let s0 = Sample {{ input: None, outputs: Vec::new(), from_state: fsm.state, to_state: fsm.state, vars: fsm.vars.clone() }};
+        // Task 8C: thread the previous sample's post-step valuation so value_at(prev, ...)
+        // invariants read the pre-step config (saturates to the initial config at sample 0).
+        let mut prev_st = fsm.state;
+        let mut prev_v = fsm.vars.clone();
+        let s0 = Sample {{ input: None, outputs: Vec::new(), from_state: fsm.state, to_state: fsm.state, vars: fsm.vars.clone(), prev_state: prev_st, prev_vars: prev_v }};
         if !check(&s0) {{ panic!(\"invariant '{label}' violated at sample 0\"); }}
         let candidates = candidate_inputs();
         for _ in 0..{k} {{
@@ -553,9 +557,11 @@ fn render_invariant_test(
         for (i, st) in fsm.trace.steps.iter().enumerate() {{
             let idx = i + 1;
             if BOUND.map_or(true, |b| (idx as u64) < b) {{
-                let s = Sample {{ input: Some(st.input), outputs: st.outputs.clone(), from_state: st.from_state, to_state: st.to_state, vars: st.vars }};
+                let s = Sample {{ input: Some(st.input), outputs: st.outputs.clone(), from_state: st.from_state, to_state: st.to_state, vars: st.vars.clone(), prev_state: prev_st, prev_vars: prev_v }};
                 if !check(&s) {{ panic!(\"invariant '{label}' violated at sample {{idx}}\"); }}
             }}
+            prev_st = st.to_state;
+            prev_v = st.vars;
         }}
     }}
 ",

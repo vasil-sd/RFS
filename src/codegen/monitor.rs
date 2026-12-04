@@ -97,10 +97,14 @@ pub enum MonNode {
     },
     /// `expr` must hold at every sample in `range`. Violation at the first
     /// failing sample inside the range. Stateless: evaluated against the
-    /// current sample index on every step.
+    /// current sample index on every step. Task 8C: `has_prev` is true when
+    /// `expr` contains a `value_at(prev, ...)` checked at the anchor sample -
+    /// such a check is vacuous at sample 0 (no previous sample), so the monitor
+    /// skips sample 0 (sound, like next_depth clipping).
     RangeCheck {
         expr: SignalExpr,
         range: AnchorRange,
+        has_prev: bool,
     },
     /// For every anchor i in `range` where `trigger(i)` holds, `body` must
     /// hold at some sample j with i <= j <= i + bound - 1 (bound >= 1); for
@@ -267,9 +271,11 @@ fn compile_check(f: &Formula, range: AnchorRange, in_temporal: bool) -> Result<M
                 })?;
                 let r = compile_signal(right)
                     .ok_or_else(|| "implication consequent must be temporal-operator-free or bounded_eventually".to_string())?;
+                let has_prev = sig_uses_prev(&l) || sig_uses_prev(&r);
                 Ok(MonNode::RangeCheck {
                     expr: SignalExpr::Or(Box::new(SignalExpr::Not(Box::new(l))), Box::new(r)),
                     range,
+                    has_prev,
                 })
             }
         },
@@ -298,9 +304,13 @@ fn compile_check(f: &Formula, range: AnchorRange, in_temporal: bool) -> Result<M
             // children this shifts the anchor range by +1 (R4).
             let s = compile_signal(inner)
                 .ok_or_else(|| "next requires a temporal-operator-free body".to_string())?;
+            // The shifted range starts at sample 1, so a prev here is never at
+            // sample 0 - has_prev is irrelevant but computed for uniformity.
+            let has_prev = sig_uses_prev(&s);
             Ok(MonNode::RangeCheck {
                 expr: s,
                 range: range.shifted(),
+                has_prev,
             })
         }
         Formula::And { left, right } => Ok(MonNode::And(vec![
@@ -317,9 +327,11 @@ fn compile_check(f: &Formula, range: AnchorRange, in_temporal: bool) -> Result<M
             let s = compile_signal(inner).ok_or_else(|| {
                 "negation of a temporal formula is outside the monitor subset".to_string()
             })?;
+            let has_prev = sig_uses_prev(&s);
             Ok(MonNode::RangeCheck {
                 expr: SignalExpr::Not(Box::new(s)),
                 range,
+                has_prev,
             })
         }
         Formula::Eventually { .. } | Formula::Until { .. } => {
@@ -333,7 +345,12 @@ fn compile_check(f: &Formula, range: AnchorRange, in_temporal: bool) -> Result<M
             // Bare signal (Expr/InputIs/OutputHas): asserts at its position.
             let s = compile_signal(f)
                 .ok_or_else(|| "formula is outside the monitor subset".to_string())?;
-            Ok(MonNode::RangeCheck { expr: s, range })
+            let has_prev = sig_uses_prev(&s);
+            Ok(MonNode::RangeCheck {
+                expr: s,
+                range,
+                has_prev,
+            })
         }
     }
 }
@@ -341,6 +358,19 @@ fn compile_check(f: &Formula, range: AnchorRange, in_temporal: bool) -> Result<M
 /// Compile a temporal-operator-free subformula into a per-sample signal.
 /// Returns `None` (not `Err`) when the formula contains temporal operators -
 /// callers decide whether that is an error or a different shape.
+/// Task 8C: true when a signal contains a `value_at(prev, ...)` anywhere - the
+/// flag that makes a universal [`MonNode::RangeCheck`] skip its sample-0 anchor.
+fn sig_uses_prev(sig: &SignalExpr) -> bool {
+    match sig {
+        SignalExpr::Atom(SignalAtom::VarExpr(e)) => {
+            crate::lang::validator::expr_uses_value_at_prev(e)
+        }
+        SignalExpr::Not(i) => sig_uses_prev(i),
+        SignalExpr::And(l, r) | SignalExpr::Or(l, r) => sig_uses_prev(l) || sig_uses_prev(r),
+        SignalExpr::Atom(_) => false,
+    }
+}
+
 fn compile_signal(f: &Formula) -> Option<SignalExpr> {
     match f {
         Formula::Expr { expr } => Some(SignalExpr::Atom(SignalAtom::VarExpr(expr.clone()))),
@@ -693,8 +723,18 @@ fn step_node(
     eval: &impl Fn(&SignalExpr) -> bool,
 ) -> bool {
     match (node, spec) {
-        (MonState::RangeCheck { failed }, MonNode::RangeCheck { expr, range }) => {
-            let now = range.contains(s) && !eval(expr);
+        (
+            MonState::RangeCheck { failed },
+            MonNode::RangeCheck {
+                expr,
+                range,
+                has_prev,
+            },
+        ) => {
+            // Task 8C: a prev-bearing universal check is vacuous at sample 0
+            // (no previous sample) - skip it (sound, like next_depth clipping).
+            let active = range.contains(s) && !(s == 0 && *has_prev);
+            let now = active && !eval(expr);
             if now {
                 *failed = true;
             }

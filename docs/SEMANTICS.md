@@ -477,6 +477,57 @@ label:
 - **R4:** `next` allowed anywhere safety is allowed, except inside a
   bounded-eventually body (see R2).
 
+### 5.6 `value_at(time, expr)` - sample-designated evaluation
+
+`value_at(time, expr)` evaluates the EXPRESSION `expr` at a designated sample
+relative to the current check sample, instead of at the current sample's
+post-step valuation (5.1). It is an expression operator: it has `expr`'s type
+(bool, bit<N>, enum) and may appear anywhere an expression may - inside atoms,
+formula bodies, comparisons, arithmetic. It is a FORMULA-language operator and
+is rejected in transition guards, assignments, initializers, and emit arguments
+(those evaluate at the post-step valuation by construction).
+
+| `time` | `expr` is evaluated at | status |
+|---|---|---|
+| `now` | the current sample's post-step valuation - identical to bare `expr` (a symmetry no-op; desugars away) | implemented |
+| `prev` | the PREVIOUS sample's post-step valuation (= the current sample's pre-step valuation) | implemented |
+| `trigger` | the enclosing obligation's trigger sample (the sample where the antecedent held) | reserved (task 8D) |
+| `trigger_prev` | the sample before the trigger sample | reserved (task 8D) |
+
+Restrictions:
+- **No nested `value_at`** inside `expr` - every occurrence is a single-step
+  reference (a structural validation error). This keeps each `prev` a plain
+  one-sample look-back.
+- **Temporal operators cannot appear in `expr`** by construction - they are
+  formula constructors, not expression constructors; there is nothing to check.
+
+Vacuity at sample 0 (the soundness core): `value_at(prev, e)` at absolute
+sample s reads configuration s-1; at s = 0 no previous sample exists, so the
+evaluation does not happen. Consequences per enclosing construct:
+- **Universal anchors** (top-level property, `always` body): anchor 0 is DROPPED
+  - the check at sample 0 is vacuous. Sound exactly like the `next_depth`
+  trailing-anchor clipping: dropping an anchor can only miss a violation, never
+  create a false FAIL.
+- **BE obligation instances**: a body evaluation at absolute sample 0 (only
+  possible for an obligation triggered at sample 0, first window position) is
+  OMITTED from the satisfaction disjunction (contributes false; the obligation
+  stays pending over the remaining window). Exact semantics, not a weakening:
+  "exists j in [0,N-1] with x==5 at j-1" = "x==5 at some sample in [0,N-2]" -
+  the j=0 disjunct references a non-existent sample and is simply absent.
+- **Under `next`**: the body evaluates at s+1 >= 1 always, so
+  `next (value_at(prev, e))` is NEVER vacuous - it reads configuration s (net
+  shift 0 relative to the anchor). A prev under a next is therefore SHIFTED,
+  not unshifted-at-the-anchor, and does not trigger the anchor-0 drop.
+- `value_at(now, e)` is never vacuous (it is `e`).
+
+The pre-step referent is what makes "payload vs prior state" invariants native:
+e.g. `always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx >
+value_at(prev, last_log_index))` states that every emitted append advanced the
+log index beyond its PRE-step value - expressible only with `prev` (a post-step
+read of `last_log_index` returns the very value being compared). See
+`examples/valid/59_value_at_prev.rfs` and the retired C1 witness in
+`INEXPRESSIBLE.md`.
+
 ---
 
 ## 6. Liveness: strong vs weak, fairness
@@ -1086,6 +1137,19 @@ This mode is a bug-hunting extension; the v1.0 completeness guarantees above
 apply to exact mode only. The residual differences between the modes -
 completeness of PASS, counterexample form, and the declared flag-gated
 omissions - are documented in docs/user/MODEL_CHECKING.md section 10.
+
+**`value_at` encoding (task 8C).** `value_at(prev, e)` converts `e` with its
+variable references pointed at step i-1's var/state arrays - a plain index into
+the unrolled per-step configuration, EXACTLY parallel to the cross-sample
+payload-capture aliasing (`fld_{trigger}_{g}`): the unrolling keeps every step's
+full configuration alive, so no new quantifiers and no carried state are needed.
+`value_at(now, e)` desugars to `e`. The sample-0 vacuity rules (5.6) become: a
+prev-bearing universal property's anchor loop starts at 1 (anchor 0 dropped),
+and a BE body disjunct at absolute sample 0 renders false - both sound (only
+violations can be missed, never false FAILs). A prev under `next` is shifted
+(checked at s+1 >= 1) and never triggers the anchor-0 drop. All three smt-bounded
+engines (in-process + both generated backends) apply the identical clipping, so
+verdicts agree byte-for-byte with exact mode's carried-previous-valuation monitor.
 
 ---
 

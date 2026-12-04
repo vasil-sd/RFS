@@ -378,7 +378,8 @@ fn render_invariant_test_c(
                  static void invariant_{label}(void) {{\n\
                  \x20   fsm_t f; fsm_new(&f);\n\
                  \x20   const long long BOUND = {bound}; /* -1 = unbounded */\n\
-                 \x20   rfs_sample_t s0 = {{ 0, 0, 0, f.state, f.state, f.vars }};\n\
+                 \x20   state_t prev_st = f.state; vars_t prev_v = f.vars; /* Task 8C: thread prev for value_at(prev) */\n\
+                 \x20   rfs_sample_t s0 = {{ 0, 0, 0, f.state, f.state, f.vars, prev_st, prev_v }};\n\
                  \x20   if (!{prefix}_check(&s0)) {{ printf(\"invariant '{label}' violated at sample 0\\n\"); CHECK(0, \"invariant {label} violated at sample 0\"); }}\n\
                  \x20   for (int i = 0; i < {k}; i++) {{\n\
                  \x20       int progressed = 0;\n\
@@ -391,11 +392,12 @@ fn render_invariant_test_c(
                  \x20   }}\n\
                  \x20   for (int i = 0; i < f.trace.len; i++) {{\n\
                  \x20       long long idx = (long long)i + 1;\n\
+                 \x20       const trace_step_t* st = &f.trace.steps[i];\n\
                  \x20       if (BOUND < 0 || idx < BOUND) {{\n\
-                 \x20           const trace_step_t* st = &f.trace.steps[i];\n\
-                 \x20           rfs_sample_t s = {{ &st->input, st->outputs, st->n_outputs, st->from, st->to, st->vars }};\n\
+                 \x20           rfs_sample_t s = {{ &st->input, st->outputs, st->n_outputs, st->from, st->to, st->vars, prev_st, prev_v }};\n\
                  \x20           if (!{prefix}_check(&s)) {{ printf(\"invariant '{label}' violated at sample %lld\\n\", idx); CHECK(0, \"invariant {label} violated\"); }}\n\
                  \x20       }}\n\
+                 \x20       prev_st = st->to; prev_v = st->vars; /* Task 8C: thread prev (every step) */\n\
                  \x20   }}\n\
                  }}\n",
             ));
@@ -448,7 +450,8 @@ fn render_invariant_test_c(
          static void invariant_{label}(void) {{\n\
          \x20   fsm_t f; fsm_new(&f);\n\
          \x20   const long long BOUND = {bound}; /* -1 = unbounded */\n\
-         \x20   rfs_sample_t s0 = {{ 0, 0, 0, f.state, f.state, f.vars }};\n\
+         \x20   state_t prev_st = f.state; vars_t prev_v = f.vars; /* Task 8C: thread prev for value_at(prev) */\n\
+         \x20   rfs_sample_t s0 = {{ 0, 0, 0, f.state, f.state, f.vars, prev_st, prev_v }};\n\
          \x20   if (!rfs_inv_check_{label}(&s0)) {{ printf(\"invariant '{label}' violated at sample 0\\n\"); CHECK(0, \"invariant {label} violated at sample 0\"); }}\n\
          \x20   for (int i = 0; i < {k}; i++) {{\n\
          \x20       int progressed = 0;\n\
@@ -461,11 +464,12 @@ fn render_invariant_test_c(
          \x20   }}\n\
          \x20   for (int i = 0; i < f.trace.len; i++) {{\n\
          \x20       long long idx = (long long)i + 1;\n\
+         \x20       const trace_step_t* st = &f.trace.steps[i];\n\
          \x20       if (BOUND < 0 || idx < BOUND) {{\n\
-         \x20           const trace_step_t* st = &f.trace.steps[i];\n\
-         \x20           rfs_sample_t s = {{ &st->input, st->outputs, st->n_outputs, st->from, st->to, st->vars }};\n\
+         \x20           rfs_sample_t s = {{ &st->input, st->outputs, st->n_outputs, st->from, st->to, st->vars, prev_st, prev_v }};\n\
          \x20           if (!rfs_inv_check_{label}(&s)) {{ printf(\"invariant '{label}' violated at sample %lld\\n\", idx); CHECK(0, \"invariant {label} violated\"); }}\n\
          \x20       }}\n\
+         \x20       prev_st = st->to; prev_v = st->vars; /* Task 8C: thread prev (every step) */\n\
          \x20   }}\n\
          }}\n")
     )

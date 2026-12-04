@@ -43,6 +43,9 @@ fn se_uses_step(se: &Se) -> bool {
         // Task 8B.5: trigger-step field reads and output captures reference
         // step-indexed storage (named field constants / the capture array).
         Se::FieldAt { .. } | Se::FirstMatch { .. } => true,
+        // Task 8C: value_at(prev, e) references step-indexed storage (the inner
+        // is rendered at step-1).
+        Se::ValueAtPrev(i) => se_uses_step(i),
         Se::Lit { .. } => false,
         Se::Not(i) | Se::BitNot(i) | Se::Neg(i) => se_uses_step(i),
         Se::Cast { inner, .. } => se_uses_step(inner),
@@ -142,27 +145,6 @@ fn sf_uses_horizon(sf: &Sf) -> bool {
     }
 }
 
-/// True iff the formula contains a `next` node (the property fn must name its
-/// `alive` parameter without the underscore prefix - the D1 liveness gate
-/// references `alive[step+1]`).
-fn sf_uses_next(sf: &Sf) -> bool {
-    match sf {
-        Sf::Next(_) => true,
-        Sf::Not(i) => sf_uses_next(i),
-        Sf::And(l, r) | Sf::Or(l, r) | Sf::Implies(l, r) => sf_uses_next(l) || sf_uses_next(r),
-        Sf::BoundedEventually { inner: i, .. }
-        | Sf::BoundedAlways { inner: i, .. }
-        | Sf::Eventually { inner: i, .. } => sf_uses_next(i),
-        Sf::Until {
-            left,
-            right,
-            left_forever,
-            ..
-        } => sf_uses_next(left) || sf_uses_next(right) || sf_uses_next(left_forever),
-        _ => false,
-    }
-}
-
 /// Task 8B.6: true iff the rendered body references the `alive` array - a next
 /// node (the D1 gate) or an ANCHORED bounded_eventually (the deadline-alive
 /// disjunct; the top-level synthetic wrapper is not anchored, so it does not
@@ -218,6 +200,8 @@ fn se_uses_captures(se: &Se) -> bool {
     match se {
         Se::FirstMatch { .. } => true,
         Se::Lit { .. } | Se::State | Se::Var(_) | Se::Field { .. } | Se::FieldAt { .. } => false,
+        // Task 8C: value_at(prev, e) delegates to its inner for capture uses.
+        Se::ValueAtPrev(i) => se_uses_captures(i),
         Se::Not(i) | Se::BitNot(i) | Se::Neg(i) => se_uses_captures(i),
         Se::Cast { inner, .. } => se_uses_captures(inner),
         Se::Bin(_, l, r) => se_uses_captures(l) || se_uses_captures(r),
@@ -448,6 +432,33 @@ fn render_se_rust(
                 ))
             } else {
                 r.push(format!("let e{}: BV = {leaf}.clone();", r.n))
+            }
+        }
+        // Task 8C: value_at(prev, e) - render the inner against step-1 (a plain
+        // shifted index into the unrolling). At absolute sample 0 there is no
+        // previous sample: select a neutral value of the inner's type (the
+        // enclosing construct makes the check/disjunct false or dropped -
+        // universal anchors drop 0, BE disjuncts at 0 are omitted). The inner's
+        // intermediate bindings are computed unconditionally; the final binding
+        // selects neutral vs inner via a host-level conditional on the step.
+        Se::ValueAtPrev(inner) => {
+            let prev_step = format!("({}) - 1", step);
+            let inner_name =
+                render_se_rust(inner, spec, expected, class, bool_as_bv, &prev_step, r);
+            let t = se_type(inner, spec);
+            if t == SeType::Bool && !bool_as_bv {
+                let zero = r.push(format!("let e{}: Bool = Bool::from_bool(false);", r.n));
+                r.push(format!(
+                    "let e{}: Bool = if {step} == 0 {{ {zero} }} else {{ {inner_name} }};",
+                    r.n
+                ))
+            } else {
+                let w = expected.unwrap_or(t.width());
+                let zero = r.push(format!("let e{}: BV = BV::from_u64(0u64, {w});", r.n));
+                r.push(format!(
+                    "let e{}: BV = if {step} == 0 {{ {zero} }} else {{ {inner_name} }};",
+                    r.n
+                ))
             }
         }
         Se::Not(inner) => {
@@ -1242,6 +1253,14 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
             .iter()
             .map(|p| p.next_depth)
             .collect::<Vec<_>>()
+    ));
+    // Task 8C: a prev-bearing universal check is vacuous at sample 0 (no
+    // previous sample) - the anchor loop starts at 1 when this is true (sound,
+    // like next_depth clipping). Mirrors the in-process ref engine's
+    // `lo = if has_prev { 1 } else { 0 }`.
+    s.push_str(&format!(
+        "/// Task 8C: value_at(prev) universal checks are vacuous at sample 0 -\n/// the anchor loop starts at 1 when this is true (sound, like next_depth clipping).\nconst PROP_HAS_PREV: &[bool] = &{:?};\n",
+        spec.properties.iter().map(|p| p.has_prev).collect::<Vec<_>>()
     ));
     s.push_str(&format!(
         "/// FULL class (checked only with --full-properties).\nconst PROP_FULL: &[bool] = &{:?};\n",
@@ -2141,6 +2160,12 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
             "/// next_depth anchor clip: the last N anchors have no shifted horizon and are dropped (same clipping as properties).\nconst ASSUME_NEXT_DEPTH: &[usize] = &{:?};\n",
             spec.assumptions.iter().map(|a| a.next_depth).collect::<Vec<_>>()
         ));
+        // Task 8C: a prev-bearing assumption body is vacuous at sample 0 - the
+        // per-sample assertion starts at 1 (sound, like next_depth clipping).
+        s.push_str(&format!(
+            "/// Task 8C: value_at(prev) assumption checks are vacuous at sample 0 - the per-sample assertion starts at 1 when this is true.\nconst ASSUME_HAS_PREV: &[bool] = &{:?};\n",
+            spec.assumptions.iter().map(|a| a.has_prev).collect::<Vec<_>>()
+        ));
         s.push_str(&format!(
             "/// Sample-0 violation status (task 3M): true when this assumption's monitor already fails at the initial configuration - a SELECTED assumption with this flag set rejects the run before solving, byte-identically to exact mode.\nconst ASSUME_SAMPLE0_VIOLATED: &[bool] = &{:?};\n",
             spec.assumption_sample0_violated.clone()
@@ -2528,6 +2553,28 @@ fn render_se_c(
                 ))
             } else {
                 r.push(format!("Z3_ast e{} = {leaf};", r.n))
+            }
+        }
+        // Task 8C: value_at(prev, e) - render the inner against step-1 (a plain
+        // shifted index). At absolute sample 0 there is no previous sample:
+        // select a neutral value of the inner's type via a host-level ternary on
+        // the step (the enclosing construct makes the check/disjunct false or
+        // dropped - universal anchors drop 0, BE disjuncts at 0 are omitted).
+        Se::ValueAtPrev(inner) => {
+            let prev_step = format!("({}) - 1", step);
+            let inner_name = render_se_c(inner, spec, expected, class, bool_as_bv, &prev_step, r);
+            let t = se_type(inner, spec);
+            if t == SeType::Bool && !bool_as_bv {
+                r.push(format!(
+                    "Z3_ast e{} = ({step} == 0) ? Z3_mk_false(c) : {inner_name};",
+                    r.n
+                ))
+            } else {
+                let w = expected.unwrap_or(t.width());
+                r.push(format!(
+                    "Z3_ast e{} = ({step} == 0) ? z3_num(c, 0, {w}ull) : {inner_name};",
+                    r.n
+                ))
             }
         }
         Se::Not(inner) => {
@@ -3353,6 +3400,17 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
         spec.properties
             .iter()
             .map(|p| p.next_depth.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    // Task 8C: a prev-bearing universal check is vacuous at sample 0 (no
+    // previous sample) - the anchor loop starts at 1 when this is true (sound,
+    // like next_depth clipping). Mirrors the in-process ref engine.
+    s.push_str(&format!(
+        "/* Task 8C: value_at(prev) universal checks are vacuous at sample 0 - the anchor loop starts at 1 when this is true (sound, like next_depth clipping). */\nstatic const unsigned char PROP_HAS_PREV[] = {{{}}};\n",
+        spec.properties
+            .iter()
+            .map(|p| p.has_prev.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     ));
@@ -4447,6 +4505,16 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        // Task 8C: a prev-bearing assumption body is vacuous at sample 0 - the
+        // per-sample assertion starts at 1 (sound, like next_depth clipping).
+        s.push_str(&format!(
+            "/* Task 8C: value_at(prev) assumption checks are vacuous at sample 0 - the per-sample assertion starts at 1 when this is true. */\nstatic const unsigned char ASSUME_HAS_PREV[] = {{{}}};\n",
+            spec.assumptions
+                .iter()
+                .map(|a| a.has_prev.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
         s.push_str(&format!(
             "/* Sample-0 violation status (task 3M): true when this assumption's monitor already fails at the initial configuration - a SELECTED assumption with this flag set rejects the run before solving, byte-identically to exact mode. */\nstatic const unsigned char ASSUME_SAMPLE0_VIOLATED[] = {{{}}};\n",
             spec.assumption_sample0_violated
@@ -4739,6 +4807,7 @@ mod tests {
                     bound: None,
                     full: false,
                     next_depth: 0,
+                    has_prev: false,
                     top_loop_var: None,
                     one_shot: false,
                     formula: Sf::Se(Se::Bin(
@@ -4757,6 +4826,7 @@ mod tests {
                     bound: None,
                     full: false,
                     next_depth: 0,
+                    has_prev: false,
                     top_loop_var: None,
                     one_shot: false,
                     formula: Sf::Se(Se::Bin(

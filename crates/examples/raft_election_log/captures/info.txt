@@ -19,10 +19,9 @@ module raft_election_log
     term: bit<5> = 0
     votes: bit<3> = 0
     last_log_index: bit<5> = 0
-    append_advanced: bool = false
   transitions: 10
   properties:
     single_leader_per_term: always ((state == Leader) -> (votes >= 3)) - monitored
-    log_append_only_advances: always (output_has(AppendEntry) -> append_advanced) - monitored
+    log_append_only_advances: always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && (idx > value_at(prev, last_log_index))) - monitored
   assumptions: (none)
 

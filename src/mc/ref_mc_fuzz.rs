@@ -200,6 +200,8 @@ fn step_fsm(
         outputs: eff.outputs.clone(),
         to_state: eff.next_state,
         vars: eff.next_vars.clone(),
+        prev_state: None, // fuzz mode does not thread the previous valuation
+        prev_vars: None,
     };
     // Record the step BEFORE the monitor checks (the generated runtime pushes
     // the trace step first, so a violating step is still in the trace).
@@ -312,6 +314,8 @@ pub(crate) fn run(module: &Module, cfg: &FuzzConfig) -> Result<FuzzReport, Strin
             outputs: Vec::new(),
             to_state: q0,
             vars: init_vars.clone(),
+            prev_state: None,
+            prev_vars: None,
         };
         for (ai, (label, spec)) in assume_specs.iter().enumerate() {
             if mon_step(&mut assume_mons[ai], spec, 0, &sample0, module)? {

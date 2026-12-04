@@ -802,6 +802,22 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
+        // Task 8C: the corpus prev-demo - the counter advances by exactly one
+        // from its pre-step value on every increment, stated natively with
+        // value_at(prev, ...). Holds on every trace (the wrap 255 -> 0 is +1 mod
+        // 256), so it passes complete.
+        "59_value_at_prev.rfs" => Pinned {
+            exit_code: 0,
+            status: "pass-complete",
+            states: 256,
+            transitions: 256,
+            max_depth: 255,
+            reason: None,
+            label: None,
+            step: None,
+            trigger_step: None,
+            violation_step: None,
+        },
         other => panic!(
             "no pinned exact-mode expectation for {other} - add one (re-pin from actual output)"
         ),
@@ -864,8 +880,9 @@ fn mc_exact_results_match_re_pinned_values() {
     // Phase 18 task 6A explicit-cast-assignment spec: pass-complete; examples 56/57
     // are the Phase 18 task 8B cross-sample-binding specs: fail (pinned CEs);
     // example 58 is the Phase 18 task 8B.6 flagship correlation spec:
-    // pass-complete.
-    assert_eq!((n_pass, n_fail), (23, 7), "pass/fail split drifted");
+    // pass-complete; example 59 is the Phase 18 task 8C value_at(prev) corpus
+    // demo: pass-complete.
+    assert_eq!((n_pass, n_fail), (24, 7), "pass/fail split drifted");
 }
 
 // ---------------------------------------------------------------------------

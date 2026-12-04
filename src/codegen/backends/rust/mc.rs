@@ -687,7 +687,9 @@ enum StepOutcome {
 fn step_successor(node: &Node, depth: usize, input: Input, eff: &McEffect, active_assumes: &[String]) -> StepOutcome {
     let mut prop = node.prop.clone();
     let mut assume = node.assume.clone();
-    let sample = Sample { input: Some(input), outputs: eff.outputs.clone(), from_state: node.state.clone(), to_state: eff.next_state.clone(), vars: eff.next_vars.clone() };
+    // Task 8C: prev = the parent configuration (pre-step state/vars).
+    // Task 8C: prev = the parent configuration (pre-step state/vars).
+    let sample = Sample { input: Some(input), outputs: eff.outputs.clone(), from_state: node.state.clone(), to_state: eff.next_state.clone(), vars: eff.next_vars.clone(), prev_state: node.state.clone(), prev_vars: node.vars.clone() };
     let idx = depth + 1;
     if assume.step(&sample, idx, active_assumes).is_some() { return StepOutcome::Pruned; }
     if let Some(pv) = prop.step(&sample, idx) { return StepOutcome::Violation(pv.label, pv.step, pv.trigger_step); }
@@ -712,7 +714,8 @@ fn replay(path: &[(usize, usize, usize)], nondet: bool, active_assumes: &[String
         let input = inputs[*iidx];
         let effects = mc_step_all(fsm.state.clone(), &fsm.vars, input);
         let eff = if *tid == usize::MAX || !nondet { &effects[0] } else { effects.iter().find(|e| e.transition_id == *tid).unwrap() };
-        let sample = Sample { input: Some(input), outputs: eff.outputs.clone(), from_state: fsm.state.clone(), to_state: eff.next_state.clone(), vars: eff.next_vars.clone() };
+        // Task 8C: prev = the pre-step state/vars (fsm.state/fsm.vars before this step).
+        let sample = Sample { input: Some(input), outputs: eff.outputs.clone(), from_state: fsm.state.clone(), to_state: eff.next_state.clone(), vars: eff.next_vars.clone(), prev_state: fsm.state.clone(), prev_vars: fsm.vars.clone() };
         fsm.trace.steps.push(TraceStep { input, outputs: eff.outputs.clone(), from_state: sample.from_state.clone(), to_state: sample.to_state.clone(), vars: sample.vars.clone() });
         let idx = fsm.trace.steps.len();
         let _ = fsm.assume_monitors.step(&sample, idx, &fsm.active_assumes);
@@ -793,12 +796,15 @@ fn liv_bits_at(graph: &LivGraph, cache: &mut Vec<Vec<Option<u32>>>, c: usize, po
     } else {
         effects.iter().find(|e| e.transition_id == tid).unwrap()
     };
+    // Task 8C: prev = the parent configuration (pre-step state/vars).
     let sample = Sample {
         input: Some(graph.inputs[iidx]),
         outputs: eff.outputs.clone(),
         from_state: node.state.clone(),
         to_state: eff.next_state.clone(),
         vars: eff.next_vars.clone(),
+        prev_state: node.state.clone(),
+        prev_vars: node.vars.clone(),
     };
     let mut bits = 0u32;
     for (k, leaf) in prop.leaves.iter().enumerate() {
@@ -854,7 +860,8 @@ fn liv_analyze(graph: &LivGraph, prop: &LivProperty) -> Option<LivWitness> {
 
     // Position-0 label (initial configuration sample, as in Fsm::new).
     let n0 = &graph.nodes[0];
-    let init_sample = Sample { input: None, outputs: Vec::new(), from_state: n0.state.clone(), to_state: n0.state.clone(), vars: n0.vars.clone() };
+    // Task 8C: sample 0 - prev saturates to the initial config.
+    let init_sample = Sample { input: None, outputs: Vec::new(), from_state: n0.state.clone(), to_state: n0.state.clone(), vars: n0.vars.clone(), prev_state: n0.state.clone(), prev_vars: n0.vars.clone() };
     let mut init_bits = 0u32;
     for (k, leaf) in prop.leaves.iter().enumerate() {
         if (leaf.eval_a)(&init_sample) { init_bits |= 1 << (2 * k); }
@@ -1060,7 +1067,8 @@ fn liv_note(graph: &LivGraph, prop: &LivProperty, w: &LivWitness) -> String {
     let sample_at = |pos: usize| -> Sample {
         if pos == 0 {
             let n0 = &graph.nodes[0];
-            Sample { input: None, outputs: Vec::new(), from_state: n0.state.clone(), to_state: n0.state.clone(), vars: n0.vars.clone() }
+            // Task 8C: sample 0 - prev saturates to the initial config.
+            Sample { input: None, outputs: Vec::new(), from_state: n0.state.clone(), to_state: n0.state.clone(), vars: n0.vars.clone(), prev_state: n0.state.clone(), prev_vars: n0.vars.clone() }
         } else {
             let (c, iidx, tid) = w.lasso[pos - 1];
             let node = &graph.nodes[c];
@@ -1070,7 +1078,8 @@ fn liv_note(graph: &LivGraph, prop: &LivProperty, w: &LivWitness) -> String {
             } else {
                 effects.iter().find(|e| e.transition_id == tid).unwrap()
             };
-            Sample { input: Some(graph.inputs[iidx]), outputs: eff.outputs.clone(), from_state: node.state.clone(), to_state: eff.next_state.clone(), vars: eff.next_vars.clone() }
+            // Task 8C: prev = the parent configuration (pre-step state/vars).
+            Sample { input: Some(graph.inputs[iidx]), outputs: eff.outputs.clone(), from_state: node.state.clone(), to_state: eff.next_state.clone(), vars: eff.next_vars.clone(), prev_state: node.state.clone(), prev_vars: node.vars.clone() }
         }
     };
     let mut parts: Vec<String> = Vec::new();
@@ -2000,7 +2009,7 @@ fn smt_engine_replacements(spec: &crate::mc::smt_plan::SmtSpec) -> Vec<(&'static
             "{ASSUME_CONSTRAINTS}",
             if has_assumptions {
                 Some(
-                    "        // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n        // Each SELECTED assumption's formula is asserted at every sample it\n        // covers (always[N] clips), alive-gated: a dead sample does not exist\n        // in exact mode (the path terminated), so the obligation is weak there.\n        let assume_fns = assume_fns();\n        let mut active_assumes: Vec<usize> = Vec::new();\n        let mut aomitted = 0usize;\n        for a in 0..ASSUME_NAMES.len() {\n            if !selected_assumes.iter().any(|x| x == ASSUME_NAMES[a]) { continue; }\n            if ASSUME_FULL[a] && !full_assumptions {\n                eprintln!(\"warning: smt-bounded mode omits assumption '{}' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\", ASSUME_NAMES[a]);\n                aomitted += 1;\n                continue;\n            }\n            active_assumes.push(a);\n        }\n        for &a in &active_assumes {\n            // always[N] clips at N; next_depth drops the trailing anchors whose\n            // shifted horizon does not exist (same clipping as properties).\n            let hi = k\n                .min(if ASSUME_BOUNDS[a] == 0 { k } else { ASSUME_BOUNDS[a] })\n                .min(k.saturating_sub(ASSUME_NEXT_DEPTH[a]));\n            if hi == 0 {\n                continue; // no evaluable anchor within the bound\n            }\n            for i in 0..hi {\n                base.push(b_or(&alive[i].not(), &assume_fns[a](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps)));\n            }\n        }\n\n",
+                    "        // ---- Assumptions (task 3C, D3): per-sample base constraints ----\n        // Each SELECTED assumption's formula is asserted at every sample it\n        // covers (always[N] clips), alive-gated: a dead sample does not exist\n        // in exact mode (the path terminated), so the obligation is weak there.\n        let assume_fns = assume_fns();\n        let mut active_assumes: Vec<usize> = Vec::new();\n        let mut aomitted = 0usize;\n        for a in 0..ASSUME_NAMES.len() {\n            if !selected_assumes.iter().any(|x| x == ASSUME_NAMES[a]) { continue; }\n            if ASSUME_FULL[a] && !full_assumptions {\n                eprintln!(\"warning: smt-bounded mode omits assumption '{}' by default - it uses eventually/bounded_eventually/until or nested temporal operators, which greatly affect solver time/memory at large bounds (O(k*N) formula growth). Pass --full-assumptions to include it.\", ASSUME_NAMES[a]);\n                aomitted += 1;\n                continue;\n            }\n            active_assumes.push(a);\n        }\n        for &a in &active_assumes {\n            // always[N] clips at N; next_depth drops the trailing anchors whose\n            // shifted horizon does not exist (same clipping as properties).\n            let hi = k\n                .min(if ASSUME_BOUNDS[a] == 0 { k } else { ASSUME_BOUNDS[a] })\n                .min(k.saturating_sub(ASSUME_NEXT_DEPTH[a]));\n            // Task 8C: a prev-bearing assumption body is vacuous at sample 0 - the per-sample assertion starts at 1 (sound, like next_depth clipping).\n            let lo = if ASSUME_HAS_PREV[a] { 1 } else { 0 };\n            if hi <= lo {\n                continue; // no evaluable anchor within the bound\n            }\n            for i in lo..hi {\n                base.push(b_or(&alive[i].not(), &assume_fns[a](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps)));\n            }\n        }\n\n",
                 )
             } else {
                 None
@@ -2286,9 +2295,13 @@ fn run_smt() -> i32 {
                     // consequent is ONE-SHOT (exact mode anchors the trigger at
                     // sample 0 only - SEMANTICS 5.5).
                     let hi = if PROP_ONESHOT[p] { hi.min(1) } else { hi };
-                    if hi == 0 { continue; }
+                    // Task 8C: a prev-bearing universal check is vacuous at
+                    // sample 0 (no previous sample) - drop anchor 0 (sound, like
+                    // next_depth clipping). Mirrors the in-process ref engine.
+                    let lo = if PROP_HAS_PREV[p] { 1 } else { 0 };
+                    if hi <= lo { continue; }
                     let mut viol: Option<Bool> = None;
-                    for i in 0..hi {
+                    for i in lo..hi {
                         let phi = props[p](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps);
                         let bad = b_and(&alive[i], &phi.not());
                         viol = Some(match viol { Some(v) => b_or(&v, &bad), None => bad });
@@ -2299,8 +2312,8 @@ fn run_smt() -> i32 {
                     match solver.check() {
                         SatResult::Sat => {
                             let m = solver.get_model().expect("model");
-                            let mut vstep = 0usize;
-                            for i in 0..hi {
+                            let mut vstep = lo;
+                            for i in lo..hi {
                                 if smt_read_bool(&m, &alive[i])
                                     && !smt_read_bool(&m, &props[p](i, k, &alive, &ii_steps, &oh_steps, &cap_steps, &fires_steps, &oe_steps)) {
                                     vstep = i;

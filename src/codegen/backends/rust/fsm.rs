@@ -495,7 +495,7 @@ pub struct Trace {{ pub initial_state: State, pub initial_vars: Vars, pub steps:
 /// are post-step; sample 0 is the initial configuration (no input/outputs,
 /// so `input_is`/`output_has` are false there).
 #[derive(Debug, Clone)]
-pub struct Sample {{ pub input: Option<Input>, pub outputs: Vec<Output>, pub from_state: State, pub to_state: State, pub vars: Vars }}
+pub struct Sample {{ pub input: Option<Input>, pub outputs: Vec<Output>, pub from_state: State, pub to_state: State, pub vars: Vars, pub prev_state: State, pub prev_vars: Vars }}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssumptionPolicy {{ Continue, Stop, Panic }}
 pub trait AssumptionHandler {{ fn on_violation(&mut self, label: &str) -> AssumptionPolicy; }}
@@ -684,7 +684,11 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
             }
         };
         match node {
-            MonNode::RangeCheck { expr, range } => {
+            MonNode::RangeCheck {
+                expr,
+                range,
+                has_prev,
+            } => {
                 let sig = sigs.len();
                 sigs.push(self.gen_signal_capped(expr, caps)?);
                 fields.push(format!("n{id}_failed: bool"));
@@ -693,7 +697,12 @@ pub enum StepError {{ UnexpectedEvent, AssumptionViolation {{ label: String }}{p
                 inits.push(format!("n{id}_failed: false"));
                 inits.push(format!("n{id}_trigger_step: -1"));
                 inits.push(format!("n{id}_now: false"));
-                let cond = Self::range_cond(range);
+                let mut cond = Self::range_cond(range);
+                // Task 8C: a prev-bearing universal check is vacuous at sample 0
+                // (no previous sample) - exclude it from the check range.
+                if *has_prev {
+                    cond = format!("({cond}) && idx as u64 >= 1");
+                }
                 // Per-sample check: `now` is recomputed every sample (the
                 // child may recover); `failed` is sticky for reporting.
                 push_block(
@@ -1292,7 +1301,10 @@ impl Fsm {{
         // Sample 0 (the initial configuration): step the monitors so countdowns
         // and one-shot obligations start correctly. An assumption violated at
         // sample 0 panics, as with the previous post-hoc check.
-        let sample = Sample {{ input: None, outputs: Vec::new(), from_state: fsm.state, to_state: fsm.state, vars: fsm.vars.clone() }};
+        // Task 8C: at sample 0 there is no previous sample - prev saturates to
+        // the initial config (prev-bearing universal checks skip sample 0 via
+        // their idx>=1 guard, so this value is never read there).
+        let sample = Sample {{ input: None, outputs: Vec::new(), from_state: fsm.state, to_state: fsm.state, vars: fsm.vars.clone(), prev_state: fsm.state, prev_vars: fsm.vars.clone() }};
         if let Some(label) = fsm.assume_monitors.step(&sample, 0, &fsm.active_assumes) {{
             panic!("RFS assumption violated: {{}}", label);
         }}
@@ -1343,7 +1355,10 @@ impl Fsm {{
             self.code,
             r#"    fn commit_step<H: AssumptionHandler>(&mut self, input: Input, outputs: Vec<Output>, next_state: State, new_vars: Vars, handler: &mut H) -> Result<Vec<Output>, StepError> {{
         let step = TraceStep {{ input, outputs: outputs.clone(), from_state: self.state, to_state: next_state, vars: new_vars }};
-        let sample = Sample {{ input: Some(step.input.clone()), outputs: step.outputs.clone(), from_state: step.from_state, to_state: step.to_state, vars: step.vars.clone() }};
+        // Task 8C: the previous sample's valuation is the CURRENT (pre-step)
+        // state/vars - what value_at(prev, ...) reads.
+        // Task 8C: prev = the pre-step state/vars (self before this step).
+        let sample = Sample {{ input: Some(step.input.clone()), outputs: step.outputs.clone(), from_state: step.from_state, to_state: step.to_state, vars: step.vars.clone(), prev_state: self.state, prev_vars: self.vars.clone() }};
         self.trace.steps.push(step);
         let idx = self.trace.steps.len();
         if let Some(label) = self.assume_monitors.step(&sample, idx, &self.active_assumes) {{
@@ -1736,6 +1751,17 @@ fn signal_expr_ctx(module: &Module) -> ExprCtx {
         ctx.names
             .insert(v.name.clone(), format!("s.vars.{}", rust_ident(&v.name)));
     }
+    // Task 8C: the previous-sample accessors for value_at(prev, ...) - the
+    // generated Sample carries prev_vars / prev_state (None at sample 0).
+    let mut prev_names = HashMap::new();
+    prev_names.insert("state".into(), "s.prev_state".into());
+    for v in &module.vars {
+        prev_names.insert(
+            v.name.clone(),
+            format!("s.prev_vars.{}", rust_ident(&v.name)),
+        );
+    }
+    ctx.prev_names = Some(prev_names);
     ctx
 }
 
@@ -2478,6 +2504,11 @@ struct ExprCtx {
     names: HashMap<String, String>,
     state_variants: HashSet<String>,
     expected: Option<ExprType>,
+    /// Task 8C: when rendering inside `value_at(prev, ...)`, variable paths and
+    /// `state` resolve against the PREVIOUS sample's valuation carried by the
+    /// generated Sample (`s.prev_vars.{name}` / `s.prev_state`) instead of the
+    /// current one. `None` outside a prev-designated expression.
+    prev_names: Option<HashMap<String, String>>,
 }
 impl Clone for ExprCtx {
     fn clone(&self) -> Self {
@@ -2485,6 +2516,7 @@ impl Clone for ExprCtx {
             names: self.names.clone(),
             state_variants: self.state_variants.clone(),
             expected: self.expected.clone(),
+            prev_names: self.prev_names.clone(),
         }
     }
 }
@@ -2500,6 +2532,7 @@ impl ExprCtx {
             names: HashMap::new(),
             state_variants,
             expected: None,
+            prev_names: None,
         }
     }
 }
@@ -2551,6 +2584,24 @@ fn gen_expr(e: &Expr, env: &Env, ctx: &ExprCtx) -> Result<String, String> {
                 bit_rust_type(*width)
             ))
         }
+        // Task 8C: sample-designated evaluation. `now` is the bare expression;
+        // `prev` renders the inner against the previous sample's valuation
+        // (the generated Sample carries prev_vars / prev_state). `trigger` /
+        // `trigger_prev` are task 8D.
+        Expr::ValueAt { time, inner } => match time {
+            ValueAtTime::Now => gen_expr(inner, env, ctx),
+            ValueAtTime::Prev => {
+                let mut pctx = ctx.clone();
+                pctx.names = ctx
+                    .prev_names
+                    .clone()
+                    .ok_or("value_at(prev) rendered without prev accessors")?;
+                gen_expr(inner, env, &pctx)
+            }
+            ValueAtTime::Trigger | ValueAtTime::TriggerPrev => Err(
+                "value_at(trigger, ...) / value_at(trigger_prev, ...) are not yet implemented (task 8D)".into(),
+            ),
+        },
         Expr::Int { value } => Ok(value.to_string()),
         Expr::Bool { value } => Ok(value.to_string()),
         Expr::Path { path } => {

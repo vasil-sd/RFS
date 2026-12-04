@@ -156,6 +156,13 @@ pub(crate) fn render_signal_expr_c(
                 .map(|e| e.variants.iter().cloned().collect())
                 .unwrap_or_default();
             ctx.names.insert("state".into(), "s->to_state".into());
+            // Task 8C: previous-sample accessors for value_at(prev, ...).
+            let mut prev_names = std::collections::HashMap::new();
+            prev_names.insert("state".into(), "s->prev_state".into());
+            for v in &module.vars {
+                prev_names.insert(v.name.clone(), format!("s->prev_vars.{}", c_ident(&v.name)));
+            }
+            ctx.prev_names = Some(prev_names);
             // Task 8B: carried captures resolve to the monitor's capture fields.
             for (n, e, t) in caps {
                 ctx.names.insert(n.clone(), e.clone());
@@ -478,6 +485,15 @@ pub(crate) fn render_fused_check_c(
         .map(|e| e.variants.iter().cloned().collect())
         .unwrap_or_default();
     ctx.names.insert("state".into(), "s->to_state".into());
+    // Task 8C: previous-sample accessors for value_at(prev, ...) - the fused
+    // path must carry them too (the plain VarExpr arm already does; without
+    // this a bind-bearing signal containing value_at(prev) fails codegen).
+    let mut prev_names = std::collections::HashMap::new();
+    prev_names.insert("state".into(), "s->prev_state".into());
+    for v in &module.vars {
+        prev_names.insert(v.name.clone(), format!("s->prev_vars.{}", c_ident(&v.name)));
+    }
+    ctx.prev_names = Some(prev_names);
     for (name, local) in locals_order.iter().zip(local_names.iter()) {
         ctx.names.insert(name.clone(), local.clone());
     }
@@ -1533,6 +1549,9 @@ impl<'a> Gen<'a> {
 struct Ctx {
     names: std::collections::HashMap<String, String>,
     state_variants: std::collections::HashSet<String>,
+    /// Task 8C: previous-sample accessors for value_at(prev, ...) - the
+    /// generated Sample carries prev_vars / prev_state (NULL at sample 0).
+    prev_names: Option<std::collections::HashMap<String, String>>,
 }
 
 /// True iff `ident` occurs in `s` as a whole C identifier (word boundaries).
@@ -1650,6 +1669,27 @@ fn gen_expr_c(e: &Expr, env: &Env, ctx: &Ctx, module: &Module) -> Result<String,
                 mask_c_expr(*w)
             ))
         }
+        // Task 8C: sample-designated evaluation. `now` is the bare expression;
+        // `prev` renders the inner against the previous sample's valuation
+        // (the generated Sample carries prev_vars / prev_state). `trigger` /
+        // `trigger_prev` are task 8D.
+        Expr::ValueAt { time, inner } => match time {
+            ValueAtTime::Now => gen_expr_c(inner, env, ctx, module),
+            ValueAtTime::Prev => {
+                let pctx = Ctx {
+                    names: ctx
+                        .prev_names
+                        .clone()
+                        .ok_or("value_at(prev) rendered without prev accessors")?,
+                    state_variants: ctx.state_variants.clone(),
+                    prev_names: None, // no nesting (validator rejects it)
+                };
+                gen_expr_c(inner, env, &pctx, module)
+            }
+            ValueAtTime::Trigger | ValueAtTime::TriggerPrev => Err(
+                "value_at(trigger, ...) / value_at(trigger_prev, ...) are not yet implemented (task 8D)".into(),
+            ),
+        },
         Expr::Int { value } => Ok(int_c_literal(*value, width)),
         Expr::Bool { value } => Ok(if *value {
             "true".into()
@@ -1850,7 +1890,10 @@ impl<'a> Gen<'a> {
         // `input_is` is false there). Pure type -> header.
         self.emit(
             Piece::Header,
-            "typedef struct { const input_t* input; const output_t* outputs; int n_outputs; state_t from_state; state_t to_state; vars_t vars; } rfs_sample_t;\n",
+            // Task 8C: prev_state/prev_vars carry the previous sample's
+            // valuation (saturating to the initial config at sample 0 -
+            // prev-bearing universal checks skip sample 0 via their idx>=1 guard).
+            "typedef struct { const input_t* input; const output_t* outputs; int n_outputs; state_t from_state; state_t to_state; vars_t vars; state_t prev_state; vars_t prev_vars; } rfs_sample_t;\n",
         );
         // Per-label assumption monitors (declaration order). Each renderer
         // returns (code, types, fns); the three buffers get their parts.
@@ -2219,7 +2262,11 @@ impl<'a> Gen<'a> {
             }
         };
         match node {
-            MonNode::RangeCheck { expr, range } => {
+            MonNode::RangeCheck {
+                expr,
+                range,
+                has_prev,
+            } => {
                 let sig_expr = self.gen_signal_capped_c(
                     expr,
                     m,
@@ -2238,7 +2285,12 @@ impl<'a> Gen<'a> {
                 inits.push(format!(
                     "m->n{id}_failed = false; m->n{id}_trigger_step = -1; m->n{id}_now = false;"
                 ));
-                let cond = Self::range_cond_c(range);
+                let mut cond = Self::range_cond_c(range);
+                // Task 8C: a prev-bearing universal check is vacuous at sample 0
+                // (no previous sample) - exclude it from the check range.
+                if *has_prev {
+                    cond = format!("({cond}) && ((long long)(idx) >= 1)");
+                }
                 // Per-sample check: `now` is recomputed every sample (the
                 // child may recover); `failed` is sticky for reporting.
                 push_block(
@@ -2739,7 +2791,7 @@ impl<'a> Gen<'a> {
         );
         let _ = writeln!(
             body,
-            "void fsm_new(fsm_t* f) {{\n    f->state = STATE_{};\n    f->vars = {};\n    f->trace.initial_state = f->state; f->trace.initial_vars = f->vars; f->trace.steps = 0; f->trace.len = 0; f->trace.cap = 0;\n    f->n_active_assumes = N_ASSUME_LABELS;\n    f->active_assumes = (const char**)calloc((size_t)f->n_active_assumes, sizeof(char*));\n    for (int i = 0; i < f->n_active_assumes; i++) f->active_assumes[i] = ASSUME_LABELS[i];\n    assume_monitors_new(&f->assume_monitors);{prop_init}\n    // Sample 0 (the initial configuration): step the monitors so countdowns\n    // and one-shot obligations start correctly. An assumption violated at\n    // sample 0 aborts, as with the previous post-hoc check.\n    rfs_sample_t sample = {{ 0, 0, 0, f->state, f->state, f->vars }};\n    const char* al = assume_monitors_step(&f->assume_monitors, &sample, 0, f->active_assumes, f->n_active_assumes);\n    if (al) {{ fprintf(stderr, \"RFS assumption violated: %s\\n\", al); abort(); }}{prop_sample0}\n}}",
+            "void fsm_new(fsm_t* f) {{\n    f->state = STATE_{};\n    f->vars = {};\n    f->trace.initial_state = f->state; f->trace.initial_vars = f->vars; f->trace.steps = 0; f->trace.len = 0; f->trace.cap = 0;\n    f->n_active_assumes = N_ASSUME_LABELS;\n    f->active_assumes = (const char**)calloc((size_t)f->n_active_assumes, sizeof(char*));\n    for (int i = 0; i < f->n_active_assumes; i++) f->active_assumes[i] = ASSUME_LABELS[i];\n    assume_monitors_new(&f->assume_monitors);{prop_init}\n    // Sample 0 (the initial configuration): step the monitors so countdowns\n    // and one-shot obligations start correctly. An assumption violated at\n    // sample 0 aborts, as with the previous post-hoc check.\n    rfs_sample_t sample = {{ 0, 0, 0, f->state, f->state, f->vars, f->state, f->vars }}; /* Task 8C: prev saturates to initial */\n    const char* al = assume_monitors_step(&f->assume_monitors, &sample, 0, f->active_assumes, f->n_active_assumes);\n    if (al) {{ fprintf(stderr, \"RFS assumption violated: %s\\n\", al); abort(); }}{prop_sample0}\n}}",
             c_ident(&init_state).to_uppercase(),
             init_vars
         );
@@ -2771,7 +2823,7 @@ impl<'a> Gen<'a> {
         );
         let _ = writeln!(
             body,
-            "step_result_t rfs_commit(fsm_t* f, const input_t* in, const output_t* outs, int n_out, state_t next_state, const vars_t* new_vars, rfs_assumption_handler handler, void* user) {{\n    trace_step_t s; s.input = *in; for (int i = 0; i < n_out && i < MAX_OUTPUTS; i++) s.outputs[i] = outs[i]; s.n_outputs = n_out; s.from = f->state; s.to = next_state; s.vars = *new_vars;\n    trace_push(&f->trace, &s);\n    int idx = f->trace.len;\n    rfs_sample_t sample = {{ in, outs, n_out, s.from, s.to, s.vars }};\n    const char* al = assume_monitors_step(&f->assume_monitors, &sample, idx, f->active_assumes, f->n_active_assumes);\n    if (al) {{\n        rfs_policy_t pol = handler(user, al);\n        if (pol == RFS_STOP) {{ step_result_t r = rfs_make_result(RFS_ASSUMPTION_VIOLATION); strncpy(r.assume_label, al, sizeof(r.assume_label) - 1); r.assume_label[sizeof(r.assume_label) - 1] = 0; return r; }}\n        if (pol == RFS_PANIC) {{ fprintf(stderr, \"RFS assumption violated: %s\\n\", al); abort(); }}\n    }}{prop_check}\n    f->state = next_state; f->vars = *new_vars;\n    step_result_t r = rfs_make_result(RFS_OK); for (int i = 0; i < n_out && i < MAX_OUTPUTS; i++) r.outputs[i] = outs[i]; r.n_outputs = n_out; return r;\n}}"
+            "step_result_t rfs_commit(fsm_t* f, const input_t* in, const output_t* outs, int n_out, state_t next_state, const vars_t* new_vars, rfs_assumption_handler handler, void* user) {{\n    trace_step_t s; s.input = *in; for (int i = 0; i < n_out && i < MAX_OUTPUTS; i++) s.outputs[i] = outs[i]; s.n_outputs = n_out; s.from = f->state; s.to = next_state; s.vars = *new_vars;\n    trace_push(&f->trace, &s);\n    int idx = f->trace.len;\n    rfs_sample_t sample = {{ in, outs, n_out, s.from, s.to, s.vars, s.from, f->vars }}; /* Task 8C: prev = pre-step (f->vars is still the old valuation here - it is updated to *new_vars below) */\n    const char* al = assume_monitors_step(&f->assume_monitors, &sample, idx, f->active_assumes, f->n_active_assumes);\n    if (al) {{\n        rfs_policy_t pol = handler(user, al);\n        if (pol == RFS_STOP) {{ step_result_t r = rfs_make_result(RFS_ASSUMPTION_VIOLATION); strncpy(r.assume_label, al, sizeof(r.assume_label) - 1); r.assume_label[sizeof(r.assume_label) - 1] = 0; return r; }}\n        if (pol == RFS_PANIC) {{ fprintf(stderr, \"RFS assumption violated: %s\\n\", al); abort(); }}\n    }}{prop_check}\n    f->state = next_state; f->vars = *new_vars;\n    step_result_t r = rfs_make_result(RFS_OK); for (int i = 0; i < n_out && i < MAX_OUTPUTS; i++) r.outputs[i] = outs[i]; r.n_outputs = n_out; return r;\n}}"
         );
 
         // step(): grouped by state, priority-ordered within a state (Phase 2).

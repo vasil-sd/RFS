@@ -177,6 +177,15 @@ pub fn validate_module(module: &Module) -> Vec<ValidationError> {
     }
 
     for v in &module.vars {
+        // Task 8C: value_at is a formula-language operator - rejected in
+        // variable initializers (there is no "previous sample" at init).
+        if expr_uses_value_at(&v.init) {
+            errors.push(ValidationError::new(format!(
+                "module '{}' var '{}' init: value_at is a formula-language operator and cannot be used in a variable initializer",
+                module.name, v.name
+            )));
+            continue;
+        }
         let mut warns = Vec::new();
         match type_expr(&v.init, &env0, &mut warns) {
             Err(e) => errors.push(ValidationError::new(format!(
@@ -230,7 +239,13 @@ pub fn validate_module(module: &Module) -> Vec<ValidationError> {
         }
 
         if let Some(guard) = &t.guard {
-            if let Err(e) = type_expr(guard, &env, &mut Vec::new()) {
+            // Task 8C: value_at is a formula-language operator - rejected in
+            // transition guards (a guard reads the current configuration only).
+            if expr_uses_value_at(guard) {
+                errors.push(ValidationError::new(format!(
+                    "{label}: guard: value_at is a formula-language operator and cannot be used in a transition guard"
+                )));
+            } else if let Err(e) = type_expr(guard, &env, &mut Vec::new()) {
                 errors.push(ValidationError::new(format!("{label}: guard: {e}")));
             } else if let Err(e) =
                 type_expr(guard, &env, &mut Vec::new()).and_then(|ty| ty.must_bool("guard"))
@@ -251,6 +266,14 @@ pub fn validate_module(module: &Module) -> Vec<ValidationError> {
                     )));
                     continue;
                 }
+            }
+            // Task 8C: value_at is a formula-language operator - rejected in
+            // transition assignments (an assignment writes the current step).
+            if expr_uses_value_at(&a.value) {
+                errors.push(ValidationError::new(format!(
+                    "{label}: set '{}': value_at is a formula-language operator and cannot be used in a transition assignment",
+                    a.var
+                )));
             }
             match type_expr(&a.value, &env, &mut Vec::new()) {
                 Err(e) => {
@@ -658,6 +681,14 @@ fn validate_output_expr(o: &OutputExpr, module: &Module, env: &Env) -> Result<()
     }
     if let ConstructorVariant::Struct { fields, .. } = decl {
         for (arg, f) in o.args.iter().zip(fields.iter()) {
+            // Task 8C: value_at is a formula-language operator - rejected in
+            // emit arguments (an emit produces the current step's output).
+            if expr_uses_value_at(arg) {
+                return Err(format!(
+                    "arg for '{}': value_at is a formula-language operator and cannot be used in an emit argument",
+                    f.name
+                ));
+            }
             let ty = type_expr(arg, env, &mut Vec::new())
                 .map_err(|e| format!("arg for '{}': {}", f.name, e))?;
             let expected = type_to_expr_type(&f.ty);
@@ -687,6 +718,18 @@ pub fn type_expr(e: &Expr, env: &Env, warns: &mut Vec<String>) -> Result<ExprTyp
                 ExprType::Bit(_) | ExprType::IntLit => Ok(ExprType::Bit(*width)),
                 _ => Err("cast operand must be a bitvector".into()),
             }
+        }
+        // Task 8C: sample-designated evaluation. Types as its inner expression's
+        // type (any expression type: bool, bit<N>, enum). No nested value_at -
+        // every occurrence is a single-step reference (structural check).
+        Expr::ValueAt { inner, .. } => {
+            if expr_uses_value_at(inner) {
+                return Err(
+                    "nested value_at is not allowed - each value_at is a single-step reference"
+                        .into(),
+                );
+            }
+            type_expr(inner, env, warns)
         }
         Expr::Unary { op, expr } => {
             let ty = type_expr(expr, env, warns)?;
@@ -1252,7 +1295,42 @@ pub(crate) fn collect_names(e: &Expr, out: &mut HashSet<String>) {
             collect_names(left, out);
             collect_names(right, out);
         }
+        // Task 8C: value_at's inner expression contributes its names (the
+        // designator itself references no extra identifiers).
+        Expr::ValueAt { inner, .. } => collect_names(inner, out),
         _ => {}
+    }
+}
+
+/// Task 8C: true when the expression contains a `value_at` node anywhere in its
+/// subtree. Used to enforce the formula-position restriction - `value_at` is a
+/// formula-language operator ("sample" and "trigger sample" are formula-
+/// evaluation concepts) and is rejected in transition guards, assignments,
+/// emit arguments, and variable initializers.
+pub(crate) fn expr_uses_value_at(e: &Expr) -> bool {
+    match e {
+        Expr::ValueAt { .. } => true,
+        Expr::Unary { expr, .. } => expr_uses_value_at(expr),
+        Expr::Binary { left, right, .. } => expr_uses_value_at(left) || expr_uses_value_at(right),
+        Expr::Cast { expr, .. } => expr_uses_value_at(expr),
+        _ => false,
+    }
+}
+
+/// Task 8C: true when the expression contains a `value_at(prev, ...)` node
+/// (the `now` designator is never vacuous, so it does not count). Used to flag
+/// universal checks that must drop their sample-0 anchor.
+pub(crate) fn expr_uses_value_at_prev(e: &Expr) -> bool {
+    match e {
+        Expr::ValueAt { time, inner } => {
+            matches!(time, ValueAtTime::Prev) || expr_uses_value_at_prev(inner)
+        }
+        Expr::Unary { expr, .. } => expr_uses_value_at_prev(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_uses_value_at_prev(left) || expr_uses_value_at_prev(right)
+        }
+        Expr::Cast { expr, .. } => expr_uses_value_at_prev(expr),
+        _ => false,
     }
 }
 
@@ -2633,5 +2711,94 @@ mod tests {
             ));
             assert!(validate_module(&m).is_empty(), "'{prop}' must validate");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Task 8C: value_at(time, expr) - now/prev designators.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task8c_value_at_now_prev_validate_and_type_as_inner() {
+        // value_at(prev, e) / value_at(now, e) validate in formula position and
+        // type as the inner expression's type (bool, bit<N>, enum all legal).
+        let ok = [
+            // prev of a variable compared to a payload (the C1 shape).
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O var last: bit<8> init 0 prop p : always (output_has(O) -> input_is(E(V(x))) && x > value_at(prev, last)) ; transition A on E(V(x)) where x > last { next A; set last = x; emit O; } }",
+            // now is a symmetry no-op - types as the inner.
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : always (value_at(now, c) == 0) ; transition A on E { next A; emit O; } }",
+            // prev of an arithmetic expression (compound inner).
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : always (value_at(prev, c + 1) == c) ; transition A on E { next A; set c = c + 1; emit O; } }",
+            // prev of a state comparison (enum-typed inner).
+            "module m { enum State { A, B } initial A event E output O prop p : always (value_at(prev, state == A)) ; transition A on E { next B; emit O; } transition B on E { next A; emit O; } }",
+        ];
+        for src in ok {
+            let m = module_from(src);
+            assert!(
+                validate_module(&m).is_empty(),
+                "value_at form must validate: {src} -> {:?}",
+                validate_module(&m)
+            );
+        }
+    }
+
+    #[test]
+    fn task8c_nested_value_at_is_rejected() {
+        // No nested value_at - every occurrence is a single-step reference.
+        let m = module_from(
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : always (value_at(prev, value_at(prev, c)) == 0) ; transition A on E { next A; emit O; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' property 'p': nested value_at is not allowed - each value_at is a single-step reference"),
+            "nested value_at must be rejected with the pinned diagnostic: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn task8c_trigger_designators_do_not_parse_yet() {
+        // trigger / trigger_prev are not keywords until task 8D - a syntax error.
+        for t in ["trigger", "trigger_prev"] {
+            let src = format!(
+                "module m {{ enum State {{ A }} initial A event E output O var c: bit<8> init 0 prop p : always (value_at({t}, c) == 0) ; transition A on E {{ next A; emit O; }} }}"
+            );
+            assert!(
+                parse_source(&src).is_err(),
+                "value_at({t}, ...) must not parse yet (task 8D): {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn task8c_value_at_rejected_outside_formula_position() {
+        // value_at is a formula-language operator - rejected in guards,
+        // assignments, initializers, and emit arguments.
+        let guard = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) var c: bit<8> init 0 transition A on E(V(x)) where x > value_at(prev, c) { next A; } }",
+        );
+        assert!(
+            validate_module(&guard).iter().any(|e| e.message
+                == "module 'm' transition #0: guard: value_at is a formula-language operator and cannot be used in a transition guard"),
+            "value_at in a guard must be rejected: {:?}",
+            validate_module(&guard)
+        );
+        let set = module_from(
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 0 transition A on E { next A; set c = value_at(prev, c); emit O; } }",
+        );
+        assert!(
+            validate_module(&set).iter().any(|e| e.message
+                == "module 'm' transition #0: set 'c': value_at is a formula-language operator and cannot be used in a transition assignment"),
+            "value_at in an assignment must be rejected: {:?}",
+            validate_module(&set)
+        );
+        let init = module_from(
+            "module m { enum State { A } initial A event E output O var c: bit<8> init value_at(prev, 0) transition A on E { next A; emit O; } }",
+        );
+        assert!(
+            validate_module(&init).iter().any(|e| e.message
+                == "module 'm' var 'c' init: value_at is a formula-language operator and cannot be used in a variable initializer"),
+            "value_at in an initializer must be rejected: {:?}",
+            validate_module(&init)
+        );
     }
 }

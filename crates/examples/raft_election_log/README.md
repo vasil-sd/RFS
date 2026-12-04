@@ -7,10 +7,11 @@
   declares itself leader only once it holds a quorum (3 of 5) of the votes for its
   term - which is exactly what keeps **at most one leader per term**. The log index
   is monotonic: an append-entry only advances `last_log_index`, so a committed entry
-  is never lost (pinned by the `append_advanced` witness - every emitted `AppendEntry`
-  was a genuine forward advance). RFS features: mutual exclusion over time (a counter
-  invariant on the votes held), a log-append invariant via a witness var, and guarded
-  transitions with explicit priorities for the overlapping vote-grant cases.
+  is never lost (stated natively with `value_at(prev)` - every emitted `AppendEntry`
+  was a genuine forward advance: its index strictly exceeds the PRE-step log index).
+  RFS features: mutual exclusion over time (a counter invariant on the votes held),
+  a log-append invariant stated natively with `value_at(prev, last_log_index)`, and
+  guarded transitions with explicit priorities for the overlapping vote-grant cases.
 - The automaton is drawn from the Raft paper's election and replication state
   machines (Figure 2 / Figure 5). Rationale: this is the strongest distributed-safety
   teaching example in the set - "at most one leader per term" is the canonical

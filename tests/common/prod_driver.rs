@@ -646,12 +646,21 @@ pub fn c_driver_source(module: &rfs::Module, artifact_file: &str) -> String {
     // Probe section: fresh property monitors over the committed trace.
     m.push_str("    prop_monitors_t mon; prop_monitors_new(&mon);\n");
     m.push_str("    rfs_property_violation_t pv;\n");
-    m.push_str("    rfs_sample_t s0 = { 0, 0, 0, f.trace.initial_state, f.trace.initial_state, f.trace.initial_vars };\n");
+    // Task 8D.6: thread the previous sample's post-step valuation (the Rust
+    // driver's twin does; without it C zero-fills prev_state/prev_vars and
+    // value_at(prev, …) reads 0 at every step - false M2 FAIL on example 59).
+    m.push_str(
+        "    state_t prev_st = f.trace.initial_state; vars_t prev_v = f.trace.initial_vars;\n",
+    );
+    m.push_str("    rfs_sample_t s0 = { 0, 0, 0, f.trace.initial_state, f.trace.initial_state, f.trace.initial_vars, prev_st, prev_v };\n");
     m.push_str("    if (prop_monitors_step(&mon, &s0, 0, &pv)) printf(\"M0 FAIL %s step=%d trig=%d\\n\", pv.label, pv.step, pv.trigger_step); else printf(\"M0 OK\\n\");\n");
     m.push_str("    for (int k = 0; k < f.trace.len; k++) {\n");
     m.push_str("        const trace_step_t* st = &f.trace.steps[k];\n");
-    m.push_str("        rfs_sample_t s = { &st->input, st->outputs, st->n_outputs, st->from, st->to, st->vars };\n");
+    m.push_str("        rfs_sample_t s = { &st->input, st->outputs, st->n_outputs, st->from, st->to, st->vars, prev_st, prev_v };\n");
     m.push_str("        if (prop_monitors_step(&mon, &s, k + 1, &pv)) printf(\"M%d FAIL %s step=%d trig=%d\\n\", k + 1, pv.label, pv.step, pv.trigger_step); else printf(\"M%d OK\\n\", k + 1);\n");
+    m.push_str(
+        "        prev_st = st->to; prev_v = st->vars; /* Task 8D.6: thread prev (every step) */\n",
+    );
     m.push_str("    }\n");
     m.push_str("    if (f.prop_label[0] != 0) printf(\"FIRST %s step=%d trig=%d\\n\", f.prop_label, f.prop_step, f.prop_trigger_step); else printf(\"FIRST none\\n\");\n");
     m.push_str("    fsm_free(&f);\n");
@@ -907,7 +916,9 @@ pub fn c_sample_driver_source(module: &rfs::Module, artifact_file: &str) -> Stri
     g.push_str("        if (bar) { *bar = 0; char* p = bar + 1; char* tok = strtok(p, \",\"); while (tok && nf < 64) { f[nf++] = strtoull(tok, 0, 10); tok = strtok(0, \",\"); } }\n");
     g.push_str(&format!("        {vars_init}\n"));
     g.push_str("        state_t st = mr_parse_state(line);\n");
-    g.push_str("        rfs_sample_t s = { 0, 0, 0, prev, st, v };\n");
+    // Task 8D.6: saturate prev to (prev_state, current vars) - the Rust twin of
+    // this driver does exactly that; the old six-field form zero-filled prev.
+    g.push_str("        rfs_sample_t s = { 0, 0, 0, prev, st, v, prev, v };\n");
     g.push_str("        rfs_property_violation_t pv;\n");
     g.push_str("        if (prop_monitors_step(&mon, &s, k, &pv)) {\n");
     g.push_str("            printf(\"M%d FAIL %s step=%d trig=%d\\n\", k, pv.label, pv.step, pv.trigger_step);\n");

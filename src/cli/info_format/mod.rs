@@ -172,6 +172,16 @@ pub fn spec_json_schema() -> SchemaDoc {
                 Field::req("expr", FieldType::r#ref("expr"), None),
             ],
         ),
+        // Sample-designated evaluation (task 8C): `value_at(time, expr)` - the
+        // inner is serialized under the key "expr"; time is a plain string
+        // (now/prev on master; trigger/trigger_prev land with task 8D).
+        TaggedVariant::new(
+            "value_at",
+            vec![
+                Field::req("time", FieldType::enum_str(&["now", "prev"]), None),
+                Field::req("expr", FieldType::r#ref("expr"), None),
+            ],
+        ),
     ]);
     let formula = FieldType::tagged_union(vec![
         TaggedVariant::new(

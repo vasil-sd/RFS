@@ -544,6 +544,17 @@ const PRIMARY_EXPR: RuleNode = RuleNode::Choice(&[
         RuleNode::Terminal(">"),
         RuleNode::NonTerminal("primary_expr"),
     ]),
+    // Sample-designated evaluation (task 8C): `value_at(now|prev, expr)` - a
+    // formula-language operator at primary-expression position. The parser
+    // accepts only now/prev until task 8D adds trigger/trigger_prev.
+    RuleNode::Sequence(&[
+        RuleNode::Terminal("value_at"),
+        RuleNode::Terminal("("),
+        RuleNode::Choice(&[RuleNode::Terminal("now"), RuleNode::Terminal("prev")]),
+        RuleNode::Terminal(","),
+        RuleNode::NonTerminal("expression"),
+        RuleNode::Terminal(")"),
+    ]),
     RuleNode::Sequence(&[
         RuleNode::Terminal("("),
         RuleNode::NonTerminal("expression"),

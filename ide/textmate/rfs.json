@@ -373,6 +373,14 @@
           "name": "support.function.formula.rfs"
         },
         {
+          "match": "\\b(value_at)\\b",
+          "name": "support.function.sample.rfs"
+        },
+        {
+          "match": "\\b(now|prev)\\b",
+          "name": "keyword.other.sample.rfs"
+        },
+        {
           "include": "#number"
         },
         {

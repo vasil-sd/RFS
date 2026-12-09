@@ -1421,10 +1421,17 @@ fn compile_check(
                     "implication consequent must be temporal-operator-free or bounded_eventually"
                         .to_string()
                 })?;
+                // Task 8D.6 follow-up: a prev may sit DIRECTLY in the
+                // antecedent or consequent of a simple implication
+                // (`value_at(prev, s) == s -> input_is(E)`) - both sides are
+                // temporal-operator-free, so neither has its own node. The
+                // hardcoded false here kept anchor 0 active and false-failed
+                // on the neutral read; compute it like the And/Or arms.
+                let has_prev = sig_uses_prev(&l) || sig_uses_prev(&r);
                 Ok(Mon::Check {
                     expr: Sig::Implies(Box::new(l), Box::new(r)),
                     range,
-                    has_prev: false, // temporal-free antecedent/consequent; a prev inside would be under a temporal operator (handled by its own node)
+                    has_prev,
                 })
             }
         },
@@ -3990,8 +3997,12 @@ pub fn step_trace(
                 outputs: claimed_outputs,
                 to_state: to_idx,
                 vars: claimed_vars.clone(),
-                prev_state: None,
-                prev_vars: None,
+                // Task 8D.6: prev = the pre-step configuration (state/vars are
+                // still the old values here - updated below), so value_at(prev, …)
+                // in a replayed CE reads the real previous valuation, not the
+                // neutral zero.
+                prev_state: Some(state),
+                prev_vars: Some(vars.clone()),
             });
             state = to_idx;
             vars = claimed_vars;
@@ -4007,8 +4018,12 @@ pub fn step_trace(
                 outputs: eff.outputs,
                 to_state: eff.next_state,
                 vars: eff.next_vars.clone(),
-                prev_state: None,
-                prev_vars: None,
+                // Task 8D.6: prev = the pre-step configuration (state/vars are
+                // still the old values here - updated below), so value_at(prev, …)
+                // in a replayed CE reads the real previous valuation, not the
+                // neutral zero.
+                prev_state: Some(state),
+                prev_vars: Some(vars.clone()),
             });
             state = eff.next_state;
             vars = eff.next_vars;
@@ -4532,8 +4547,11 @@ fn verify_deadlock(
             outputs: eff.outputs,
             to_state: eff.next_state,
             vars: eff.next_vars,
-            prev_state: None,
-            prev_vars: None,
+            // Task 8D.6: prev = the source configuration (si/vals are the
+            // pre-step values) - an assumption containing value_at(prev, …)
+            // must be pruned on the real previous valuation, not the neutral.
+            prev_state: Some(si),
+            prev_vars: Some(vals.clone()),
         };
         // Assumptions first, at the successor's sample index (depth + 1) -
         // exactly as run() does; a confirmed violation prunes the successor.
@@ -4769,6 +4787,43 @@ mod tests {
             to_state: format!("State::{to}"),
             vars: vec![],
         }
+    }
+
+    // Task 8D.6: replayed CE samples must carry the pre-step configuration as
+    // prev - otherwise value_at(prev, …) reads the neutral zero at every step
+    // and a genuine witness for a prev-bearing property would not confirm.
+    #[test]
+    fn step_trace_threads_prev_valuation() {
+        let m = module(
+            "module m { enum State { A } initial A event E var c: bit<8> init 7 \
+             transition A on E { next A; set c = c + 1; } }",
+        );
+        let steps = vec![JsonStep {
+            input: JsonIo {
+                variant: "E".into(),
+                fields: vec![],
+            },
+            outputs: vec![],
+            from_state: "State::A".into(),
+            to_state: "State::A".into(),
+            vars: vec![("c".into(), crate::json::json_rw::Json::Int(8))],
+        }];
+        let samples = step_trace(&m, &steps, false).expect("valid execution");
+        assert_eq!(samples.len(), 2);
+        assert!(
+            samples[0].prev_state.is_none() && samples[0].prev_vars.is_none(),
+            "sample 0 has no previous sample"
+        );
+        assert_eq!(
+            samples[1].prev_state,
+            Some(0),
+            "prev_state = the pre-step state"
+        );
+        assert_eq!(
+            samples[1].prev_vars,
+            Some(vec![Val::Bit(7)]),
+            "prev_vars = the pre-step valuation (initial c = 7)"
+        );
     }
 
     #[test]

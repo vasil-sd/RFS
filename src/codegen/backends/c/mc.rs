@@ -1388,6 +1388,12 @@ static int liv_good(int kind, int s) {
 /// Sample at witness position `pos`: 0 = initial configuration, p > 0 = the
 /// effect of lasso edge p-1.
 static void liv_sample_at(const liv_graph_t* g, const liv_witness_t* w, int pos, rfs_sample_t* out) {
+    /* Task 8D.6: zero-fill first - the callers declare an uninitialized stack
+     * struct, and a value_at(prev, …) leaf reading prev_state/prev_vars would
+     * otherwise read stack garbage (undefined behavior). At pos 0 the zero fill
+     * IS the neutral valuation (bit -> 0, bool -> false, enum -> first variant =
+     * index 0), word for word the reference evaluator's sample-0 rendering. */
+    *out = (rfs_sample_t){0};
     if (pos == 0) {
         out->input = 0;
         out->outputs = 0;
@@ -1413,6 +1419,10 @@ static void liv_sample_at(const liv_graph_t* g, const liv_witness_t* w, int pos,
     out->from_state = node->state;
     out->to_state = eff ? eff->next_state : node->state;
     out->vars = eff ? eff->next_vars : node->vars;
+    /* Task 8D.6: prev = the source configuration (the previous sample's
+     * post-step valuation) - exactly what the Rust lasso replay threads. */
+    out->prev_state = node->state;
+    out->prev_vars = node->vars;
 }
 
 /// Reconstruct the lasso: a product path from (start_q, 0) to (q, cstar)
@@ -3261,6 +3271,11 @@ static int run_smt(int argc, char **argv) {
             // bounded_eventually[N] (full class): one-shot from sample 0; a
             // window that exceeds the horizon (or is next-clipped short of it)
             // is still pending - no violation claim.
+            /* Task 8D: a one-shot BE whose body references trigger_prev is
+             * triggered at sample 0, which has no pre-trigger sample - the
+             * single instance is VACUOUSLY SATISFIED, so skip the check
+             * entirely (mirrors the in-process ref engine). */
+            if (PROP_HAS_TRIGGER_PREV[p]) continue;
             unsigned clip = (PROP_NEXT_DEPTH[p] < k) ? k - PROP_NEXT_DEPTH[p] : 0;
             if (PROP_BE_BOUND[p] > clip) continue;
             const Z3_ast *v0 = &v_vars[0];

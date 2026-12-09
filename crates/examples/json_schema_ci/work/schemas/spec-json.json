@@ -1065,6 +1065,33 @@
             "expr"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "value_at"
+              ]
+            },
+            "time": {
+              "type": "string",
+              "enum": [
+                "now",
+                "prev"
+              ]
+            },
+            "expr": {
+              "$ref": "#/definitions/expr"
+            }
+          },
+          "required": [
+            "kind",
+            "time",
+            "expr"
+          ],
+          "additionalProperties": false
         }
       ]
     },

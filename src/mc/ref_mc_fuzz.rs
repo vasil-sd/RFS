@@ -200,8 +200,13 @@ fn step_fsm(
         outputs: eff.outputs.clone(),
         to_state: eff.next_state,
         vars: eff.next_vars.clone(),
-        prev_state: None, // fuzz mode does not thread the previous valuation
-        prev_vars: None,
+        // Task 8D.6: thread the pre-step configuration (fsm.state/fsm.vars are
+        // still the old valuation here - updated at the end of this function),
+        // exactly as the generated rfs_commit does. Without it, value_at(prev, …)
+        // reads the neutral zero at every step and ref fuzz false-FAILs specs
+        // like 59_value_at_prev.rfs that the generated binaries pass.
+        prev_state: Some(fsm.state),
+        prev_vars: Some(fsm.vars.clone()),
     };
     // Record the step BEFORE the monitor checks (the generated runtime pushes
     // the trace step first, so a violating step is still in the trace).

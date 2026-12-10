@@ -197,7 +197,7 @@ pub struct Trace { pub initial_state: State, pub initial_vars: Vars, pub steps: 
 /// are post-step; sample 0 is the initial configuration (no input/outputs,
 /// so `input_is`/`output_has` are false there).
 #[derive(Debug, Clone)]
-pub struct Sample { pub input: Option<Input>, pub outputs: Vec<Output>, pub from_state: State, pub to_state: State, pub vars: Vars }
+pub struct Sample { pub input: Option<Input>, pub outputs: Vec<Output>, pub from_state: State, pub to_state: State, pub vars: Vars, pub prev_state: State, pub prev_vars: Vars }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssumptionPolicy { Continue, Stop, Panic }
 pub trait AssumptionHandler { fn on_violation(&mut self, label: &str) -> AssumptionPolicy; }
@@ -262,7 +262,10 @@ impl Fsm {
         // Sample 0 (the initial configuration): step the monitors so countdowns
         // and one-shot obligations start correctly. An assumption violated at
         // sample 0 panics, as with the previous post-hoc check.
-        let sample = Sample { input: None, outputs: Vec::new(), from_state: fsm.state, to_state: fsm.state, vars: fsm.vars.clone() };
+        // Task 8C: at sample 0 there is no previous sample - prev saturates to
+        // the initial config (prev-bearing universal checks skip sample 0 via
+        // their idx>=1 guard, so this value is never read there).
+        let sample = Sample { input: None, outputs: Vec::new(), from_state: fsm.state, to_state: fsm.state, vars: fsm.vars.clone(), prev_state: fsm.state, prev_vars: fsm.vars.clone() };
         if let Some(label) = fsm.assume_monitors.step(&sample, 0, &fsm.active_assumes) {
             panic!("RFS assumption violated: {}", label);
         }
@@ -337,7 +340,10 @@ if let Some(pv) = fsm.prop_monitors.step(&sample, 0) {
     }
     fn commit_step<H: AssumptionHandler>(&mut self, input: Input, outputs: Vec<Output>, next_state: State, new_vars: Vars, handler: &mut H) -> Result<Vec<Output>, StepError> {
         let step = TraceStep { input, outputs: outputs.clone(), from_state: self.state, to_state: next_state, vars: new_vars };
-        let sample = Sample { input: Some(step.input.clone()), outputs: step.outputs.clone(), from_state: step.from_state, to_state: step.to_state, vars: step.vars.clone() };
+        // Task 8C: the previous sample's valuation is the CURRENT (pre-step)
+        // state/vars - what value_at(prev, ...) reads.
+        // Task 8C: prev = the pre-step state/vars (self before this step).
+        let sample = Sample { input: Some(step.input.clone()), outputs: step.outputs.clone(), from_state: step.from_state, to_state: step.to_state, vars: step.vars.clone(), prev_state: self.state, prev_vars: self.vars.clone() };
         self.trace.steps.push(step);
         let idx = self.trace.steps.len();
         if let Some(label) = self.assume_monitors.step(&sample, idx, &self.active_assumes) {

@@ -239,7 +239,7 @@ typedef enum { RFS_OK, RFS_UNEXPECTED_EVENT, RFS_ASSUMPTION_VIOLATION, RFS_PROPE
 typedef struct { rfs_status_t status; output_t outputs[MAX_OUTPUTS]; int n_outputs; char assume_label[64]; char prop_label[64]; int prop_step; int prop_trigger_step; } step_result_t;
 typedef enum { RFS_CONTINUE, RFS_STOP, RFS_PANIC } rfs_policy_t;
 typedef rfs_policy_t (*rfs_assumption_handler)(void* user_data, const char* label);
-typedef struct { const input_t* input; const output_t* outputs; int n_outputs; state_t from_state; state_t to_state; vars_t vars; } rfs_sample_t;
+typedef struct { const input_t* input; const output_t* outputs; int n_outputs; state_t from_state; state_t to_state; vars_t vars; state_t prev_state; vars_t prev_vars; } rfs_sample_t;
 /// A property violation confirmed by the online monitors. `step` is the
 /// sample where the failure was confirmed; `trigger_step` is the sample that
 /// started the failing obligation (-1 for plain per-sample checks).
@@ -301,7 +301,7 @@ void fsm_new(fsm_t* f) {
     // Sample 0 (the initial configuration): step the monitors so countdowns
     // and one-shot obligations start correctly. An assumption violated at
     // sample 0 aborts, as with the previous post-hoc check.
-    rfs_sample_t sample = { 0, 0, 0, f->state, f->state, f->vars };
+    rfs_sample_t sample = { 0, 0, 0, f->state, f->state, f->vars, f->state, f->vars }; /* Task 8C: prev saturates to initial */
     const char* al = assume_monitors_step(&f->assume_monitors, &sample, 0, f->active_assumes, f->n_active_assumes);
     if (al) { fprintf(stderr, "RFS assumption violated: %s\n", al); abort(); }    rfs_property_violation_t pv;
 
@@ -316,7 +316,7 @@ step_result_t rfs_commit(fsm_t* f, const input_t* in, const output_t* outs, int 
     trace_step_t s; s.input = *in; for (int i = 0; i < n_out && i < MAX_OUTPUTS; i++) s.outputs[i] = outs[i]; s.n_outputs = n_out; s.from = f->state; s.to = next_state; s.vars = *new_vars;
     trace_push(&f->trace, &s);
     int idx = f->trace.len;
-    rfs_sample_t sample = { in, outs, n_out, s.from, s.to, s.vars };
+    rfs_sample_t sample = { in, outs, n_out, s.from, s.to, s.vars, s.from, f->vars }; /* Task 8C: prev = pre-step (f->vars is still the old valuation here - it is updated to *new_vars below) */
     const char* al = assume_monitors_step(&f->assume_monitors, &sample, idx, f->active_assumes, f->n_active_assumes);
     if (al) {
         rfs_policy_t pol = handler(user, al);

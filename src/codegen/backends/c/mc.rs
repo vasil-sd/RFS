@@ -3271,11 +3271,6 @@ static int run_smt(int argc, char **argv) {
             // bounded_eventually[N] (full class): one-shot from sample 0; a
             // window that exceeds the horizon (or is next-clipped short of it)
             // is still pending - no violation claim.
-            /* Task 8D: a one-shot BE whose body references trigger_prev is
-             * triggered at sample 0, which has no pre-trigger sample - the
-             * single instance is VACUOUSLY SATISFIED, so skip the check
-             * entirely (mirrors the in-process ref engine). */
-            if (PROP_HAS_TRIGGER_PREV[p]) continue;
             unsigned clip = (PROP_NEXT_DEPTH[p] < k) ? k - PROP_NEXT_DEPTH[p] : 0;
             if (PROP_BE_BOUND[p] > clip) continue;
             const Z3_ast *v0 = &v_vars[0];

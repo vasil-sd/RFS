@@ -104,6 +104,21 @@ pub enum Se {
     /// construct handles the vacuity (universal anchors drop 0; BE disjuncts at
     /// 0 render false), so the renderer emits a neutral value there.
     ValueAtPrev(Box<Se>),
+    /// Task 8D: `value_at(trigger, e)` - the inner expression evaluated at the
+    /// enclosing obligation's TRIGGER SAMPLE. In every legal position (a BE /
+    /// always implication consequent or a top-level one-shot BE) the trigger
+    /// sample IS the property function's anchor `i`, so the engines render
+    /// `inner` against the anchor step's var/state arrays - exactly parallel to
+    /// task 8B's FieldAt aliasing (a plain index, no new quantifiers, no carried
+    /// state).
+    ValueAtTrigger(Box<Se>),
+    /// Task 8D: `value_at(trigger_prev, e)` - the inner expression evaluated at
+    /// the sample BEFORE the trigger sample (anchor - 1). An obligation instance
+    /// triggered at sample 0 has no pre-trigger sample: the enclosing anchored-BE
+    /// / persistent-always node carries `has_trigger_prev` and renders the whole
+    /// instance satisfied there (the vacuity rule), so the renderer emits a
+    /// neutral value at anchor 0 to keep the term well-typed.
+    ValueAtTriggerPrev(Box<Se>),
     Bin(Sb, Box<Se>, Box<Se>),
 }
 
@@ -239,6 +254,11 @@ pub enum Sf {
         /// logic would be logically redundant and would change existing
         /// generated code.
         anchored: bool,
+        /// Task 8D: true when the body references `value_at(trigger_prev, ...)`;
+        /// an instance triggered at sample 0 (anchor == 0) has no pre-trigger
+        /// sample, so the whole instance renders satisfied there (the vacuity
+        /// rule). The engines gate on `step == 0 && has_trigger_prev`.
+        has_trigger_prev: bool,
     },
     /// p until q - FULL class (checked only with --full-properties): weak
     /// until.
@@ -268,6 +288,12 @@ pub enum Sf {
         /// Task 8B: conversion-assigned loop variable name (see
         /// [`Sf::BoundedEventually`]).
         loop_var: String,
+        /// Task 8D: true when the body references `value_at(trigger_prev, ...)`;
+        /// a persistent-always-consequent instance activated at sample 0 (the
+        /// anchor) has no pre-trigger sample, so the whole consequent renders
+        /// satisfied there (the vacuity rule). The engines gate on
+        /// `step == 0 && has_trigger_prev`.
+        has_trigger_prev: bool,
     },
     /// eventually(f) nested under another temporal operator - FULL class.
     /// Top-level eventually is the DEFAULT class carried as
@@ -478,6 +504,12 @@ pub struct SmtProp {
     /// obligations at Range {0}). The Always-wrapping normalization must not
     /// make it reactive: the anchor range is clamped to {0} in every engine.
     pub one_shot: bool,
+    /// Task 8D: true when a top-level one-shot `bounded_eventually[N]` body
+    /// references `value_at(trigger_prev, ...)` - its single instance is
+    /// triggered at sample 0, which has no pre-trigger sample, so the whole
+    /// property is VACUOUSLY SATISFIED (no violation is possible). The engines
+    /// skip the check entirely when this is set.
+    pub has_trigger_prev: bool,
     pub formula: Sf,
 }
 
@@ -1266,6 +1298,15 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
             has_prev: formula_has_unshifted_prev(&top),
             top_loop_var,
             one_shot,
+            // Task 8D: a top-level one-shot bounded_eventually[N] is a single
+            // instance triggered at sample 0 - if its body references
+            // value_at(trigger_prev, ...) there is no pre-trigger sample, so the
+            // whole property is vacuously satisfied. Gated on the BE kind: for
+            // any other top form a trigger reference lives inside a nested
+            // obligation node (handled per-instance by that node's own flag),
+            // not at this level.
+            has_trigger_prev: matches!(kind, SmtPropKind::BoundedEventually(_))
+                && formula_has_trigger_prev(&top),
             formula,
         });
     }
@@ -1425,6 +1466,10 @@ fn convert_assumption(
                     )?),
                     loop_var: lv,
                     anchored: true,
+                    // Task 8D: a top-level BE assumption is asserted per-sample
+                    // (each sample is an anchor) - the anchor-0 instance is
+                    // vacuously satisfied when the body references trigger_prev.
+                    has_trigger_prev: formula_has_trigger_prev(inner),
                 },
                 None,
                 true,
@@ -1545,17 +1590,23 @@ fn convert_expr(
             width: *width,
             inner: Box::new(convert_expr(expr, ctx, variant, binds)?),
         }),
-        // Task 8C: sample-designated evaluation. `now` desugars to the bare
+        // Task 8C + 8D: sample-designated evaluation. `now` desugars to the bare
         // expression; `prev` wraps the converted inner in ValueAtPrev (the
-        // engines render it against step-1). `trigger`/`trigger_prev` are 8D.
+        // engines render it against step-1); `trigger` / `trigger_prev` wrap it
+        // in ValueAtTrigger / ValueAtTriggerPrev (rendered against the anchor /
+        // anchor-1 - the enclosing obligation's trigger sample, which is the
+        // property function's anchor `i` in every legal position).
         Expr::ValueAt { time, inner } => match time {
             ValueAtTime::Now => convert_expr(inner, ctx, variant, binds),
             ValueAtTime::Prev => Ok(Se::ValueAtPrev(Box::new(convert_expr(
                 inner, ctx, variant, binds,
             )?))),
-            ValueAtTime::Trigger | ValueAtTime::TriggerPrev => Err(
-                "value_at(trigger, ...) / value_at(trigger_prev, ...) are not yet implemented (task 8D)".into(),
-            ),
+            ValueAtTime::Trigger => Ok(Se::ValueAtTrigger(Box::new(convert_expr(
+                inner, ctx, variant, binds,
+            )?))),
+            ValueAtTime::TriggerPrev => Ok(Se::ValueAtTriggerPrev(Box::new(convert_expr(
+                inner, ctx, variant, binds,
+            )?))),
         },
         Expr::Int { value } => Ok(Se::Lit {
             value: *value as u128,
@@ -2015,6 +2066,9 @@ fn convert_formula(
                 )?),
                 loop_var,
                 anchored: true,
+                // Task 8D: the body's trigger_prev references make the
+                // anchor-0 instance vacuously satisfied.
+                has_trigger_prev: formula_has_trigger_prev(inner),
             })
         }
         Formula::Until { left, right } => {
@@ -2076,6 +2130,9 @@ fn convert_formula(
                     loop_counter,
                 )?),
                 loop_var: fresh_loop_var(loop_counter),
+                // Task 8D: a persistent-always-consequent body's trigger_prev
+                // references make the anchor-0 instance vacuously satisfied.
+                has_trigger_prev: formula_has_trigger_prev(inner),
             })
         }
         Formula::BoundedAlways { bound, inner } => {
@@ -2091,6 +2148,9 @@ fn convert_formula(
                     loop_counter,
                 )?),
                 loop_var: fresh_loop_var(loop_counter),
+                // Task 8D: a bounded-always obligation body's trigger_prev
+                // references make the anchor-0 instance vacuously satisfied.
+                has_trigger_prev: formula_has_trigger_prev(inner),
             })
         }
         Formula::Eventually { inner } => {
@@ -2306,6 +2366,35 @@ fn formula_has_unshifted_prev(f: &Formula) -> bool {
     }
 }
 
+/// Task 8D: true when the formula contains a `value_at(trigger_prev, ...)` in
+/// ANY expression position. The scoping rule keeps trigger references inside
+/// obligation bodies only, so on an obligation node (an anchored BE or a
+/// persistent-always consequent) this is exactly "the body references
+/// trigger_prev" - which makes the instance triggered at sample 0 vacuously
+/// satisfied (no pre-trigger sample exists). Unlike `has_prev`, a trigger_prev
+/// under `next` still counts: it references anchor-1 regardless of the body's
+/// evaluation offset, so the anchor-0 instance is vacuous either way.
+fn formula_has_trigger_prev(f: &Formula) -> bool {
+    match f {
+        Formula::Expr { expr } => crate::lang::validator::expr_uses_value_at_trigger_prev(expr),
+        Formula::Not { inner }
+        | Formula::Next { inner }
+        | Formula::Always { inner }
+        | Formula::BoundedAlways { inner, .. }
+        | Formula::Eventually { inner }
+        | Formula::BoundedEventually { inner, .. } => formula_has_trigger_prev(inner),
+        Formula::And { left, right }
+        | Formula::Or { left, right }
+        | Formula::Implies { left, right } => {
+            formula_has_trigger_prev(left) || formula_has_trigger_prev(right)
+        }
+        Formula::Until { left, right } => {
+            formula_has_trigger_prev(left) || formula_has_trigger_prev(right)
+        }
+        Formula::InputIs { .. } | Formula::OutputHas { .. } => false,
+    }
+}
+
 fn next_depth(f: &Formula) -> usize {
     match f {
         Formula::Next { inner } => 1 + next_depth(inner),
@@ -2422,6 +2511,8 @@ pub fn se_type(se: &Se, spec: &SmtSpec) -> SeType {
         Se::FirstMatch { width, .. } => SeType::Bit(*width),
         // Task 8C: value_at(prev, e) has its inner expression's type.
         Se::ValueAtPrev(inner) => se_type(inner, spec),
+        // Task 8D: the trigger designators type as their inner expression.
+        Se::ValueAtTrigger(inner) | Se::ValueAtTriggerPrev(inner) => se_type(inner, spec),
         Se::Not(_) => SeType::Bool,
         // Explicit conversion cast (task 3L): the result is Bit(width); the
         // operand must be a bitvector (a constant is legal - the validator

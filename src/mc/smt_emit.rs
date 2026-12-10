@@ -46,6 +46,9 @@ fn se_uses_step(se: &Se) -> bool {
         // Task 8C: value_at(prev, e) references step-indexed storage (the inner
         // is rendered at step-1).
         Se::ValueAtPrev(i) => se_uses_step(i),
+        // Task 8D: value_at(trigger / trigger_prev, e) references step-indexed
+        // storage (the inner is rendered at the anchor / anchor-1).
+        Se::ValueAtTrigger(i) | Se::ValueAtTriggerPrev(i) => se_uses_step(i),
         Se::Lit { .. } => false,
         Se::Not(i) | Se::BitNot(i) | Se::Neg(i) => se_uses_step(i),
         Se::Cast { inner, .. } => se_uses_step(inner),
@@ -202,6 +205,9 @@ fn se_uses_captures(se: &Se) -> bool {
         Se::Lit { .. } | Se::State | Se::Var(_) | Se::Field { .. } | Se::FieldAt { .. } => false,
         // Task 8C: value_at(prev, e) delegates to its inner for capture uses.
         Se::ValueAtPrev(i) => se_uses_captures(i),
+        // Task 8D: value_at(trigger / trigger_prev, e) delegate to their inner
+        // for capture uses (the designators themselves reference no captures).
+        Se::ValueAtTrigger(i) | Se::ValueAtTriggerPrev(i) => se_uses_captures(i),
         Se::Not(i) | Se::BitNot(i) | Se::Neg(i) => se_uses_captures(i),
         Se::Cast { inner, .. } => se_uses_captures(inner),
         Se::Bin(_, l, r) => se_uses_captures(l) || se_uses_captures(r),
@@ -457,6 +463,37 @@ fn render_se_rust(
                 let zero = r.push(format!("let e{}: BV = BV::from_u64(0u64, {w});", r.n));
                 r.push(format!(
                     "let e{}: BV = if {step} == 0 {{ {zero} }} else {{ {inner_name} }};",
+                    r.n
+                ))
+            }
+        }
+        // Task 8D: value_at(trigger, e) - render the inner against the ANCHOR
+        // step (the property function's `i`), not the current evaluation step.
+        // In every legal position the trigger sample IS the anchor, so this is a
+        // plain re-pointing of the step expression - no new machinery.
+        Se::ValueAtTrigger(inner) => {
+            render_se_rust(inner, spec, expected, class, bool_as_bv, "i", r)
+        }
+        // Task 8D: value_at(trigger_prev, e) - render the inner against anchor-1.
+        // At anchor 0 there is no pre-trigger sample: the enclosing obligation
+        // node renders the whole instance satisfied there (the vacuity rule), so
+        // select a neutral value of the inner's type via a host-level conditional
+        // on the anchor to keep the term well-typed.
+        Se::ValueAtTriggerPrev(inner) => {
+            let prev_step = "(i) - 1";
+            let inner_name = render_se_rust(inner, spec, expected, class, bool_as_bv, prev_step, r);
+            let t = se_type(inner, spec);
+            if t == SeType::Bool && !bool_as_bv {
+                let zero = r.push(format!("let e{}: Bool = Bool::from_bool(false);", r.n));
+                r.push(format!(
+                    "let e{}: Bool = if i == 0 {{ {zero} }} else {{ {inner_name} }};",
+                    r.n
+                ))
+            } else {
+                let w = expected.unwrap_or(t.width());
+                let zero = r.push(format!("let e{}: BV = BV::from_u64(0u64, {w});", r.n));
+                r.push(format!(
+                    "let e{}: BV = if i == 0 {{ {zero} }} else {{ {inner_name} }};",
                     r.n
                 ))
             }
@@ -936,6 +973,7 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
             inner,
             loop_var,
             anchored,
+            has_trigger_prev,
         } => {
             if !anchored {
                 // Top-level synthetic wrapper: plain horizon-clipped OR (the
@@ -962,30 +1000,71 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
             // exceeds the horizon is PENDING - no violation claim; otherwise
             // weak at trace death (the deadline-alive disjunct; alive is
             // monotone-decreasing, so one gate suffices).
+            //
+            // Task 8D: when the body references trigger_prev, an instance
+            // triggered at sample 0 has no pre-trigger sample and is VACUOUSLY
+            // SATISFIED - the whole anchored rendering is wrapped in a
+            // host-level conditional on the anchor. The non-vacuous path stays
+            // byte-identical to the pre-8D emission.
+            if !*has_trigger_prev {
+                if *bound == 0 {
+                    let b = render_sf_rust(inner, spec, step, r);
+                    return r.push(format!("let e{}: Bool = {b};", r.n));
+                }
+                let acc = r.push(format!("let mut e{}: Bool;", r.n));
+                r.push(format!("if ({step}) + {bound} - 1 >= k {{"));
+                r.push(format!(
+                    "{acc} = Bool::from_bool(true); // pending within the bound (window exceeds horizon)"
+                ));
+                r.push("} else {".into());
+                r.push(format!("{acc} = Bool::from_bool(false);"));
+                let jv = loop_var.clone();
+                r.push(format!("for {jv} in 0..{bound} {{"));
+                let body_step = if step == "i" {
+                    format!("i + {jv}")
+                } else {
+                    format!("({step}) + {jv}")
+                };
+                let b = render_sf_rust(inner, spec, &body_step, r);
+                r.push(format!("{acc} = b_or(&{acc}, &{b});"));
+                r.push("}".into());
+                r.push(format!(
+                    "{acc} = b_or(&{acc}, &alive[({step}) + {bound} - 1].not());"
+                ));
+                r.push("}".into());
+                return acc;
+            }
+            // Vacuous path: anchor-0 instance renders true, otherwise the
+            // ordinary anchored rendering.
+            let acc = r.push(format!("let mut e{}: Bool;", r.n));
+            r.push(format!(
+                "if {step} == 0 {{ {acc} = Bool::from_bool(true); }} else {{"
+            ));
             if *bound == 0 {
                 let b = render_sf_rust(inner, spec, step, r);
-                return r.push(format!("let e{}: Bool = {b};", r.n));
-            }
-            let acc = r.push(format!("let mut e{}: Bool;", r.n));
-            r.push(format!("if ({step}) + {bound} - 1 >= k {{"));
-            r.push(format!(
-                "{acc} = Bool::from_bool(true); // pending within the bound (window exceeds horizon)"
-            ));
-            r.push("} else {".into());
-            r.push(format!("{acc} = Bool::from_bool(false);"));
-            let jv = loop_var.clone();
-            r.push(format!("for {jv} in 0..{bound} {{"));
-            let body_step = if step == "i" {
-                format!("i + {jv}")
+                r.push(format!("{acc} = {b};"));
             } else {
-                format!("({step}) + {jv}")
-            };
-            let b = render_sf_rust(inner, spec, &body_step, r);
-            r.push(format!("{acc} = b_or(&{acc}, &{b});"));
-            r.push("}".into());
-            r.push(format!(
-                "{acc} = b_or(&{acc}, &alive[({step}) + {bound} - 1].not());"
-            ));
+                r.push(format!("if ({step}) + {bound} - 1 >= k {{"));
+                r.push(format!(
+                    "{acc} = Bool::from_bool(true); // pending within the bound (window exceeds horizon)"
+                ));
+                r.push("} else {".into());
+                r.push(format!("{acc} = Bool::from_bool(false);"));
+                let jv = loop_var.clone();
+                r.push(format!("for {jv} in 0..{bound} {{"));
+                let body_step = if step == "i" {
+                    format!("i + {jv}")
+                } else {
+                    format!("({step}) + {jv}")
+                };
+                let b = render_sf_rust(inner, spec, &body_step, r);
+                r.push(format!("{acc} = b_or(&{acc}, &{b});"));
+                r.push("}".into());
+                r.push(format!(
+                    "{acc} = b_or(&{acc}, &alive[({step}) + {bound} - 1].not());"
+                ));
+                r.push("}".into());
+            }
             r.push("}".into());
             acc
         }
@@ -1027,8 +1106,19 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
             bound,
             inner,
             loop_var,
+            has_trigger_prev,
         } => {
-            let acc = r.push(format!("let mut e{}: Bool = Bool::from_bool(true);", r.n));
+            let acc = r.push(format!("let mut e{}: Bool;", r.n));
+            // Task 8D: a persistent-always-consequent instance activated at
+            // sample 0 whose body references trigger_prev is VACUOUSLY
+            // SATISFIED (no pre-trigger sample) - the whole consequent renders
+            // true. The anchor-0 gate mirrors the anchored-BE rule.
+            if *has_trigger_prev {
+                r.push(format!(
+                    "if {step} == 0 {{ {acc} = Bool::from_bool(true); }} else {{"
+                ));
+            }
+            r.push(format!("{acc} = Bool::from_bool(true);"));
             let jv = loop_var.clone();
             r.push(format!(
                 "for {jv} in 0..{bound}.min(k.saturating_sub({step})) {{"
@@ -1041,6 +1131,9 @@ fn render_sf_rust(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut RustRender) -> St
             let b = render_sf_rust(inner, spec, &body_step, r);
             r.push(format!("{acc} = b_and(&{acc}, &{b});"));
             r.push("}".into());
+            if *has_trigger_prev {
+                r.push("}".into());
+            }
             acc
         }
         // FULL class: nested eventually - f at some later step. Task 8B.5: the
@@ -1262,6 +1355,13 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
         "/// Task 8C: value_at(prev) universal checks are vacuous at sample 0 -\n/// the anchor loop starts at 1 when this is true (sound, like next_depth clipping).\nconst PROP_HAS_PREV: &[bool] = &{:?};\n",
         spec.properties.iter().map(|p| p.has_prev).collect::<Vec<_>>()
     ));
+    // Task 8D: a top-level one-shot bounded_eventually[N] whose body references
+    // trigger_prev is vacuously satisfied (triggered at sample 0, no pre-trigger
+    // sample) - the check site skips it entirely.
+    s.push_str(&format!(
+        "/// Task 8D: value_at(trigger_prev) one-shot BE checks are vacuously\n/// satisfied (triggered at sample 0, no pre-trigger sample) - skipped when true.\nconst PROP_HAS_TRIGGER_PREV: &[bool] = &{:?};\n",
+        spec.properties.iter().map(|p| p.has_trigger_prev).collect::<Vec<_>>()
+    ));
     s.push_str(&format!(
         "/// FULL class (checked only with --full-properties).\nconst PROP_FULL: &[bool] = &{:?};\n",
         spec.properties.iter().map(|p| p.full).collect::<Vec<_>>()
@@ -1450,6 +1550,9 @@ pub fn emit_rust_spec(spec: &SmtSpec) -> String {
                 // guard itself (task 3A D2) - keep the plain OR rendering so
                 // existing generated code stays byte-identical.
                 anchored: false,
+                // Task 8D: the one-shot-BE trigger_prev vacuity is applied at
+                // the check site (PROP_HAS_TRIGGER_PREV), not by this node.
+                has_trigger_prev: false,
             },
             _ => prop.formula.clone(),
         };
@@ -2571,8 +2674,36 @@ fn render_se_c(
                 ))
             } else {
                 let w = expected.unwrap_or(t.width());
+                // z3_num(c, width, value): a neutral ZERO of the inner's width
+                // (the swapped 0/{w} form minted a width-0 bitvector - Z3 error).
                 r.push(format!(
-                    "Z3_ast e{} = ({step} == 0) ? z3_num(c, 0, {w}ull) : {inner_name};",
+                    "Z3_ast e{} = ({step} == 0) ? z3_num(c, {w}, 0ull) : {inner_name};",
+                    r.n
+                ))
+            }
+        }
+        // Task 8D: value_at(trigger, e) - render the inner against the ANCHOR
+        // step (the property function's `i`), not the current evaluation step.
+        Se::ValueAtTrigger(inner) => render_se_c(inner, spec, expected, class, bool_as_bv, "i", r),
+        // Task 8D: value_at(trigger_prev, e) - render the inner against anchor-1.
+        // At anchor 0 there is no pre-trigger sample: the enclosing obligation
+        // node renders the whole instance satisfied there (the vacuity rule), so
+        // select a neutral value of the inner's type via a host-level ternary on
+        // the anchor to keep the term well-typed.
+        Se::ValueAtTriggerPrev(inner) => {
+            let prev_step = "(i) - 1";
+            let inner_name = render_se_c(inner, spec, expected, class, bool_as_bv, prev_step, r);
+            let t = se_type(inner, spec);
+            if t == SeType::Bool && !bool_as_bv {
+                r.push(format!(
+                    "Z3_ast e{} = (i == 0) ? Z3_mk_false(c) : {inner_name};",
+                    r.n
+                ))
+            } else {
+                let w = expected.unwrap_or(t.width());
+                // z3_num(c, width, value): a neutral ZERO of the inner's width.
+                r.push(format!(
+                    "Z3_ast e{} = (i == 0) ? z3_num(c, {w}, 0ull) : {inner_name};",
                     r.n
                 ))
             }
@@ -2988,6 +3119,7 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
             inner,
             loop_var,
             anchored,
+            has_trigger_prev,
         } => {
             if !anchored {
                 // Top-level synthetic wrapper: plain horizon-clipped OR (the
@@ -3013,32 +3145,75 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
             // (no violation claim); otherwise weak at trace death (the
             // deadline-alive disjunct; alive is monotone-decreasing, so one
             // gate suffices).
+            //
+            // Task 8D: when the body references trigger_prev, an instance
+            // triggered at sample 0 has no pre-trigger sample and is VACUOUSLY
+            // SATISFIED - the whole anchored rendering is wrapped in a
+            // host-level conditional on the anchor. The non-vacuous path stays
+            // byte-identical to the pre-8D emission.
+            if !*has_trigger_prev {
+                if *bound == 0 {
+                    let b = render_sf_c(inner, spec, step, r);
+                    return r.push(format!("Z3_ast e{} = {b};", r.n));
+                }
+                let acc = r.push(format!("Z3_ast e{};", r.n));
+                r.push(format!("if (({step}) + {bound} - 1 >= k) {{"));
+                r.push(format!(
+                    "{acc} = Z3_mk_true(c); // pending within the bound (window exceeds horizon)"
+                ));
+                r.push("} else {".into());
+                r.push(format!("{acc} = Z3_mk_false(c);"));
+                let jv = loop_var.clone();
+                r.push(format!(
+                    "for (unsigned {jv} = 0; {jv} < {bound}; {jv}++) {{"
+                ));
+                let body_step = if step == "i" {
+                    format!("i + {jv}")
+                } else {
+                    format!("({step}) + {jv}")
+                };
+                let b = render_sf_c(inner, spec, &body_step, r);
+                r.push(format!("{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, {b}}});"));
+                r.push("}".into());
+                r.push(format!(
+                    "{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, Z3_mk_not(c, alive[({step}) + {bound} - 1])}});"
+                ));
+                r.push("}".into());
+                return acc;
+            }
+            // Vacuous path: anchor-0 instance renders true, otherwise the
+            // ordinary anchored rendering.
+            let acc = r.push(format!("Z3_ast e{};", r.n));
+            r.push(format!(
+                "if ({step} == 0) {{ {acc} = Z3_mk_true(c); }} else {{"
+            ));
             if *bound == 0 {
                 let b = render_sf_c(inner, spec, step, r);
-                return r.push(format!("Z3_ast e{} = {b};", r.n));
-            }
-            let acc = r.push(format!("Z3_ast e{};", r.n));
-            r.push(format!("if (({step}) + {bound} - 1 >= k) {{"));
-            r.push(format!(
-                "{acc} = Z3_mk_true(c); // pending within the bound (window exceeds horizon)"
-            ));
-            r.push("} else {".into());
-            r.push(format!("{acc} = Z3_mk_false(c);"));
-            let jv = loop_var.clone();
-            r.push(format!(
-                "for (unsigned {jv} = 0; {jv} < {bound}; {jv}++) {{"
-            ));
-            let body_step = if step == "i" {
-                format!("i + {jv}")
+                r.push(format!("{acc} = {b};"));
             } else {
-                format!("({step}) + {jv}")
-            };
-            let b = render_sf_c(inner, spec, &body_step, r);
-            r.push(format!("{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, {b}}});"));
-            r.push("}".into());
-            r.push(format!(
-                "{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, Z3_mk_not(c, alive[({step}) + {bound} - 1])}});"
-            ));
+                r.push(format!("if (({step}) + {bound} - 1 >= k) {{"));
+                r.push(format!(
+                    "{acc} = Z3_mk_true(c); // pending within the bound (window exceeds horizon)"
+                ));
+                r.push("} else {".into());
+                r.push(format!("{acc} = Z3_mk_false(c);"));
+                let jv = loop_var.clone();
+                r.push(format!(
+                    "for (unsigned {jv} = 0; {jv} < {bound}; {jv}++) {{"
+                ));
+                let body_step = if step == "i" {
+                    format!("i + {jv}")
+                } else {
+                    format!("({step}) + {jv}")
+                };
+                let b = render_sf_c(inner, spec, &body_step, r);
+                r.push(format!("{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, {b}}});"));
+                r.push("}".into());
+                r.push(format!(
+                    "{acc} = Z3_mk_or(c, 2, (Z3_ast[]){{{acc}, Z3_mk_not(c, alive[({step}) + {bound} - 1])}});"
+                ));
+                r.push("}".into());
+            }
             r.push("}".into());
             acc
         }
@@ -3046,8 +3221,19 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
             bound,
             inner,
             loop_var,
+            has_trigger_prev,
         } => {
-            let acc = r.push(format!("Z3_ast e{} = Z3_mk_true(c);", r.n));
+            let acc = r.push(format!("Z3_ast e{};", r.n));
+            // Task 8D: a persistent-always-consequent instance activated at
+            // sample 0 whose body references trigger_prev is VACUOUSLY
+            // SATISFIED (no pre-trigger sample) - the whole consequent renders
+            // true. The non-vacuous path stays byte-identical to pre-8D.
+            if *has_trigger_prev {
+                r.push(format!(
+                    "if ({step} == 0) {{ {acc} = Z3_mk_true(c); }} else {{"
+                ));
+            }
+            r.push(format!("{acc} = Z3_mk_true(c);"));
             let jv = loop_var.clone();
             let body_step = if step == "i" {
                 format!("i + {jv}")
@@ -3068,6 +3254,9 @@ fn render_sf_c(sf: &Sf, spec: &SmtSpec, step: &str, r: &mut CRender) -> String {
                 "{acc} = Z3_mk_and(c, 2, (Z3_ast[]){{{acc}, {b}}});"
             ));
             r.push("}".into());
+            if *has_trigger_prev {
+                r.push("}".into());
+            }
             acc
         }
         Sf::Eventually { inner, loop_var } => {
@@ -3414,6 +3603,17 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    // Task 8D: a top-level one-shot bounded_eventually[N] whose body references
+    // trigger_prev is vacuously satisfied (triggered at sample 0, no pre-trigger
+    // sample) - the check site skips it entirely.
+    s.push_str(&format!(
+        "/* Task 8D: value_at(trigger_prev) one-shot BE checks are vacuously satisfied (triggered at sample 0, no pre-trigger sample) - skipped when true. */\nstatic const unsigned char PROP_HAS_TRIGGER_PREV[] = {{{}}};\n",
+        spec.properties
+            .iter()
+            .map(|p| p.has_trigger_prev.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
     s.push_str(&format!(
         "/* FULL class (checked only with --full-properties). */\nstatic const unsigned char PROP_FULL[] = {{{}}};\n",
         spec.properties
@@ -3623,6 +3823,9 @@ pub fn emit_c_spec(spec: &SmtSpec) -> String {
                 // guard itself (task 3A D2) - keep the plain OR rendering so
                 // existing generated code stays byte-identical.
                 anchored: false,
+                // Task 8D: the one-shot-BE trigger_prev vacuity is applied at
+                // the check site (PROP_HAS_TRIGGER_PREV), not by this node.
+                has_trigger_prev: false,
             },
             _ => prop.formula.clone(),
         };
@@ -4810,6 +5013,7 @@ mod tests {
                     has_prev: false,
                     top_loop_var: None,
                     one_shot: false,
+                    has_trigger_prev: false,
                     formula: Sf::Se(Se::Bin(
                         Sb::Lt,
                         Box::new(Se::Var(0)),
@@ -4829,6 +5033,7 @@ mod tests {
                     has_prev: false,
                     top_loop_var: None,
                     one_shot: false,
+                    has_trigger_prev: false,
                     formula: Sf::Se(Se::Bin(
                         Sb::Ge,
                         Box::new(Se::Var(2)),

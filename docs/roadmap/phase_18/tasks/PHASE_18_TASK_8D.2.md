@@ -241,8 +241,12 @@ before the expensive half starts matching it.
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| Sixth pin added: one-shot trigger_prev skip | The exit criteria require "a top-level one-shot BE with trigger_prev in the body is skipped entirely (no solver call)", but the branch hint's five pins exercise only anchored-BE vacuity - never the `run_unrolled` / `PROP_HAS_TRIGGER_PREV` skip path. Added `task8d_trigger_prev_oneshot_skipped` (PASS at every bound; without the skip the neutral read 0 != 100 would false-FAIL). Same class of gap as 8D.1's missing fifth rejected-shape pin. |
+| Latent width-0 bug fixed in the C ValueAtPrev neutral branch | Master emitted `z3_num(c, 0, {w}ull)` - arguments swapped against the runtime's `z3_num(c, WIDTH, VALUE)` convention - minting a width-0 bitvector. Runtime-dead on every current spec (no generated runtime evaluates prev at step 0), so it never fired; the new ValueAtTriggerPrev arm needed the corrected form and the sibling arm was made consistent. Pre-existing bug, fixed here with a comment recording the convention. |
+| No separate `smt_bounded_test.rs` legs | The task file's affected-test-files table lists generated-backend legs there, but the branch (the recorded design) covers both generated backends through `parity_task1a` in `ref_mc_smt_test.rs` - it compiles each backend with gcc -Wall and byte-compares stdout on every pin spec. No separate legs added; coverage is equivalent. |
 
 ### Changes in design decisions (optional)
+- None - the corrections add a pin, fix a latent argument swap, and note a coverage equivalence; the encoding (anchor/anchor-1 references, the three vacuity sites, the emitted tables) stands verbatim as written in Goal/Context.
 
 ## Other information
 - Effort: MODERATE-SMALL - the branch did it as a routine extension of 8C's ValueAtPrev

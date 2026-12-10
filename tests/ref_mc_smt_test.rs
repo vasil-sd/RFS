@@ -1145,6 +1145,282 @@ fn task8c_next_prev_identity() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Task 8D: value_at(trigger / trigger_prev, expr) - SMT-side pins (the cheap
+// half). Exact mode still rejects the forms until 8D.3, so these assert the
+// three SMT surfaces (ref + both generated backends); the full five-surface
+// parity re-lands in 8D.4.
+// ---------------------------------------------------------------------------
+
+/// The demo correlation (PASS): an input Evt(x) obliges a later input Evt2(y)
+/// with y == x + counter-at-trigger. The machine stores the trigger-time
+/// counter (trig_counter) and accepts ONLY the correctly-correlated Evt2 in
+/// Armed - any other input deadlocks, making the BE obligation unconfirmable
+/// (weak at trace death, task 3A) rather than a violation. counter advances at
+/// the Evt2 step (post-step), so value_at(trigger, counter) reads the TRIGGER
+/// sample's value, not the current one - a now/post-step read would false-fail.
+const SMT_TRIG_PASS_SRC: &str = r#"
+module smt_trig_pass {
+  enum State { Idle, Armed }
+  initial Idle
+
+  event Evt(V(x: bit<8>))
+  event Evt2(W(y: bit<8>))
+
+  var counter: bit<8> init 5
+  var trig_counter: bit<8> init 0
+  var pending_x: bit<8> init 0
+
+  transition Idle on Evt(V(x)) {
+    next Armed;
+    set trig_counter = counter;
+    set pending_x = x;
+  }
+  transition Armed on Evt2(W(y)) where y == pending_x + trig_counter {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop correlate : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter))) ;
+}
+"#;
+
+/// The FAIL twin (stale-counter defect): the trigger stores trig_counter = 0
+/// instead of the live counter, so the machine accepts Evt2(y = x) but the
+/// property demands y == x + counter-at-trigger (= x + 5). The body never holds
+/// in the window -> a genuine violation once Evt can fire (bound >= 2).
+const SMT_TRIG_FAIL_SRC: &str = r#"
+module smt_trig_fail {
+  enum State { Idle, Armed }
+  initial Idle
+
+  event Evt(V(x: bit<8>))
+  event Evt2(W(y: bit<8>))
+
+  var counter: bit<8> init 5
+  var trig_counter: bit<8> init 0
+  var pending_x: bit<8> init 0
+
+  transition Idle on Evt(V(x)) {
+    next Armed;
+    set trig_counter = 0;
+    set pending_x = x;
+  }
+  transition Armed on Evt2(W(y)) where y == pending_x + trig_counter {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop correlate : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter))) ;
+}
+"#;
+
+/// The trigger_prev vacuity pin: the antecedent `counter == 7` holds ONLY at
+/// sample 0 (the initial configuration; counter then increments forever). The
+/// single obligation instance is triggered at sample 0, whose body references
+/// trigger_prev - no pre-trigger sample exists, so the instance is VACUOUSLY
+/// SATISFIED. A saturating or current-value trigger_prev would read counter(0)
+/// = 7 != 100 and false-fail; only the vacuity rule yields PASS at every bound.
+const SMT_TRIGPREV_VACUOUS_SRC: &str = r#"
+module smt_trigprev_vac {
+  enum State { Idle }
+  initial Idle
+
+  event Tick
+
+  var counter: bit<8> init 7
+
+  transition Idle on Tick {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop p : always (counter == 7 -> bounded_eventually[3](value_at(trigger_prev, counter) == 100)) ;
+}
+"#;
+
+/// trigger-at-0 is WELL-DEFINED (reads the initial configuration), unlike
+/// trigger_prev-at-0 (vacuous). A top-level one-shot BE has trigger = sample 0;
+/// value_at(trigger, counter) reads counter(0) = 7. The ==7 body holds at the
+/// trigger sample -> PASS.
+const SMT_TRIG_AT0_PASS_SRC: &str = r#"
+module smt_trig_at0_pass {
+  enum State { Idle }
+  initial Idle
+
+  event Tick
+
+  var counter: bit<8> init 7
+
+  transition Idle on Tick {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop p : bounded_eventually[2](value_at(trigger, counter) == 7) ;
+}
+"#;
+
+/// The FAIL twin: the same one-shot BE demands value_at(trigger, counter) == 8,
+/// but the trigger sample (0) has counter = 7. If trigger-at-0 were wrongly
+/// treated as vacuous this would PASS; reading the initial config exactly makes
+/// it FAIL at every bound (the body never holds in [0, 2]).
+const SMT_TRIG_AT0_FAIL_SRC: &str = r#"
+module smt_trig_at0_fail {
+  enum State { Idle }
+  initial Idle
+
+  event Tick
+
+  var counter: bit<8> init 7
+
+  transition Idle on Tick {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop p : bounded_eventually[2](value_at(trigger, counter) == 8) ;
+}
+"#;
+
+/// The one-shot trigger_prev skip pin: a TOP-LEVEL one-shot BE whose body
+/// references trigger_prev. Its single instance is triggered at sample 0, which
+/// has no pre-trigger sample - the whole property is VACUOUSLY SATISFIED and
+/// the check site skips it entirely (no solver call). Without the skip the body
+/// would evaluate at anchor 0 against the neutral value (0 != 100) and false-
+/// FAIL; only the skip yields PASS at every bound.
+const SMT_TRIGPREV_ONESHOT_SRC: &str = r#"
+module smt_trigprev_oneshot {
+  enum State { Idle }
+  initial Idle
+
+  event Tick
+
+  var counter: bit<8> init 7
+
+  transition Idle on Tick {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop p : bounded_eventually[2](value_at(trigger_prev, counter) == 100) ;
+}
+"#;
+
+/// Composition: value_at(prev, ...) and value_at(trigger, ...) coexist in one
+/// obligation body. counter is constant, so at the body sample one step after
+/// the trigger, prev (body-relative, task 8C) reads the same value as trigger
+/// (the trigger sample) - they agree. Pins that the 8D trigger machinery does
+/// not disturb 8C's prev semantics inside bodies.
+const SMT_PREV_TRIG_COMPOSE_SRC: &str = r#"
+module smt_prev_trig_compose {
+  enum State { Idle, Armed }
+  initial Idle
+
+  event Evt(V(x: bit<8>))
+  event Tick
+
+  var counter: bit<8> init 9
+
+  transition Idle on Evt(V(x)) {
+    next Armed;
+  }
+  transition Armed on Tick {
+    next Idle;
+  }
+
+  prop p : always (input_is(Evt(V(x))) -> bounded_eventually[2](value_at(trigger, counter) == value_at(prev, counter))) ;
+}
+"#;
+
+#[test]
+fn task8d_trigger_pass() {
+    // The trigger-time correlation holds at every bound. FULL class (an
+    // always-implication with a BE consequent) - checked via --full-properties
+    // on all three surfaces, so the pass is genuine, not an omission.
+    parity_task1a(SMT_TRIG_PASS_SRC, "trig_pass", true, |_| 0);
+}
+
+#[test]
+fn task8d_trigger_fail_stale_counter() {
+    // The stale-counter defect: Evt fires at the earliest at sample 1, and its
+    // window [1, 4) only fits the horizon from bound 4 on (at k=3 the anchored
+    // obligation is PENDING - window exceeds horizon - so no violation). From
+    // bound 4 the body never holds in the window -> a genuine violation.
+    // FULL class - the check runs under --full-properties (without it the
+    // property is omitted and the spec would pass vacuously).
+    //
+    // The Evt payload x is unconstrained by the violation (it fails for every
+    // x), so the solver's witness model is NOT unique across the in-process and
+    // generated z3 builds - a full stdout byte-compare would spuriously fail on
+    // the trace. Compare exit code + the pinned violation summary instead (the
+    // same convention as the task-8B flagship correlation FAIL).
+    let note = version_note();
+    for &bound in &BOUNDS {
+        let expect_exit = if bound >= 4 { 1 } else { 0 };
+        let (ref_code, ref_out, _warnings) = ref_smt(SMT_TRIG_FAIL_SRC, bound, true, false, "all");
+        assert_eq!(ref_code, expect_exit, "ref exit at bound {bound} {note}");
+        if expect_exit == 1 {
+            assert!(
+                ref_out.contains("reason=property-violation label=correlate"),
+                "pinned FAIL summary missing at bound {bound} {note}:\n{ref_out}"
+            );
+        }
+        for backend in ["rust", "c"] {
+            let bin = smt_binary(backend, SMT_TRIG_FAIL_SRC, "trig_fail");
+            let (gen_code, _gen_out) =
+                run_bin(&bin, &["--bound", &bound.to_string(), "--full-properties"]);
+            assert_eq!(
+                ref_code, gen_code,
+                "{backend} exit mismatch at bound {bound} {note}"
+            );
+        }
+    }
+}
+
+#[test]
+fn task8d_trigger_prev_vacuous_at_0() {
+    // The only instance is triggered at sample 0 with a trigger_prev body -
+    // vacuously satisfied, so PASS at every bound (a saturating read would
+    // false-fail). FULL class - checked via --full-properties so the pass is
+    // the vacuity rule firing, not an omission.
+    parity_task1a(SMT_TRIGPREV_VACUOUS_SRC, "trigprev_vac", true, |_| 0);
+}
+
+#[test]
+fn task8d_trigger_at_0_well_defined() {
+    // trigger-at-0 reads the initial configuration (counter = 7): ==7 PASSes,
+    // ==8 FAILs at every bound. Together they pin that trigger-at-0 is
+    // well-defined (not vacuous like trigger_prev-at-0).
+    // The one-shot window is 2: at bound 1 it exceeds the horizon (pending ->
+    // PASS), from bound 2 on the full window is checked and ==8 never holds.
+    parity_task1a(SMT_TRIG_AT0_PASS_SRC, "trig_at0_pass", false, |_| 0);
+    parity_task1a(SMT_TRIG_AT0_FAIL_SRC, "trig_at0_fail", false, |b| {
+        if b >= 2 {
+            1
+        } else {
+            0
+        }
+    });
+}
+
+#[test]
+fn task8d_trigger_prev_oneshot_skipped() {
+    // A top-level one-shot BE with a trigger_prev body is vacuously satisfied
+    // (triggered at sample 0, no pre-trigger sample) - the check site skips it
+    // entirely, so PASS at every bound. DEFAULT class (no --full-properties).
+    parity_task1a(SMT_TRIGPREV_ONESHOT_SRC, "trigprev_oneshot", false, |_| 0);
+}
+
+#[test]
+fn task8d_prev_trigger_compose() {
+    // prev and trigger coexist in one body and agree (constant counter) - PASS
+    // at every bound. Confirms the 8D machinery leaves 8C's prev semantics
+    // intact inside obligation bodies. FULL class - checked via
+    // --full-properties so the pass is genuine, not an omission.
+    parity_task1a(SMT_PREV_TRIG_COMPOSE_SRC, "prev_trig_compose", true, |_| 0);
+}
+
 #[test]
 fn task1a_renamed_event_parameter() {
     // key grows by one per matching Reply; reaching 3 needs three increments,

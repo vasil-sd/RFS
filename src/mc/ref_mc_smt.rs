@@ -390,6 +390,62 @@ fn se_to_z3(
             };
             se_to_z3(inner, spec, &prev_sv, class, expected, bool_as_bv, alias)
         }
+        // Task 8D: value_at(trigger, e) - render the inner against the ANCHOR
+        // step's state + var arrays. In every legal position the trigger sample
+        // IS the property function's anchor (the antecedent's sample for an
+        // implication consequent, sample 0 for a one-shot BE), so this is a
+        // plain index into the unrolling - no new quantifiers, no carried state.
+        Se::ValueAtTrigger(inner) => {
+            let ac = alias.expect("ValueAtTrigger outside a formula context");
+            let trig_sv = StepVars {
+                s: &ac.s_all[ac.anchor],
+                v: &ac.v_all[ac.anchor],
+                fld: &ac.fld_all[ac.anchor],
+            };
+            se_to_z3(inner, spec, &trig_sv, class, expected, bool_as_bv, alias)
+        }
+        // Task 8D: value_at(trigger_prev, e) - render the inner against the
+        // sample BEFORE the anchor. At anchor 0 there is no pre-trigger sample:
+        // the enclosing anchored-BE / persistent-always node renders the whole
+        // instance satisfied there (the vacuity rule), so only the type must be
+        // right - emit a neutral value of the inner's type.
+        Se::ValueAtTriggerPrev(inner) => {
+            let ac = alias.expect("ValueAtTriggerPrev outside a formula context");
+            if ac.anchor == 0 {
+                let t = se_type(inner, spec);
+                return match t {
+                    SeType::Bool => {
+                        if bool_as_bv {
+                            SeAst::V(BV::from_u64(0, 1))
+                        } else {
+                            SeAst::B(Bool::from_bool(false))
+                        }
+                    }
+                    _ => {
+                        let w = expected.unwrap_or(t.width());
+                        SeAst::V(BV::from_u64(0, w))
+                    }
+                };
+            }
+            let trigprev_sv = StepVars {
+                s: &ac.s_all[ac.anchor - 1],
+                v: &ac.v_all[ac.anchor - 1],
+                // The inner is a formula expression (vars/state/constants/
+                // binds) - no raw transition Fields, so sv.fld is unused; the
+                // anchor step's row is a safe default (the 8C ValueAtPrev
+                // convention).
+                fld: &ac.fld_all[ac.anchor],
+            };
+            se_to_z3(
+                inner,
+                spec,
+                &trigprev_sv,
+                class,
+                expected,
+                bool_as_bv,
+                alias,
+            )
+        }
         Se::Field { idx, .. } => {
             let g = global_field_index(spec, class.expect("field outside transition"), *idx);
             let leaf = sv.fld[g].clone();
@@ -714,6 +770,7 @@ fn sf_to_z3(
             inner,
             loop_var,
             anchored,
+            has_trigger_prev,
         } => {
             if !anchored {
                 let mut d = Bool::from_bool(false);
@@ -722,6 +779,12 @@ fn sf_to_z3(
                     d = b_or(&d, &sf_to_z3(inner, spec, ctx, step + j, anchor, env));
                 }
                 return d;
+            }
+            // Task 8D: an anchored obligation instance triggered at sample 0
+            // whose body references trigger_prev is VACUOUSLY SATISFIED (no
+            // pre-trigger sample exists) - the whole instance renders true.
+            if step == 0 && *has_trigger_prev {
+                return Bool::from_bool(true);
             }
             if *bound == 0 {
                 env.insert(loop_var.clone(), 0);
@@ -781,7 +844,15 @@ fn sf_to_z3(
             bound,
             inner,
             loop_var,
+            has_trigger_prev,
         } => {
+            // Task 8D: a persistent-always-consequent instance activated at
+            // sample 0 whose body references trigger_prev is VACUOUSLY
+            // SATISFIED (no pre-trigger sample exists) - render the whole
+            // consequent true. The anchor-0 gate mirrors the anchored-BE rule.
+            if step == 0 && *has_trigger_prev {
+                return Bool::from_bool(true);
+            }
             let mut c = Bool::from_bool(true);
             for j in 0..(*bound).min(ctx.k.saturating_sub(step)) {
                 env.insert(loop_var.clone(), j);
@@ -2017,6 +2088,13 @@ fn run_unrolled(
                 }
             }
             SmtPropKind::BoundedEventually(n) => {
+                // Task 8D: a one-shot BE whose body references trigger_prev is
+                // triggered at sample 0, which has no pre-trigger sample - the
+                // single instance is VACUOUSLY SATISFIED, so no violation is
+                // possible and the check is skipped entirely.
+                if prop.has_trigger_prev {
+                    continue;
+                }
                 // One-shot from sample 0: f within [0, n-1]. A window that
                 // exceeds the horizon (or is next-clipped short of it) is still
                 // pending - no violation claim. `prop.formula` IS the body f

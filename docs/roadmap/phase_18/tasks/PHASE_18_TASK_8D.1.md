@@ -184,8 +184,12 @@ unreachable".
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| Grammar-model syncs pulled forward from 8D.7 (user-approved) | The non-goal "no grammar-model / IDE / schema sync" conflicts with exit criterion 7 (`cargo test` green): adding `trigger`/`trigger_prev` to KEYWORDS mechanically breaks three `info_format_test` tests (every KEYWORDS entry must be a quoted terminal in the EBNF model - `keywords_appear_as_terminals_in_model`, `spec_rfs_md_pins_all_rules_and_keywords`, `spec_rfs_plantuml_pins_structure`) and `utils_test::ide_grammar_valid_json_and_covers_all_keywords` (substring drift guard) - the exact 8C -> 8D.6 stale-grammar-model cluster recurrence. Pulled forward ONLY the two mechanical syncs: the EBNF value_at rule's designator Choice (`now \| prev` -> all four terminals, comment states EBNF does not express the scoping rule) and the IDE keyword match (`\\b(now\|prev)\\b` -> all four - syntax coloring, advertises no form). The genuine form-advertising surfaces (spec-json time enum in `info_format/mod.rs`, committed `json_schema_ci` schema) have no test dependency yet and stay in 8D.7 as planned. |
+| `#[allow(dead_code)]` on the forward-landed walker | `expr_uses_value_at_trigger_prev` has no consumer until 8D.2/8D.3 (the scoping rejection uses the combined `expr_uses_value_at_trigger`), so clippy flags it - a NEW warning, which exit criterion 7 forbids. The task file explicitly lands the walker here ("keeps each engine subtask free of validator edits"), so it carries a cited `#[allow(dead_code)]` that goes with the first consumer. No precedent for this idiom in src/lang or src/mc - recorded so 8D.2 removes it rather than adding another allow. |
+| Fifth rejected-shape pin added (strict reading) | The exit criteria list FIVE rejected shapes, but the branch hint's `task8d_trigger_rejected_outside_obligation_bodies` array covered only four - the strict-reading case (a BE buried under an And in the consequent, `A -> (be[N](B) && C)`) was missing even though the branch's validator code handles it. Added as a fifth pin; re-deriving against the exit criteria rather than the branch caught the gap. |
 
 ### Changes in design decisions (optional)
+- None - the corrections change no semantics: the scoping rule, the pinned diagnostic, and the walker behavior stand verbatim as written in Goal/Context.
 
 ## Other information
 - The strict consequent reading (`A -> (be[N](B) && C)` does NOT define a trigger for

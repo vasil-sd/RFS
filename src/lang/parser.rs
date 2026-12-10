@@ -45,6 +45,8 @@ pub const KEYWORDS: &[&str] = &[
     "set",
     "terminal",
     "transition",
+    "trigger",
+    "trigger_prev",
     "true",
     "until",
     "value_at",
@@ -1362,22 +1364,26 @@ fn primary_expr(i: &str) -> IResult<&str, Expr> {
     if let Ok((i2, _)) = soft_keyword(i, "false") {
         return Ok((i2, Expr::Bool { value: false }));
     }
-    // Task 8C: sample-designated evaluation `value_at(time, expr)`. `time` is
-    // one of the keywords `now` / `prev` (task 8D adds `trigger` /
-    // `trigger_prev`). The inner is a FULL expression (parsed by `expr`), so it
-    // may itself be compound - parentheses around the whole call are inherited
-    // from the caller's precedence handling.
+    // Task 8C + 8D: sample-designated evaluation `value_at(time, expr)`. `time`
+    // is one of the keywords `now` / `prev` / `trigger` / `trigger_prev`. The
+    // inner is a FULL expression (parsed by `expr`), so it may itself be
+    // compound - parentheses around the whole call are inherited from the
+    // caller's precedence handling. (`trigger`/`trigger_prev` are additionally
+    // subject to the validator's obligation-scoping rule, task 8D.)
     if let Ok((i2, _)) = soft_keyword(i, "value_at") {
         let (i3, _) = p_space0(i2)?;
         let (i4, _) = p_tag("(", i3)?;
         let (i5, _) = p_space0(i4)?;
-        // `time` is one of the keywords `now` / `prev` (task 8D adds
-        // `trigger` / `trigger_prev`). Any other token is a syntax error at the
-        // time position.
+        // `time` is one of the four designator keywords. Any other token is a
+        // syntax error at the time position.
         let (i_t, time) = if let Ok((i_t, _)) = soft_keyword(i5, "now") {
             (i_t, ValueAtTime::Now)
         } else if let Ok((i_t, _)) = soft_keyword(i5, "prev") {
             (i_t, ValueAtTime::Prev)
+        } else if let Ok((i_t, _)) = soft_keyword(i5, "trigger") {
+            (i_t, ValueAtTime::Trigger)
+        } else if let Ok((i_t, _)) = soft_keyword(i5, "trigger_prev") {
+            (i_t, ValueAtTime::TriggerPrev)
         } else {
             return Err(syntax_err(i5));
         };

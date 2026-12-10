@@ -995,7 +995,10 @@ pub fn type_formula(
     // flow - the use references the trigger-time capture), but binds introduced
     // inside never escape it.
     let mut bound: HashMap<String, BoundInfo> = HashMap::new();
-    type_formula_dom(f, module, env, &mut bound, warns)
+    // Task 8D: a top-level one-shot `bounded_eventually[N]` has a trigger sample
+    // (sample 0) - its body is an obligation body. Every other top form has none.
+    let trig = matches!(f, Formula::BoundedEventually { .. });
+    type_formula_dom(f, module, env, &mut bound, warns, trig)
 }
 
 /// The evaluation-order-dominance walk (task 5B, extended to cross-sample uses by
@@ -1006,15 +1009,32 @@ pub fn type_formula(
 /// antecedents, and reset across `Or` boundaries where a bind cannot reach.
 /// Temporal nodes pass the outer bindings INTO their bodies (outside-in) but
 /// discard any captures introduced inside (the inside-out barrier).
+///
+/// Task 8D: `trig` is true at positions where a TRIGGER SAMPLE is defined -
+/// inside the body of a `bounded_eventually[N]` or `always` that is the direct
+/// consequent of an implication (`A -> be[N](B)` / `A -> always(B)`, including
+/// always-wrapped reactive forms), or inside a top-level one-shot BE (trigger =
+/// sample 0). The flag is inherited by the obligation body's whole subtree;
+/// everywhere else there is no trigger sample and `value_at(trigger, ...)` /
+/// `value_at(trigger_prev, ...)` are rejected.
 fn type_formula_dom(
     f: &Formula,
     module: &Module,
     env: &Env,
     bound: &mut HashMap<String, BoundInfo>,
     warns: &mut Vec<String>,
+    trig: bool,
 ) -> Result<(), String> {
     match f {
         Formula::Expr { expr } => {
+            // Task 8D: the obligation-scoping rule - a trigger reference outside
+            // an obligation body has no referent (no antecedent anchors a
+            // trigger sample there).
+            if !trig && expr_uses_value_at_trigger(expr) {
+                return Err(
+                    "value_at(trigger, ...) / value_at(trigger_prev, ...) are only defined inside an obligation body - a bounded_eventually[N] or always consequent of an implication, or a top-level bounded_eventually (trigger sample 0); no trigger sample exists here".into(),
+                );
+            }
             // Type the expression with the currently-bound names populated so
             // `resolve_path` finds them (type identity is enforced at the bind /
             // constraint sites, not here).
@@ -1034,24 +1054,39 @@ fn type_formula_dom(
         // result is what it is, independent of any inner capture). Walk a clone.
         Formula::Not { inner } => {
             let mut inner_bound = bound.clone();
-            type_formula_dom(inner, module, env, &mut inner_bound, warns)
+            type_formula_dom(inner, module, env, &mut inner_bound, warns, trig)
         }
-        // `And` / `Implies`: left-to-right. The right side is evaluated only after
-        // the left held (Implies' consequent only when the antecedent matched), so
-        // every bind the left established dominates the right. Walk left (extending
-        // `bound`), then right with the extended set.
-        Formula::And { left, right } | Formula::Implies { left, right } => {
-            type_formula_dom(left, module, env, bound, warns)?;
-            type_formula_dom(right, module, env, bound, warns)
+        // `And`: left-to-right. The right side is evaluated only after the left
+        // held, so every bind the left established dominates the right. Walk left
+        // (extending `bound`), then right with the extended set. The trigger
+        // context flows through unchanged.
+        Formula::And { left, right } => {
+            type_formula_dom(left, module, env, bound, warns, trig)?;
+            type_formula_dom(right, module, env, bound, warns, trig)
+        }
+        // `Implies`: left-to-right as for And. Task 8D: when the consequent is
+        // DIRECTLY a `bounded_eventually[N]` or `always`, its body is an
+        // obligation body - the trigger sample is the antecedent's sample, so the
+        // body walks with `trig = true`. Any other consequent shape keeps the
+        // outer context (a BE buried under an And in the consequent is not "the
+        // consequent" - strict reading of the scoping rule).
+        Formula::Implies { left, right } => {
+            type_formula_dom(left, module, env, bound, warns, trig)?;
+            match &**right {
+                Formula::BoundedEventually { inner, .. } | Formula::Always { inner } => {
+                    type_formula_dom(inner, module, env, bound, warns, true)
+                }
+                other => type_formula_dom(other, module, env, bound, warns, trig),
+            }
         }
         // `Or`: the right side is reached only when the left FAILED (short-circuit),
         // so a bind in the left never dominates the right. Walk each side with its
         // own copy of the OUTER bindings; neither side's captures leak to the other.
         Formula::Or { left, right } => {
             let mut l_bound = bound.clone();
-            type_formula_dom(left, module, env, &mut l_bound, warns)?;
+            type_formula_dom(left, module, env, &mut l_bound, warns, trig)?;
             let mut r_bound = bound.clone();
-            type_formula_dom(right, module, env, &mut r_bound, warns)
+            type_formula_dom(right, module, env, &mut r_bound, warns, trig)
         }
         // Temporal nodes (task 8B): the V1 co-evaluation gate is deleted - outer
         // bindings flow INTO the body (outside-in: a use inside references the
@@ -1071,7 +1106,10 @@ fn type_formula_dom(
             for info in inner_bound.values_mut() {
                 info.barriered = true;
             }
-            type_formula_dom(inner, module, env, &mut inner_bound, warns)
+            // Task 8D: the trigger context is inherited by the whole subtree of
+            // an obligation body (a next/until/nested-temporal inside the body
+            // still refers to the same trigger sample).
+            type_formula_dom(inner, module, env, &mut inner_bound, warns, trig)
         }
         // `Until`: both operands sit under the temporal node and see the outer
         // bindings (outside-in), but neither operand's captures leak to the other
@@ -1083,12 +1121,12 @@ fn type_formula_dom(
             for info in l_bound.values_mut() {
                 info.barriered = true;
             }
-            type_formula_dom(left, module, env, &mut l_bound, warns)?;
+            type_formula_dom(left, module, env, &mut l_bound, warns, trig)?;
             let mut r_bound = bound.clone();
             for info in r_bound.values_mut() {
                 info.barriered = true;
             }
-            type_formula_dom(right, module, env, &mut r_bound, warns)
+            type_formula_dom(right, module, env, &mut r_bound, warns, trig)
         }
     }
 }
@@ -1330,6 +1368,48 @@ pub(crate) fn expr_uses_value_at_prev(e: &Expr) -> bool {
             expr_uses_value_at_prev(left) || expr_uses_value_at_prev(right)
         }
         Expr::Cast { expr, .. } => expr_uses_value_at_prev(expr),
+        _ => false,
+    }
+}
+
+/// Task 8D: true when the expression contains a `value_at(trigger, ...)` or
+/// `value_at(trigger_prev, ...)` node. Used to enforce the obligation-scoping
+/// rule - these designators need a trigger sample, which exists only inside an
+/// obligation body (a BE/always implication consequent or a top-level one-shot
+/// BE).
+pub(crate) fn expr_uses_value_at_trigger(e: &Expr) -> bool {
+    match e {
+        Expr::ValueAt { time, inner } => {
+            matches!(time, ValueAtTime::Trigger | ValueAtTime::TriggerPrev)
+                || expr_uses_value_at_trigger(inner)
+        }
+        Expr::Unary { expr, .. } => expr_uses_value_at_trigger(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_uses_value_at_trigger(left) || expr_uses_value_at_trigger(right)
+        }
+        Expr::Cast { expr, .. } => expr_uses_value_at_trigger(expr),
+        _ => false,
+    }
+}
+
+/// Task 8D: true when the expression contains a `value_at(trigger_prev, ...)`
+/// node (the `trigger` designator is well-defined at sample 0 - it reads the
+/// initial configuration - so it does not count). Used to flag obligation
+/// instances whose trigger-at-sample-0 case is vacuously satisfied.
+/// Landed ahead of its consumers (task 8D.2's `has_trigger_prev` flags and
+/// task 8D.3's vacuity gates) so those engine subtasks stay free of validator
+/// edits - the allow goes with them when the first consumer lands.
+#[allow(dead_code)]
+pub(crate) fn expr_uses_value_at_trigger_prev(e: &Expr) -> bool {
+    match e {
+        Expr::ValueAt { time, inner } => {
+            matches!(time, ValueAtTime::TriggerPrev) || expr_uses_value_at_trigger_prev(inner)
+        }
+        Expr::Unary { expr, .. } => expr_uses_value_at_trigger_prev(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_uses_value_at_trigger_prev(left) || expr_uses_value_at_trigger_prev(right)
+        }
+        Expr::Cast { expr, .. } => expr_uses_value_at_trigger_prev(expr),
         _ => false,
     }
 }
@@ -2755,18 +2835,98 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------------
+    // Task 8D: value_at(trigger / trigger_prev, expr) - obligation scoping.
+    // ------------------------------------------------------------------
+
+    const TRIG_SCOPING_ERR: &str = "value_at(trigger, ...) / value_at(trigger_prev, ...) are only defined inside an obligation body - a bounded_eventually[N] or always consequent of an implication, or a top-level bounded_eventually (trigger sample 0); no trigger sample exists here";
+
     #[test]
-    fn task8c_trigger_designators_do_not_parse_yet() {
-        // trigger / trigger_prev are not keywords until task 8D - a syntax error.
+    fn task8d_trigger_designators_parse() {
+        // The 8C "does not parse yet" pin is retired: both designators are
+        // keywords now. Legality is the validator's job (the scoping rule).
         for t in ["trigger", "trigger_prev"] {
             let src = format!(
-                "module m {{ enum State {{ A }} initial A event E output O var c: bit<8> init 0 prop p : always (value_at({t}, c) == 0) ; transition A on E {{ next A; emit O; }} }}"
+                "module m {{ enum State {{ A }} initial A event E output O var c: bit<8> init 0 prop p : bounded_eventually[3](value_at({t}, c) == 0) ; transition A on E {{ next A; emit O; }} }}"
             );
             assert!(
-                parse_source(&src).is_err(),
-                "value_at({t}, ...) must not parse yet (task 8D): {src}"
+                parse_source(&src).is_ok(),
+                "value_at({t}, ...) must parse (task 8D): {src}"
             );
         }
+    }
+
+    #[test]
+    fn task8d_trigger_valid_in_obligation_bodies() {
+        // Every shape where a trigger sample is defined validates - both
+        // designators, in BE consequents (plain and always-wrapped reactive),
+        // persistent always consequents, and the top-level one-shot BE. A
+        // trigger expression types as its inner's type (the comparisons below
+        // pin that: x/c are bit<8>, state is the enum).
+        let ok = [
+            // A -> be[N](B): the implication consequent BE body.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O var c: bit<8> init 0 prop p : always (input_is(E(V(x))) -> bounded_eventually[3](x == value_at(trigger, c))) ; transition A on E(V(x)) { next A; set c = x; emit O; } }",
+            // trigger_prev in the same shape.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O var c: bit<8> init 0 prop p : always (input_is(E(V(x))) -> bounded_eventually[3](value_at(trigger_prev, c) == value_at(trigger, c))) ; transition A on E(V(x)) { next A; set c = x; emit O; } }",
+            // A -> always(B): the persistent always consequent.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O var c: bit<8> init 0 prop p : always (input_is(E(V(x))) -> always(c == value_at(trigger, c))) ; transition A on E(V(x)) { next A; set c = x; emit O; } }",
+            // Top-level one-shot BE: trigger = sample 0.
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 5 prop p : bounded_eventually[3](c == value_at(trigger, c)) ; transition A on E { next A; emit O; } }",
+            // Nested under a next inside the obligation body (the trigger
+            // context is inherited by the whole subtree).
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O var c: bit<8> init 0 prop p : always (input_is(E(V(x))) -> bounded_eventually[3](next(c == value_at(trigger, c)))) ; transition A on E(V(x)) { next A; set c = x; emit O; } }",
+        ];
+        for src in ok {
+            let m = module_from(src);
+            assert!(
+                validate_module(&m).is_empty(),
+                "obligation-body trigger form must validate: {src} -> {:?}",
+                validate_module(&m)
+            );
+        }
+    }
+
+    #[test]
+    fn task8d_trigger_rejected_outside_obligation_bodies() {
+        // Every shape with NO trigger sample is rejected with the pinned
+        // diagnostic: bare top level, under a plain always without an
+        // implication, inside until operands, under a top-level next, and a BE
+        // buried under another constructor in the consequent (strict reading -
+        // the consequent must BE the temporal node, not merely contain one).
+        let bad = [
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : value_at(trigger, c) == 0 ; transition A on E { next A; emit O; } }",
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : always (value_at(trigger_prev, c) == 0) ; transition A on E { next A; emit O; } }",
+            "module m { enum State { A, B } initial A event E output O var c: bit<8> init 0 prop p : (value_at(trigger, c) == 0) until (state == B) ; transition A on E { next B; emit O; } }",
+            "module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : next (value_at(trigger, c) == 0) ; transition A on E { next A; emit O; } }",
+            // BE buried under an And in the consequent: the consequent is the
+            // And, not the BE - no trigger sample for the buried body.
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O var c: bit<8> init 0 prop p : always (input_is(E(V(x))) -> (bounded_eventually[3](x == value_at(trigger, c)) && output_has(O))) ; transition A on E(V(x)) { next A; set c = x; emit O; } }",
+        ];
+        for src in bad {
+            let m = module_from(src);
+            assert!(
+                validate_module(&m)
+                    .iter()
+                    .any(|e| e.message.ends_with(TRIG_SCOPING_ERR)),
+                "non-obligation trigger form must be rejected with the scoping diagnostic: {src} -> {:?}",
+                validate_module(&m)
+            );
+        }
+    }
+
+    #[test]
+    fn task8d_nested_value_at_trigger_is_rejected() {
+        // The 8C no-nesting check covers all four designators - re-pinned for
+        // trigger inside an obligation body.
+        let m = module_from(
+            "module m { enum State { A } initial A event E(V(x: bit<8>)) output O var c: bit<8> init 0 prop p : always (input_is(E(V(x))) -> bounded_eventually[3](value_at(trigger, value_at(prev, c)) == x)) ; transition A on E(V(x)) { next A; set c = x; emit O; } }",
+        );
+        let errs = validate_module(&m);
+        assert!(
+            errs.iter().any(|e| e.message
+                == "module 'm' property 'p': nested value_at is not allowed - each value_at is a single-step reference"),
+            "nested value_at(trigger, ...) must be rejected with the pinned diagnostic: {errs:?}"
+        );
     }
 
     #[test]

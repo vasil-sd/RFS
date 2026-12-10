@@ -377,7 +377,7 @@
           "name": "support.function.sample.rfs"
         },
         {
-          "match": "\\b(now|prev)\\b",
+          "match": "\\b(now|prev|trigger|trigger_prev)\\b",
           "name": "keyword.other.sample.rfs"
         },
         {

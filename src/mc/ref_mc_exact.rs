@@ -82,7 +82,7 @@ fn bnode_key(n: &BNode, module: &Module, mon_specs: &[&Mon]) -> CfgKey {
             .mons
             .iter()
             .zip(mon_specs.iter())
-            .map(|(st, sp)| mon_key(st, sp))
+            .map(|(st, sp)| mon_key(st, sp, module))
             .collect(),
     }
 }
@@ -133,6 +133,10 @@ pub(crate) fn match_effects_all(
             bind_types,
             prev_state: None,
             prev_vars: None,
+            trig_state: None,
+            trig_vars: None,
+            trig_prev_state: None,
+            trig_prev_vars: None,
         };
         if let Some(g) = &t.guard {
             // Validated specs always evaluate; an internal failure means "no
@@ -212,6 +216,10 @@ pub(crate) fn match_effects_all(
                 bind_types: HashMap::new(),
                 prev_state: None,
                 prev_vars: None,
+                trig_state: None,
+                trig_vars: None,
+                trig_prev_state: None,
+                trig_prev_vars: None,
             };
             let mut outputs: Vec<OutputVal> = Vec::new();
             let mut ok = true;
@@ -581,7 +589,7 @@ pub(crate) fn run(module: &Module, cfg: &RefConfig) -> Result<RefResult, String>
                         .mons
                         .iter()
                         .zip(mon_specs.iter())
-                        .map(|(st, sp)| mon_key(st, sp))
+                        .map(|(st, sp)| mon_key(st, sp, module))
                         .collect(),
                 );
                 break;
@@ -1424,6 +1432,10 @@ fn collect_min_labels(
             bind_types: HashMap::new(),
             prev_state: None,
             prev_vars: None,
+            trig_state: None,
+            trig_vars: None,
+            trig_prev_state: None,
+            trig_prev_vars: None,
         };
         init_vars.push(eval_expr(&v.init, &ctx)?);
     }

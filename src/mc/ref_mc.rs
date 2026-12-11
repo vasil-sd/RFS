@@ -359,6 +359,18 @@ pub struct EvalCtx<'a> {
     /// is vacuous; the enclosing construct drops the check / omits the disjunct).
     pub prev_state: Option<Val>,
     pub prev_vars: Option<HashMap<String, Val>>,
+    /// Task 8D: the enclosing obligation's TRIGGER SAMPLE valuation (state +
+    /// vars), or `None` outside an obligation body. `value_at(trigger, ...)`
+    /// evaluates its inner against this - the sample where the antecedent
+    /// held (the anchor), not the body's evaluation sample.
+    pub trig_state: Option<Val>,
+    pub trig_vars: Option<HashMap<String, Val>>,
+    /// Task 8D: the PRE-TRIGGER configuration (the sample before the trigger
+    /// sample). `None` when the trigger fired at sample 0 (no such sample -
+    /// the enclosing instance is vacuously satisfied) or outside an obligation
+    /// body. `value_at(trigger_prev, ...)` evaluates its inner against this.
+    pub trig_prev_state: Option<Val>,
+    pub trig_prev_vars: Option<HashMap<String, Val>>,
 }
 
 pub(crate) fn mask(w: u32) -> u128 {
@@ -432,7 +444,7 @@ pub(crate) fn eval_expr(e: &Expr, ctx: &EvalCtx) -> Result<Val, String> {
         // is no previous sample - the reference is vacuous; the enclosing
         // construct handles it (universal checks drop anchor 0, BE disjuncts at
         // sample 0 are omitted), so we render a neutral value of the inner's
-        // type to keep the term well-typed. `trigger`/`trigger_prev` are task 8D.
+        // type to keep the term well-typed.
         Expr::ValueAt { time, inner } => match time {
             ValueAtTime::Now => eval_expr(inner, ctx),
             ValueAtTime::Prev => match (&ctx.prev_state, &ctx.prev_vars) {
@@ -447,14 +459,64 @@ pub(crate) fn eval_expr(e: &Expr, ctx: &EvalCtx) -> Result<Val, String> {
                         // value_at), so the sub-context carries no prev of its own.
                         prev_state: None,
                         prev_vars: None,
+                        trig_state: None,
+                        trig_vars: None,
+                        trig_prev_state: None,
+                        trig_prev_vars: None,
                     };
                     eval_expr(inner, &pctx)
                 }
                 _ => Ok(neutral_val(&ty, ctx.module)),
             },
-            ValueAtTime::Trigger | ValueAtTime::TriggerPrev => Err(
-                "value_at(trigger, ...) / value_at(trigger_prev, ...) are not yet implemented (task 8D)".into(),
-            ),
+            // Task 8D: `trigger` evaluates the inner against the enclosing
+            // obligation's TRIGGER SAMPLE valuation (the anchor - the sample
+            // where the antecedent held); `trigger_prev` against the sample
+            // BEFORE it. Binds resolve as usual (they are trigger-step aliases
+            // already). A missing trigger snapshot is unreachable for validated
+            // specs (the validator's scoping rule rejects the form outside an
+            // obligation body) - error loudly if hit. A missing PRE-TRIGGER
+            // snapshot means the trigger fired at sample 0, where the enclosing
+            // instance is vacuously satisfied - render the neutral value to
+            // keep the term well-typed (mirrors the SMT anchor-0 rendering and
+            // 8C's neutral_val contract).
+            ValueAtTime::Trigger => match (&ctx.trig_state, &ctx.trig_vars) {
+                (Some(ts), Some(tv)) => {
+                    let tctx = EvalCtx {
+                        module: ctx.module,
+                        state: ts.clone(),
+                        vars: tv.clone(),
+                        binds: ctx.binds.clone(),
+                        bind_types: ctx.bind_types.clone(),
+                        prev_state: None,
+                        prev_vars: None,
+                        trig_state: None,
+                        trig_vars: None,
+                        trig_prev_state: None,
+                        trig_prev_vars: None,
+                    };
+                    eval_expr(inner, &tctx)
+                }
+                _ => Err("value_at(trigger, ...) outside an obligation body".into()),
+            },
+            ValueAtTime::TriggerPrev => match (&ctx.trig_prev_state, &ctx.trig_prev_vars) {
+                (Some(ps), Some(pv)) => {
+                    let pctx = EvalCtx {
+                        module: ctx.module,
+                        state: ps.clone(),
+                        vars: pv.clone(),
+                        binds: ctx.binds.clone(),
+                        bind_types: ctx.bind_types.clone(),
+                        prev_state: None,
+                        prev_vars: None,
+                        trig_state: None,
+                        trig_vars: None,
+                        trig_prev_state: None,
+                        trig_prev_vars: None,
+                    };
+                    eval_expr(inner, &pctx)
+                }
+                _ => Ok(neutral_val(&ty, ctx.module)),
+            },
         },
         Expr::Int { value } => Ok(Val::Bit(*value)),
         Expr::Bool { value } => Ok(Val::Bool(*value)),
@@ -685,7 +747,56 @@ impl Sample {
             bind_types: HashMap::new(),
             prev_state,
             prev_vars,
+            // Task 8D: trigger snapshots are threaded by the monitor stepper
+            // (mon_step_env), never by a bare sample evaluation.
+            trig_state: None,
+            trig_vars: None,
+            trig_prev_state: None,
+            trig_prev_vars: None,
         }
+    }
+
+    /// Task 8D: build the evaluation context for an obligation-body signal -
+    /// the sample's own valuation plus the trigger snapshots (state index +
+    /// var-valuation pairs, declaration order) threaded by the monitor.
+    fn eval_ctx_trig<'a>(
+        &self,
+        module: &'a Module,
+        trig_cfg: &Option<(usize, Vec<Val>)>,
+        trig_prev_cfg: &Option<(usize, Vec<Val>)>,
+    ) -> EvalCtx<'a> {
+        let mut ctx = self.eval_ctx(module);
+        if let Some((ts, tv)) = trig_cfg {
+            ctx.trig_state = module
+                .enums
+                .iter()
+                .find(|e| e.name == "State")
+                .map(|en| Val::Enum(en.variants[*ts].clone()));
+            ctx.trig_vars = Some(
+                module
+                    .vars
+                    .iter()
+                    .zip(tv.iter())
+                    .map(|(v, val)| (v.name.clone(), val.clone()))
+                    .collect(),
+            );
+        }
+        if let Some((ps, pv)) = trig_prev_cfg {
+            ctx.trig_prev_state = module
+                .enums
+                .iter()
+                .find(|e| e.name == "State")
+                .map(|en| Val::Enum(en.variants[*ps].clone()));
+            ctx.trig_prev_vars = Some(
+                module
+                    .vars
+                    .iter()
+                    .zip(pv.iter())
+                    .map(|(v, val)| (v.name.clone(), val.clone()))
+                    .collect(),
+            );
+        }
+        ctx
     }
 }
 
@@ -696,23 +807,31 @@ impl Sample {
 pub(crate) fn eval_sig(sig: &Sig, s: &Sample, module: &Module) -> Result<bool, String> {
     let mut binds: HashMap<String, Val> = HashMap::new();
     let mut bind_types: HashMap<String, Type> = HashMap::new();
-    eval_sig_b(sig, s, module, &mut binds, &mut bind_types)
+    // Task 8D: a bare signal evaluation has no enclosing obligation - trigger
+    // snapshots are absent (a trigger reference here is unreachable: the
+    // validator's scoping rule rejects it outside an obligation body).
+    eval_sig_b(sig, s, module, &mut binds, &mut bind_types, &None, &None)
 }
 
 /// The binding-threading signal evaluation (task 5B). `binds`/`bind_types` carry
 /// the payload values captured by dominating `input_is` atoms at this sample; an
 /// expression use resolves them through [`EvalCtx::binds`]/[`EvalCtx::bind_types`].
+/// Task 8D: `trig_cfg`/`trig_prev_cfg` carry the enclosing obligation's trigger
+/// snapshots (None outside an obligation body) so `value_at(trigger, ...)` /
+/// `value_at(trigger_prev, ...)` resolve against them.
 fn eval_sig_b(
     sig: &Sig,
     s: &Sample,
     module: &Module,
     binds: &mut HashMap<String, Val>,
     bind_types: &mut HashMap<String, Type>,
+    trig_cfg: &Option<(usize, Vec<Val>)>,
+    trig_prev_cfg: &Option<(usize, Vec<Val>)>,
 ) -> Result<bool, String> {
     match sig {
         Sig::True => Ok(true),
         Sig::Var(e) => {
-            let mut ctx = s.eval_ctx(module);
+            let mut ctx = s.eval_ctx_trig(module, trig_cfg, trig_prev_cfg);
             ctx.binds = binds.clone();
             ctx.bind_types = bind_types.clone();
             bool_of(&eval_expr(e, &ctx)?)
@@ -729,35 +848,43 @@ fn eval_sig_b(
             // is reached when the Not result is what it is) - evaluate on a clone.
             let mut nb = binds.clone();
             let mut nt = bind_types.clone();
-            Ok(!eval_sig_b(a, s, module, &mut nb, &mut nt)?)
+            Ok(!eval_sig_b(
+                a,
+                s,
+                module,
+                &mut nb,
+                &mut nt,
+                trig_cfg,
+                trig_prev_cfg,
+            )?)
         }
         Sig::And(a, b) => {
             // Left-to-right with capture: a's captures extend the environment that b
             // sees; short-circuit false means b (and any use it holds) is not reached.
-            if !eval_sig_b(a, s, module, binds, bind_types)? {
+            if !eval_sig_b(a, s, module, binds, bind_types, trig_cfg, trig_prev_cfg)? {
                 return Ok(false);
             }
-            eval_sig_b(b, s, module, binds, bind_types)
+            eval_sig_b(b, s, module, binds, bind_types, trig_cfg, trig_prev_cfg)
         }
         Sig::Or(a, b) => {
             // b is reached only when a FAILED, so a's captures never reach b - each
             // side evaluates on its own copy of the outer environment.
             let mut ab = binds.clone();
             let mut at = bind_types.clone();
-            if eval_sig_b(a, s, module, &mut ab, &mut at)? {
+            if eval_sig_b(a, s, module, &mut ab, &mut at, trig_cfg, trig_prev_cfg)? {
                 return Ok(true);
             }
             let mut bb = binds.clone();
             let mut bt = bind_types.clone();
-            eval_sig_b(b, s, module, &mut bb, &mut bt)
+            eval_sig_b(b, s, module, &mut bb, &mut bt, trig_cfg, trig_prev_cfg)
         }
         Sig::Implies(a, b) => {
             // The consequent is evaluated only when the antecedent held, so every
             // bind the antecedent established dominates the consequent (task 5B).
-            if !eval_sig_b(a, s, module, binds, bind_types)? {
+            if !eval_sig_b(a, s, module, binds, bind_types, trig_cfg, trig_prev_cfg)? {
                 return Ok(true);
             }
-            eval_sig_b(b, s, module, binds, bind_types)
+            eval_sig_b(b, s, module, binds, bind_types, trig_cfg, trig_prev_cfg)
         }
     }
 }
@@ -1023,6 +1150,13 @@ pub(crate) enum Mon {
         /// (reconstructs the snapshot's type map in [`mon_from_key`]).
         bind_field_types: Vec<Type>,
         bind_enum_variants: Vec<Vec<String>>,
+        /// Task 8D: true when the body references `value_at(trigger_prev, ...)`
+        /// - an instance triggered at sample 0 has no pre-trigger sample and is
+        /// VACUOUSLY SATISFIED (born satisfied; it never starts a countdown).
+        /// Counts ONLY trigger_prev: a body using only `trigger` is well-defined
+        /// at sample 0 (it reads the initial configuration).
+        #[allow(clippy::doc_lazy_continuation)]
+        has_trigger_prev: bool,
     },
     /// Task 8B: `trig -> always inner` - once the trigger fires at sample i
     /// (snapshotting its captures over the flowing environment), `inner` is
@@ -1039,6 +1173,10 @@ pub(crate) enum Mon {
         bind_names: Vec<String>,
         bind_field_types: Vec<Type>,
         bind_enum_variants: Vec<Vec<String>>,
+        /// Task 8D: true when the inner subtree references
+        /// `value_at(trigger_prev, ...)` - an activation at sample 0 has no
+        /// pre-trigger sample and is VACUOUSLY SATISFIED (never activates).
+        has_trigger_prev: bool,
     },
     And(Vec<Mon>),
     Or(Vec<Mon>),
@@ -1281,6 +1419,70 @@ fn sig_uses_prev(sig: &Sig) -> bool {
     }
 }
 
+/// Task 8D: true when a signal contains a `value_at(trigger, ...)` or
+/// `value_at(trigger_prev, ...)` anywhere - the flag that gates the trigger
+/// snapshot words in the configuration key (trigger-free monitors contribute
+/// no trig words; their keys stay byte-identical to pre-8D). Counts BOTH
+/// designators: a body using only `trigger` still needs its trigger-sample
+/// valuation in the key (two pending obligations differing only in that
+/// valuation must not merge).
+fn sig_uses_trigger(sig: &Sig) -> bool {
+    match sig {
+        Sig::Var(e) => crate::lang::validator::expr_uses_value_at_trigger(e),
+        Sig::Not(i) => sig_uses_trigger(i),
+        Sig::And(l, r) | Sig::Or(l, r) | Sig::Implies(l, r) => {
+            sig_uses_trigger(l) || sig_uses_trigger(r)
+        }
+        Sig::InputIs(_) | Sig::OutputHas(_) | Sig::True => false,
+    }
+}
+
+/// Task 8D: true when a signal contains a `value_at(trigger_prev, ...)`
+/// anywhere - the vacuity flag (an instance triggered at sample 0 with such a
+/// reference is born satisfied). Distinct from [`sig_uses_trigger`]: it counts
+/// ONLY trigger_prev.
+fn sig_uses_trigger_prev(sig: &Sig) -> bool {
+    match sig {
+        Sig::Var(e) => crate::lang::validator::expr_uses_value_at_trigger_prev(e),
+        Sig::Not(i) => sig_uses_trigger_prev(i),
+        Sig::And(l, r) | Sig::Or(l, r) | Sig::Implies(l, r) => {
+            sig_uses_trigger_prev(l) || sig_uses_trigger_prev(r)
+        }
+        Sig::InputIs(_) | Sig::OutputHas(_) | Sig::True => false,
+    }
+}
+
+/// Task 8D: true when any signal in a monitor subtree references
+/// `value_at(trigger, ...)` or `value_at(trigger_prev, ...)` - the key-gating
+/// flag for [`Mon::Persistent`] (the activation snapshots are carried state
+/// for the whole inner subtree).
+fn mon_uses_trigger(mon: &Mon) -> bool {
+    match mon {
+        Mon::Check { expr, .. } => sig_uses_trigger(expr),
+        Mon::Delayed { ant, cons, .. } => sig_uses_trigger(ant) || sig_uses_trigger(cons),
+        Mon::Obligation { trig, body, .. } => sig_uses_trigger(trig) || sig_uses_trigger(body),
+        Mon::Persistent { trig, inner, .. } => sig_uses_trigger(trig) || mon_uses_trigger(inner),
+        Mon::And(ms) | Mon::Or(ms) => ms.iter().any(mon_uses_trigger),
+    }
+}
+
+/// Task 8D: true when any signal in a monitor subtree references
+/// `value_at(trigger_prev, ...)` - the vacuity flag for [`Mon::Persistent`]
+/// (an activation at sample 0 with such a reference is born satisfied).
+fn mon_uses_trigger_prev(mon: &Mon) -> bool {
+    match mon {
+        Mon::Check { expr, .. } => sig_uses_trigger_prev(expr),
+        Mon::Delayed { ant, cons, .. } => sig_uses_trigger_prev(ant) || sig_uses_trigger_prev(cons),
+        Mon::Obligation { trig, body, .. } => {
+            sig_uses_trigger_prev(trig) || sig_uses_trigger_prev(body)
+        }
+        Mon::Persistent { trig, inner, .. } => {
+            sig_uses_trigger_prev(trig) || mon_uses_trigger_prev(inner)
+        }
+        Mon::And(ms) | Mon::Or(ms) => ms.iter().any(mon_uses_trigger_prev),
+    }
+}
+
 pub(crate) fn compile_signal(f: &Formula) -> Option<Sig> {
     match f {
         Formula::Expr { expr } => Some(Sig::Var(expr.clone())),
@@ -1322,6 +1524,10 @@ fn compile_check(
                     to: Some(0),
                 }
             };
+            // Task 8D: a top-level one-shot BE triggers at sample 0 - if the
+            // body references trigger_prev there is no pre-trigger sample, so
+            // the single instance is vacuously satisfied.
+            let has_trigger_prev = sig_uses_trigger_prev(&body);
             Ok(Mon::Obligation {
                 bound: *bound,
                 trig: Sig::True,
@@ -1330,6 +1536,7 @@ fn compile_check(
                 bind_names: Vec::new(),
                 bind_field_types: Vec::new(),
                 bind_enum_variants: Vec::new(),
+                has_trigger_prev,
             })
         }
         Formula::Implies { left, right } => match right.as_ref() {
@@ -1352,6 +1559,9 @@ fn compile_check(
                 sig_used_names(&body, &mut used);
                 let (bind_names, bind_field_types, bind_enum_variants) =
                     filter_used(sig_bind_info(module, &trig), &used);
+                // Task 8D: an instance triggered at sample 0 with a
+                // trigger_prev reference in the body is vacuously satisfied.
+                let has_trigger_prev = sig_uses_trigger_prev(&body);
                 Ok(Mon::Obligation {
                     bound: *bound,
                     trig,
@@ -1360,6 +1570,7 @@ fn compile_check(
                     bind_names,
                     bind_field_types,
                     bind_enum_variants,
+                    has_trigger_prev,
                 })
             }
             Formula::Next { inner } => {
@@ -1404,6 +1615,9 @@ fn compile_check(
                 mon_used_names(&inner_mon, &mut used);
                 let (bind_names, bind_field_types, bind_enum_variants) =
                     filter_used(sig_bind_info(module, &trig), &used);
+                // Task 8D: an activation at sample 0 with a trigger_prev
+                // reference anywhere in the consequent is vacuously satisfied.
+                let has_trigger_prev = mon_uses_trigger_prev(&inner_mon);
                 Ok(Mon::Persistent {
                     trig,
                     inner: Box::new(inner_mon),
@@ -1411,6 +1625,7 @@ fn compile_check(
                     bind_names,
                     bind_field_types,
                     bind_enum_variants,
+                    has_trigger_prev,
                 })
             }
             _ => {
@@ -1564,6 +1779,14 @@ pub(crate) enum MonSt {
         /// Task 8B: the trigger-time snapshot (one per pending obligation -
         /// re-trigger while pending is ignored, so at most one lives).
         capture: Option<Capture>,
+        /// Task 8D: the trigger-sample configuration (state index + var
+        /// valuation, declaration order) - `value_at(trigger, ...)` in the body
+        /// reads this. None while no obligation is pending.
+        trig_cfg: Option<(usize, Vec<Val>)>,
+        /// Task 8D: the pre-trigger configuration (the sample before the
+        /// trigger). None when the trigger fired at sample 0 (no such sample -
+        /// the instance is vacuously satisfied) or while nothing is pending.
+        trig_prev_cfg: Option<(usize, Vec<Val>)>,
     },
     /// Task 8B: the persistent-always-consequent state. Once activated by the
     /// trigger, the inner monitor is checked at every later sample with the
@@ -1573,6 +1796,13 @@ pub(crate) enum MonSt {
         failed: bool,
         trigger_step: i64,
         capture: Option<Capture>,
+        /// Task 8D: the activation-sample configuration - `value_at(trigger, ...)`
+        /// anywhere in the inner subtree reads this (the trigger sample is the
+        /// activation sample, inherited by nested obligations).
+        trig_cfg: Option<(usize, Vec<Val>)>,
+        /// Task 8D: the pre-activation configuration (None when activated at
+        /// sample 0 - no such sample; the activation is vacuously satisfied).
+        trig_prev_cfg: Option<(usize, Vec<Val>)>,
         inner: Box<MonSt>,
     },
     And {
@@ -1613,12 +1843,16 @@ pub(crate) fn mon_init(spec: &Mon) -> MonSt {
             failed: false,
             trigger_step: -1,
             capture: None,
+            trig_cfg: None,
+            trig_prev_cfg: None,
         },
         Mon::Persistent { inner, .. } => MonSt::Persistent {
             activated: false,
             failed: false,
             trigger_step: -1,
             capture: None,
+            trig_cfg: None,
+            trig_prev_cfg: None,
             inner: Box::new(mon_init(inner)),
         },
         Mon::And(children) => MonSt::And {
@@ -1647,7 +1881,19 @@ pub(crate) fn mon_step(
 ) -> Result<bool, String> {
     let binds: HashMap<String, Val> = HashMap::new();
     let bind_types: HashMap<String, Type> = HashMap::new();
-    mon_step_env(st, spec, s, sample, module, &binds, &bind_types)
+    // Task 8D: no enclosing obligation at the top level - trigger snapshots
+    // are established by the first Persistent/Obligation node stepped.
+    mon_step_env(
+        st,
+        spec,
+        s,
+        sample,
+        module,
+        &binds,
+        &bind_types,
+        &None,
+        &None,
+    )
 }
 
 /// The capture-flowing step (task 8B). `binds`/`bind_types` carry the captures
@@ -1657,6 +1903,14 @@ pub(crate) fn mon_step(
 /// never leak across samples), and a node's own trigger/antecedent snapshot is
 /// the flowing env extended with its captures - the body/consequent at later
 /// samples resolves bound names against that trigger-time snapshot.
+/// Task 8D: `trig_cfg`/`trig_prev_cfg` carry the enclosing PERSISTENT's trigger
+/// snapshots (the activation sample + pre-activation configuration) - a trigger
+/// reference inside a nested obligation inherits them (the SMT rendering threads
+/// the same anchor through an always-consequent body). An Obligation's own body
+/// uses the flowing snapshots when present, else its own state's.
+// The two snapshot parameters are one logical pair (trigger + pre-trigger
+// configuration); splitting them into a struct would obscure the call sites.
+#[allow(clippy::too_many_arguments)]
 fn mon_step_env(
     st: &mut MonSt,
     spec: &Mon,
@@ -1665,6 +1919,8 @@ fn mon_step_env(
     module: &Module,
     binds: &HashMap<String, Val>,
     bind_types: &HashMap<String, Type>,
+    trig_cfg: &Option<(usize, Vec<Val>)>,
+    trig_prev_cfg: &Option<(usize, Vec<Val>)>,
 ) -> Result<bool, String> {
     match (st, spec) {
         (
@@ -1682,7 +1938,19 @@ fn mon_step_env(
             // next_depth trailing-anchor clipping: dropping an anchor can only
             // miss a violation, never create a false FAIL.
             let active = range.contains(s) && !(s == 0 && *has_prev);
-            let now = active && !eval_sig_b(expr, sample, module, &mut env, &mut envt)?;
+            // Task 8D: a check under a persistent-always consequent sees the
+            // activation's trigger snapshots (value_at(trigger, ...) reads the
+            // sample where the antecedent held).
+            let now = active
+                && !eval_sig_b(
+                    expr,
+                    sample,
+                    module,
+                    &mut env,
+                    &mut envt,
+                    trig_cfg,
+                    trig_prev_cfg,
+                )?;
             if now {
                 *failed = true;
             }
@@ -1711,13 +1979,32 @@ fn mon_step_env(
                         envt.insert(k.clone(), v.clone());
                     }
                 }
-                if !eval_sig_b(cons, sample, module, &mut env, &mut envt)? {
+                // Task 8D: trigger references resolve against the flowing
+                // snapshots (a delayed check under a persistent-always
+                // consequent inherits its anchor).
+                if !eval_sig_b(
+                    cons,
+                    sample,
+                    module,
+                    &mut env,
+                    &mut envt,
+                    trig_cfg,
+                    trig_prev_cfg,
+                )? {
                     *failed = true;
                 }
             }
             let mut env = binds.clone();
             let mut envt = bind_types.clone();
-            *prev_ant = eval_sig_b(ant, sample, module, &mut env, &mut envt)?;
+            *prev_ant = eval_sig_b(
+                ant,
+                sample,
+                module,
+                &mut env,
+                &mut envt,
+                trig_cfg,
+                trig_prev_cfg,
+            )?;
             *capture = if *prev_ant { Some((env, envt)) } else { None };
             Ok(*failed)
         }
@@ -1728,51 +2015,116 @@ fn mon_step_env(
                 failed,
                 trigger_step,
                 capture,
+                trig_cfg: st_trig,
+                trig_prev_cfg: st_trig_prev,
             },
             Mon::Obligation {
                 bound,
                 trig,
                 body,
                 range,
+                has_trigger_prev,
                 ..
             },
         ) => {
             if !*failed {
                 let mut env = binds.clone();
                 let mut envt = bind_types.clone();
-                let a = range.contains(s) && eval_sig_b(trig, sample, module, &mut env, &mut envt)?;
+                // Task 8D: the trigger signal itself may reference the enclosing
+                // persistent's trigger (a nested obligation under an always
+                // consequent) - evaluate it with the flowing snapshots.
+                let a = range.contains(s)
+                    && eval_sig_b(
+                        trig,
+                        sample,
+                        module,
+                        &mut env,
+                        &mut envt,
+                        trig_cfg,
+                        trig_prev_cfg,
+                    )?;
                 if *bound == 0 {
                     // Degenerate bound: the body must hold at the trigger sample
                     // - same-sample as the trigger (5B's case; no carried state).
-                    if a && !eval_sig_b(body, sample, module, &mut env, &mut envt)? {
-                        *failed = true;
-                        *trigger_step = s as i64;
+                    // Task 8D: the trigger snapshots are the current sample and
+                    // its previous one; an instance triggered at sample 0 with a
+                    // trigger_prev reference is VACUOUSLY SATISFIED (no
+                    // pre-trigger sample exists) - the check is skipped.
+                    if a {
+                        let own_trig = (sample.to_state, sample.vars.clone());
+                        let eff_trig: Option<(usize, Vec<Val>)> =
+                            trig_cfg.as_ref().cloned().or(Some(own_trig));
+                        let own_prev = sample.prev_state.zip(sample.prev_vars.clone());
+                        let eff_prev: Option<(usize, Vec<Val>)> =
+                            trig_prev_cfg.as_ref().cloned().or(own_prev);
+                        if !(*has_trigger_prev && eff_prev.is_none())
+                            && !eval_sig_b(
+                                body, sample, module, &mut env, &mut envt, &eff_trig, &eff_prev,
+                            )?
+                        {
+                            *failed = true;
+                            *trigger_step = s as i64;
+                        }
                     }
                 } else {
                     // The documented pending model (re-trigger while pending is
                     // ignored: the pending obligation has the earliest deadline).
                     if !*pending && a {
-                        *pending = true;
-                        *remaining = *bound;
-                        *trigger_step = s as i64;
-                        *capture = Some((env, envt)); // trigger-time snapshot (task 8B)
+                        // Task 8D: snapshot the trigger-sample configuration and
+                        // the pre-trigger configuration. Under an enclosing
+                        // persistent the flowing snapshots win (the trigger
+                        // reference inherits the outer anchor - the SMT rendering
+                        // threads the same anchor through the always body).
+                        let own_trig = Some((sample.to_state, sample.vars.clone()));
+                        let eff_trig = trig_cfg.as_ref().cloned().or(own_trig);
+                        let own_prev = sample.prev_state.zip(sample.prev_vars.clone());
+                        let eff_prev = trig_prev_cfg.as_ref().cloned().or(own_prev);
+                        // Vacuity: an instance triggered at sample 0 (no
+                        // pre-trigger sample) whose body references trigger_prev
+                        // is VACUOUSLY SATISFIED - it never starts a countdown.
+                        if !(*has_trigger_prev && eff_prev.is_none()) {
+                            *pending = true;
+                            *remaining = *bound;
+                            *trigger_step = s as i64;
+                            *capture = Some((env, envt)); // trigger-time snapshot (task 8B)
+                            *st_trig = eff_trig;
+                            *st_trig_prev = eff_prev;
+                        }
                     }
                     if *pending {
                         let b = match capture {
                             Some((cb, ct)) => {
                                 let mut be = cb.clone();
                                 let mut bt = ct.clone();
-                                eval_sig_b(body, sample, module, &mut be, &mut bt)?
+                                eval_sig_b(
+                                    body,
+                                    sample,
+                                    module,
+                                    &mut be,
+                                    &mut bt,
+                                    st_trig,
+                                    st_trig_prev,
+                                )?
                             }
                             None => {
                                 let mut be = binds.clone();
                                 let mut bt = bind_types.clone();
-                                eval_sig_b(body, sample, module, &mut be, &mut bt)?
+                                eval_sig_b(
+                                    body,
+                                    sample,
+                                    module,
+                                    &mut be,
+                                    &mut bt,
+                                    trig_cfg,
+                                    trig_prev_cfg,
+                                )?
                             }
                         };
                         if b {
                             *pending = false;
                             *capture = None;
+                            *st_trig = None;
+                            *st_trig_prev = None;
                         } else {
                             *remaining -= 1;
                             if *remaining == 0 {
@@ -1790,12 +2142,15 @@ fn mon_step_env(
                 failed,
                 trigger_step,
                 capture,
+                trig_cfg: st_trig,
+                trig_prev_cfg: st_trig_prev,
                 inner,
             },
             Mon::Persistent {
                 trig,
                 inner: ispec,
                 range,
+                has_trigger_prev,
                 ..
             },
         ) => {
@@ -1803,16 +2158,62 @@ fn mon_step_env(
                 if !*activated {
                     let mut env = binds.clone();
                     let mut envt = bind_types.clone();
-                    if range.contains(s) && eval_sig_b(trig, sample, module, &mut env, &mut envt)? {
-                        *activated = true;
-                        *trigger_step = s as i64;
-                        *capture = Some((env, envt)); // activation-time snapshot (task 8B)
+                    // Task 8D: a nested persistent under an outer one inherits
+                    // the outer anchor for trigger references.
+                    if range.contains(s)
+                        && eval_sig_b(
+                            trig,
+                            sample,
+                            module,
+                            &mut env,
+                            &mut envt,
+                            trig_cfg,
+                            trig_prev_cfg,
+                        )?
+                    {
+                        let own_trig = Some((sample.to_state, sample.vars.clone()));
+                        let eff_trig = trig_cfg.as_ref().cloned().or(own_trig);
+                        let own_prev = sample.prev_state.zip(sample.prev_vars.clone());
+                        let eff_prev = trig_prev_cfg.as_ref().cloned().or(own_prev);
+                        // Vacuity: an activation at sample 0 (no pre-trigger
+                        // sample) with a trigger_prev reference anywhere in the
+                        // consequent is VACUOUSLY SATISFIED - it never activates.
+                        if !(*has_trigger_prev && eff_prev.is_none()) {
+                            *activated = true;
+                            *trigger_step = s as i64;
+                            *capture = Some((env, envt)); // activation-time snapshot (task 8B)
+                            *st_trig = eff_trig;
+                            *st_trig_prev = eff_prev;
+                        }
                     }
                 }
                 if *activated {
+                    // Task 8D: the inner subtree steps with THIS persistent's
+                    // trigger snapshots flowing (a nested obligation's body
+                    // inherits them - the SMT rendering threads the same anchor).
                     let now = match capture {
-                        Some((cb, ct)) => mon_step_env(inner, ispec, s, sample, module, cb, ct)?,
-                        None => mon_step_env(inner, ispec, s, sample, module, binds, bind_types)?,
+                        Some((cb, ct)) => mon_step_env(
+                            inner,
+                            ispec,
+                            s,
+                            sample,
+                            module,
+                            cb,
+                            ct,
+                            st_trig,
+                            st_trig_prev,
+                        )?,
+                        None => mon_step_env(
+                            inner,
+                            ispec,
+                            s,
+                            sample,
+                            module,
+                            binds,
+                            bind_types,
+                            trig_cfg,
+                            trig_prev_cfg,
+                        )?,
                     };
                     if now {
                         *failed = true;
@@ -1829,10 +2230,25 @@ fn mon_step_env(
             },
             Mon::And(specs),
         ) => {
+            // Task 8D: the flowing trigger snapshots pass through composition
+            // unchanged (each child resolves trigger references against the
+            // same enclosing anchor).
             let news: Vec<bool> = children
                 .iter_mut()
                 .zip(specs.iter())
-                .map(|(c, sp)| mon_step_env(c, sp, s, sample, module, binds, bind_types))
+                .map(|(c, sp)| {
+                    mon_step_env(
+                        c,
+                        sp,
+                        s,
+                        sample,
+                        module,
+                        binds,
+                        bind_types,
+                        trig_cfg,
+                        trig_prev_cfg,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let now = news.iter().any(|n| *n);
             if !*failed && now {
@@ -1849,10 +2265,25 @@ fn mon_step_env(
             },
             Mon::Or(specs),
         ) => {
+            // Task 8D: the flowing trigger snapshots pass through composition
+            // unchanged (each child resolves trigger references against the
+            // same enclosing anchor).
             let news: Vec<bool> = children
                 .iter_mut()
                 .zip(specs.iter())
-                .map(|(c, sp)| mon_step_env(c, sp, s, sample, module, binds, bind_types))
+                .map(|(c, sp)| {
+                    mon_step_env(
+                        c,
+                        sp,
+                        s,
+                        sample,
+                        module,
+                        binds,
+                        bind_types,
+                        trig_cfg,
+                        trig_prev_cfg,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let now = !news.is_empty() && news.iter().all(|n| *n);
             if !*failed && now {
@@ -1902,6 +2333,10 @@ pub(crate) fn initial_configuration(module: &Module) -> Result<(usize, Vec<Val>)
             bind_types: HashMap::new(),
             prev_state: None,
             prev_vars: None,
+            trig_state: None,
+            trig_vars: None,
+            trig_prev_state: None,
+            trig_prev_vars: None,
         };
         match eval_expr(&v.init, &ctx) {
             Ok(val) => {
@@ -1968,13 +2403,13 @@ pub(crate) fn sample0_violated_assumptions(
 /// in the configuration key (SEMANTICS.md section 9.2): obligation pending +
 /// remaining (bound >= 1 only), delayed-check antecedent register. Preorder;
 /// each entry is one u64 per persistent node.
-pub(crate) fn mon_key(st: &MonSt, spec: &Mon) -> Vec<u64> {
+pub(crate) fn mon_key(st: &MonSt, spec: &Mon, module: &Module) -> Vec<u64> {
     let mut out = Vec::new();
-    mon_key_node(st, spec, &mut out);
+    mon_key_node(st, spec, module, &mut out);
     out
 }
 
-fn mon_key_node(st: &MonSt, spec: &Mon, out: &mut Vec<u64>) {
+fn mon_key_node(st: &MonSt, spec: &Mon, module: &Module, out: &mut Vec<u64>) {
     match (st, spec) {
         (
             MonSt::Delayed {
@@ -2001,10 +2436,13 @@ fn mon_key_node(st: &MonSt, spec: &Mon, out: &mut Vec<u64>) {
                 pending,
                 remaining,
                 capture,
+                trig_cfg,
+                trig_prev_cfg,
                 ..
             },
             Mon::Obligation {
                 bound,
+                body,
                 bind_names,
                 bind_field_types,
                 bind_enum_variants,
@@ -2020,11 +2458,23 @@ fn mon_key_node(st: &MonSt, spec: &Mon, out: &mut Vec<u64>) {
                 bind_enum_variants,
                 out,
             );
+            // Task 8D: the trigger snapshots are part of the configuration -
+            // two pending obligations that differ only in their trigger-sample
+            // valuation must not merge in the BFS. GATED on body usage so
+            // trigger-free monitors contribute no trig words (pre-8D keys stay
+            // byte-identical); ALWAYS pushed for trigger-using nodes (pending
+            // or not) so mon_from_key reads them back symmetrically.
+            if sig_uses_trigger(body) {
+                push_trig_cfg_words(trig_cfg, module, out);
+                push_trig_cfg_words(trig_prev_cfg, module, out);
+            }
         }
         (
             MonSt::Persistent {
                 activated,
                 capture,
+                trig_cfg,
+                trig_prev_cfg,
                 inner,
                 ..
             },
@@ -2044,16 +2494,105 @@ fn mon_key_node(st: &MonSt, spec: &Mon, out: &mut Vec<u64>) {
                 bind_enum_variants,
                 out,
             );
-            mon_key_node(inner, ispec, out);
+            // Task 8D: the activation snapshots are carried state (the inner
+            // subtree's trigger references read them at every later sample) -
+            // gated on subtree usage, always pushed when used.
+            if mon_uses_trigger(ispec) {
+                push_trig_cfg_words(trig_cfg, module, out);
+                push_trig_cfg_words(trig_prev_cfg, module, out);
+            }
+            mon_key_node(inner, ispec, module, out);
         }
         (MonSt::And { children, .. }, Mon::And(specs))
         | (MonSt::Or { children, .. }, Mon::Or(specs)) => {
             for (c, sp) in children.iter().zip(specs.iter()) {
-                mon_key_node(c, sp, out);
+                mon_key_node(c, sp, module, out);
             }
         }
         _ => {}
     }
+}
+
+/// Task 8D: one trigger-configuration snapshot as key words - tag (0 absent /
+/// 1 present), then the state index and every module var's value in declaration
+/// order (bit -> the u64, bool -> 0/1, enum -> variant index). Absent snapshots
+/// contribute a single 0 word. Only trigger-using nodes push these at all
+/// (mon_key_node's gate), so trigger-free keys stay byte-identical to pre-8D.
+fn push_trig_cfg_words(cfg: &Option<(usize, Vec<Val>)>, module: &Module, out: &mut Vec<u64>) {
+    match cfg {
+        None => out.push(0),
+        Some((state_idx, vals)) => {
+            out.push(1);
+            out.push(*state_idx as u64);
+            for (v, val) in module.vars.iter().zip(vals.iter()) {
+                match val {
+                    Val::Bit(n) => out.push(*n),
+                    Val::Bool(b) => out.push(*b as u64),
+                    Val::Enum(s) => {
+                        let idx = enum_variant_index(module, v, s).unwrap_or(0) as u64;
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Task 8D: the variant index of `s` in var `v`'s enum type (the validator
+/// guarantees the value is a declared variant; 0 on the unreachable miss).
+fn enum_variant_index(module: &Module, v: &crate::lang::ir::VarDecl, s: &str) -> Option<usize> {
+    if let crate::lang::ir::Type::Enum { name } = &v.ty {
+        module
+            .enums
+            .iter()
+            .find(|e| e.name == *name)
+            .and_then(|e| e.variants.iter().position(|x| x == s))
+    } else {
+        None
+    }
+}
+
+/// Task 8D: decode one trigger-configuration snapshot (the inverse of
+/// [`push_trig_cfg_words`]).
+fn read_trig_cfg_words(
+    key: &[u64],
+    pos: &mut usize,
+    module: &Module,
+) -> Result<Option<(usize, Vec<Val>)>, String> {
+    let tag = key
+        .get(*pos)
+        .copied()
+        .ok_or("monitor projection too short")?;
+    *pos += 1;
+    if tag == 0 {
+        return Ok(None);
+    }
+    let state_idx = key
+        .get(*pos)
+        .copied()
+        .ok_or("monitor projection too short")? as usize;
+    *pos += 1;
+    let mut vals = Vec::with_capacity(module.vars.len());
+    for v in &module.vars {
+        let n = key
+            .get(*pos)
+            .copied()
+            .ok_or("monitor projection too short")?;
+        *pos += 1;
+        vals.push(match &v.ty {
+            crate::lang::ir::Type::Bool => Val::Bool(n != 0),
+            crate::lang::ir::Type::Bit { .. } => Val::Bit(n),
+            crate::lang::ir::Type::Enum { name } => module
+                .enums
+                .iter()
+                .find(|e| e.name == *name)
+                .and_then(|e| e.variants.get(n as usize))
+                .cloned()
+                .map(Val::Enum)
+                .ok_or("monitor projection: bad enum variant index")?,
+        });
+    }
+    Ok(Some((state_idx, vals)))
 }
 
 /// Task 8B: three words per interned bind name - tag (0 absent / 1 bool /
@@ -2597,6 +3136,10 @@ pub(crate) fn match_effect(
             bind_types,
             prev_state: None,
             prev_vars: None,
+            trig_state: None,
+            trig_vars: None,
+            trig_prev_state: None,
+            trig_prev_vars: None,
         };
         if let Some(g) = &t.guard {
             // Validated specs always evaluate; an internal failure means "no
@@ -2648,6 +3191,10 @@ pub(crate) fn match_effect(
             bind_types: HashMap::new(),
             prev_state: None,
             prev_vars: None,
+            trig_state: None,
+            trig_vars: None,
+            trig_prev_state: None,
+            trig_prev_vars: None,
         };
         let mut outputs = Vec::new();
         for o in &oe.emits {
@@ -3836,6 +4383,10 @@ pub(crate) fn initial_config(module: &Module) -> Result<(usize, Vec<Val>), Strin
             bind_types: HashMap::new(),
             prev_state: None,
             prev_vars: None,
+            trig_state: None,
+            trig_vars: None,
+            trig_prev_state: None,
+            trig_prev_vars: None,
         };
         init_vars.push(
             eval_expr(&v.init, &ctx)
@@ -4278,6 +4829,7 @@ fn mon_from_key(
     pos: &mut usize,
     env: &HashMap<String, Val>,
     envt: &HashMap<String, Type>,
+    module: &Module,
 ) -> Result<MonSt, String> {
     /// Merge this node's own captured values over the flowing environment.
     fn merged(
@@ -4324,6 +4876,7 @@ fn mon_from_key(
         }
         Mon::Obligation {
             bound,
+            body,
             bind_names,
             bind_field_types,
             bind_enum_variants,
@@ -4343,6 +4896,16 @@ fn mon_from_key(
                 };
                 let own =
                     read_capture_words(key, pos, bind_names, bind_field_types, bind_enum_variants)?;
+                // Task 8D: the trigger snapshots - symmetric with mon_key_node's
+                // gate (always read for trigger-using nodes, pending or not).
+                let (trig_cfg, trig_prev_cfg) = if sig_uses_trigger(body) {
+                    (
+                        read_trig_cfg_words(key, pos, module)?,
+                        read_trig_cfg_words(key, pos, module)?,
+                    )
+                } else {
+                    (None, None)
+                };
                 Ok(MonSt::Obligation {
                     pending,
                     remaining,
@@ -4353,6 +4916,8 @@ fn mon_from_key(
                     } else {
                         None
                     },
+                    trig_cfg,
+                    trig_prev_cfg,
                 })
             } else {
                 // Bound 0 is decided at its anchor sample; a surviving
@@ -4363,6 +4928,8 @@ fn mon_from_key(
                     failed: false,
                     trigger_step: -1,
                     capture: None,
+                    trig_cfg: None,
+                    trig_prev_cfg: None,
                 })
             }
         }
@@ -4385,25 +4952,37 @@ fn mon_from_key(
             } else {
                 None
             };
+            // Task 8D: the activation snapshots - symmetric with mon_key_node's
+            // gate (always read for trigger-using subtrees, activated or not).
+            let (trig_cfg, trig_prev_cfg) = if mon_uses_trigger(inner) {
+                (
+                    read_trig_cfg_words(key, pos, module)?,
+                    read_trig_cfg_words(key, pos, module)?,
+                )
+            } else {
+                (None, None)
+            };
             // The inner subtree flows the activation snapshot (or the outer
             // env while not yet activated - it is not stepped then).
             let (ie, it) = match &capture {
                 Some((m, mt)) => (m, mt),
                 None => (env, envt),
             };
-            let inner_st = mon_from_key(inner, key, pos, ie, it)?;
+            let inner_st = mon_from_key(inner, key, pos, ie, it, module)?;
             Ok(MonSt::Persistent {
                 activated: v != 0,
                 failed: false,
                 trigger_step: -1,
                 capture,
+                trig_cfg,
+                trig_prev_cfg,
                 inner: Box::new(inner_st),
             })
         }
         Mon::And(children) => {
             let mut sts = Vec::new();
             for c in children {
-                sts.push(mon_from_key(c, key, pos, env, envt)?);
+                sts.push(mon_from_key(c, key, pos, env, envt, module)?);
             }
             Ok(MonSt::And {
                 children: sts,
@@ -4414,7 +4993,7 @@ fn mon_from_key(
         Mon::Or(children) => {
             let mut sts = Vec::new();
             for c in children {
-                sts.push(mon_from_key(c, key, pos, env, envt)?);
+                sts.push(mon_from_key(c, key, pos, env, envt, module)?);
             }
             Ok(MonSt::Or {
                 children: sts,
@@ -4535,6 +5114,7 @@ fn verify_deadlock(
             &mut pos,
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
+            module,
         )?);
     }
     // SEMANTICS 8.4: every input must be unexpected or pruned.
@@ -5438,15 +6018,423 @@ mod tests {
         let mut st = mon_init(&mon);
         let s1 = sin(0, vec![Val::Enum("Red".into())], 1, vec![], vec![]);
         mon_step(&mut st, &mon, 1, &s1, &m).unwrap();
-        let key1 = mon_key(&st, &mon);
+        let key1 = mon_key(&st, &mon, &m);
         let empty: HashMap<String, Val> = HashMap::new();
         let emptyt: HashMap<String, Type> = HashMap::new();
         let mut pos = 0usize;
-        let st2 = mon_from_key(&mon, &key1, &mut pos, &empty, &emptyt).unwrap();
+        let st2 = mon_from_key(&mon, &key1, &mut pos, &empty, &emptyt, &m).unwrap();
         assert_eq!(
-            mon_key(&st2, &mon),
+            mon_key(&st2, &mon, &m),
             key1,
             "the capture key must round-trip losslessly"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Task 8D: value_at(trigger / trigger_prev, ...) in exact mode - the
+    // obligation's trigger-sample snapshots (the SMT anchor-step rendering's
+    // exact-mode twin).
+    // ------------------------------------------------------------------
+
+    /// A sample with the previous configuration threaded (as the BFS fills it)
+    /// - needed to pin trigger_prev, which reads the pre-trigger valuation.
+    fn sin_prev(
+        variant: usize,
+        fields: Vec<Val>,
+        to_state: usize,
+        outputs: Vec<OutputVal>,
+        vars: Vec<Val>,
+        prev_state: usize,
+        prev_vars: Vec<Val>,
+    ) -> Sample {
+        Sample {
+            input: Some(InputVal { variant, fields }),
+            outputs,
+            to_state,
+            vars,
+            prev_state: Some(prev_state),
+            prev_vars: Some(prev_vars),
+        }
+    }
+
+    #[test]
+    fn task8d_trigger_reads_antecedent_sample() {
+        // always (input_is(E(V(x))) -> be[3](input_is(F(W(y))) && y == x +
+        // value_at(trigger, counter))): the body must correlate y with the
+        // COUNTER AT THE TRIGGER SAMPLE - a now/post-step read would see the
+        // advanced counter and false-fail.
+        let m = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) event F(W(y: bit<8>)) \
+             var counter: bit<8> init 5 \
+             transition A on E(V(_)) { next A; } \
+             transition A on F(W(_)) { next A; set counter = counter + 1; } \
+             prop p : always (input_is(E(V(x))) -> bounded_eventually[3](input_is(F(W(y))) && y == x + value_at(trigger, counter))) ; }",
+        );
+        // PASS: E(2) triggers at sample 1 (counter = 5 there); F(7) at sample 2:
+        // 7 == 2 + 5 holds against the trigger snapshot.
+        let samples = vec![
+            s0(vec![Val::Bit(5)]),
+            sin(0, vec![Val::Bit(2)], 0, vec![], vec![Val::Bit(5)]),
+            sin(1, vec![Val::Bit(7)], 0, vec![], vec![Val::Bit(6)]),
+        ];
+        assert!(step_prop(&m, &samples).unwrap().iter().all(|f| !f));
+        // FAIL twin: F(6) - 6 != 2 + 5; no satisfying F in the window -> deadline
+        // failure at sample 3 (the re-trigger at s3 is ignored while pending).
+        let samples = vec![
+            s0(vec![Val::Bit(5)]),
+            sin(0, vec![Val::Bit(2)], 0, vec![], vec![Val::Bit(5)]),
+            sin(1, vec![Val::Bit(6)], 0, vec![], vec![Val::Bit(6)]),
+            sin(0, vec![Val::Bit(9)], 0, vec![], vec![Val::Bit(6)]), // re-trigger ignored while pending
+        ];
+        let flags = step_prop(&m, &samples).unwrap();
+        assert!(
+            flags[3],
+            "the stale-correlation must fail at the deadline: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn task8d_trigger_prev_reads_pre_trigger_sample() {
+        // trigger_prev reads the configuration that TOOK the trigger step - one
+        // sample BEFORE the trigger. counter advances on Tick; E does not touch
+        // it, so a now-read and a pre-trigger read differ by exactly one.
+        let m = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) event Tick \
+             var counter: bit<8> init 5 \
+             transition A on E(V(_)) { next A; } \
+             transition A on Tick { next A; set counter = counter + 1; } \
+             prop p : always (input_is(E(V(x))) -> bounded_eventually[2](value_at(trigger_prev, counter) == 6)) ; }",
+        );
+        // PASS: Tick at sample 1 (counter 5 -> 6); E triggers at sample 2 with
+        // prev = sample 1's post-step config (counter = 6) - the body holds at
+        // the trigger sample itself.
+        let samples = vec![
+            s0(vec![Val::Bit(5)]),
+            sin_prev(
+                1,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(6)],
+                0,
+                vec![Val::Bit(5)],
+            ),
+            sin_prev(
+                0,
+                vec![Val::Bit(1)],
+                0,
+                vec![],
+                vec![Val::Bit(6)],
+                0,
+                vec![Val::Bit(6)],
+            ),
+        ];
+        assert!(step_prop(&m, &samples).unwrap().iter().all(|f| !f));
+        // Negative control: demanding 5 - the pre-trigger counter is 6, so == 5
+        // never holds in the window -> failure at sample 3 (only a two-steps-back
+        // or initial-config read would satisfy it, never the correct one).
+        let m2 = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) event Tick \
+             var counter: bit<8> init 5 \
+             transition A on E(V(_)) { next A; } \
+             transition A on Tick { next A; set counter = counter + 1; } \
+             prop p : always (input_is(E(V(x))) -> bounded_eventually[2](value_at(trigger_prev, counter) == 5)) ; }",
+        );
+        let samples2 = vec![
+            s0(vec![Val::Bit(5)]),
+            sin_prev(
+                1,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(6)],
+                0,
+                vec![Val::Bit(5)],
+            ),
+            sin_prev(
+                0,
+                vec![Val::Bit(1)],
+                0,
+                vec![],
+                vec![Val::Bit(6)],
+                0,
+                vec![Val::Bit(6)],
+            ),
+            sin_prev(
+                1,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(7)],
+                0,
+                vec![Val::Bit(6)],
+            ),
+        ];
+        let flags = step_prop(&m2, &samples2).unwrap();
+        assert!(
+            flags[3],
+            "a wrong pre-trigger read must fail at the deadline: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn task8d_trigger_prev_vacuous_at_trigger_0() {
+        // The antecedent `counter == 7` holds ONLY at sample 0 (counter then
+        // increments forever). The single instance is triggered at sample 0,
+        // whose body references trigger_prev - no pre-trigger sample exists, so
+        // the instance is VACUOUSLY SATISFIED. A saturating read would see
+        // counter(0) = 7 != 100 and false-fail at the deadline.
+        let m = module(
+            "module m { enum State { A } initial A \
+             event Tick \
+             var counter: bit<8> init 7 \
+             transition A on Tick { next A; set counter = counter + 1; } \
+             prop p : always (counter == 7 -> bounded_eventually[3](value_at(trigger_prev, counter) == 100)) ; }",
+        );
+        let samples = vec![
+            s0(vec![Val::Bit(7)]),
+            sin_prev(
+                0,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(8)],
+                0,
+                vec![Val::Bit(7)],
+            ),
+            sin_prev(
+                0,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(9)],
+                0,
+                vec![Val::Bit(8)],
+            ),
+            sin_prev(
+                0,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(10)],
+                0,
+                vec![Val::Bit(9)],
+            ),
+            sin_prev(
+                0,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(11)],
+                0,
+                vec![Val::Bit(10)],
+            ),
+        ];
+        assert!(step_prop(&m, &samples).unwrap().iter().all(|f| !f));
+    }
+
+    #[test]
+    fn task8d_trigger_at_0_well_defined() {
+        // A top-level one-shot BE has trigger = sample 0: value_at(trigger, ...)
+        // reads the INITIAL CONFIGURATION (well-defined - unlike trigger_prev,
+        // which is vacuous there).
+        let m = module(
+            "module m { enum State { A } initial A \
+             event Tick \
+             var counter: bit<8> init 7 \
+             transition A on Tick { next A; set counter = counter + 1; } \
+             prop p : bounded_eventually[2](value_at(trigger, counter) == 7) ; }",
+        );
+        let samples = vec![
+            s0(vec![Val::Bit(7)]),
+            sin_prev(
+                0,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(8)],
+                0,
+                vec![Val::Bit(7)],
+            ),
+        ];
+        assert!(step_prop(&m, &samples).unwrap().iter().all(|f| !f));
+        // FAIL twin: demanding 8 - the initial config has 7, so the body never
+        // holds in [0, 2]. If trigger-at-0 were wrongly vacuous this would pass.
+        let m2 = module(
+            "module m { enum State { A } initial A \
+             event Tick \
+             var counter: bit<8> init 7 \
+             transition A on Tick { next A; set counter = counter + 1; } \
+             prop p : bounded_eventually[2](value_at(trigger, counter) == 8) ; }",
+        );
+        let flags = step_prop(&m2, &samples).unwrap();
+        assert!(
+            flags.iter().any(|f| *f),
+            "trigger-at-0 must read the initial config: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn task8d_prev_now_composition_in_body() {
+        // value_at(prev, ...) and value_at(trigger, ...) coexist in one body.
+        // With a constant counter, at the body sample one step after the trigger,
+        // prev (body-relative, task 8C) reads the same value as trigger (the
+        // trigger sample) - they agree. Pins that the 8D machinery does not
+        // disturb 8C's prev semantics inside bodies.
+        let m = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) \
+             var counter: bit<8> init 9 \
+             transition A on E(V(_)) { next A; } \
+             prop p : always (input_is(E(V(x))) -> bounded_eventually[2](value_at(trigger, counter) == value_at(prev, counter))) ; }",
+        );
+        let samples = vec![
+            s0(vec![Val::Bit(9)]),
+            sin_prev(
+                0,
+                vec![Val::Bit(1)],
+                0,
+                vec![],
+                vec![Val::Bit(9)],
+                0,
+                vec![Val::Bit(9)],
+            ),
+        ];
+        assert!(step_prop(&m, &samples).unwrap().iter().all(|f| !f));
+    }
+
+    #[test]
+    fn task8d_persistent_consequent_trigger_snapshot() {
+        // always (input_is(E(V(x))) -> always(value_at(trigger, counter) == 9)):
+        // E's step sets counter to 9, so the ACTIVATION SAMPLE's post-step
+        // configuration has counter = 9 (the SMT anchor-step arrays read the
+        // same). Tick then advances it - at every later sample the body must
+        // still read the snapshot (9), not the current value (a now-read would
+        // false-fail from sample 2 on).
+        let m = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) event Tick \
+             var counter: bit<8> init 5 \
+             transition A on E(V(_)) { next A; set counter = 9; } \
+             transition A on Tick { next A; set counter = counter + 1; } \
+             prop p : always (input_is(E(V(x))) -> always(value_at(trigger, counter) == 9)) ; }",
+        );
+        let samples = vec![
+            s0(vec![Val::Bit(5)]),
+            sin_prev(
+                0,
+                vec![Val::Bit(1)],
+                0,
+                vec![],
+                vec![Val::Bit(9)],
+                0,
+                vec![Val::Bit(5)],
+            ),
+            sin_prev(
+                1,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(10)],
+                0,
+                vec![Val::Bit(9)],
+            ),
+            sin_prev(
+                1,
+                vec![],
+                0,
+                vec![],
+                vec![Val::Bit(11)],
+                0,
+                vec![Val::Bit(10)],
+            ),
+        ];
+        assert!(step_prop(&m, &samples).unwrap().iter().all(|f| !f));
+        // FAIL twin: demanding 8 - the activation sample has 9, so the body
+        // fails at the trigger sample itself.
+        let m2 = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) event Tick \
+             var counter: bit<8> init 5 \
+             transition A on E(V(_)) { next A; set counter = 9; } \
+             transition A on Tick { next A; set counter = counter + 1; } \
+             prop p : always (input_is(E(V(x))) -> always(value_at(trigger, counter) == 8)) ; }",
+        );
+        let flags = step_prop(&m2, &samples).unwrap();
+        assert!(
+            flags[1],
+            "the persistent body must fail against the real snapshot: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn task8d_trigger_key_round_trip_and_sibling_alignment() {
+        // A trigger-using obligation with a sibling node after it in the same
+        // monitor (the Bug B shape - the branch's push/read asymmetry corrupted
+        // exactly this: words pushed unconditionally, read only when pending).
+        // The key must round-trip losslessly whether or not the obligation is
+        // pending. Formula-level And of temporal children is outside the
+        // monitor subset on master (skipped with a warning - pre-existing), so
+        // the composition is built directly from the two compiled parts.
+        let m = module(
+            "module m { enum State { A } initial A \
+             event E(V(x: bit<8>)) event F(W(y: bit<8>)) \
+             var counter: bit<8> init 5 \
+             transition A on E(V(_)) { next A; } \
+             transition A on F(W(_)) { next A; set counter = counter + 1; } \
+             prop p : always (input_is(E(V(x))) -> bounded_eventually[3](input_is(F(W(y))) && y == x + value_at(trigger, counter))) ; \
+             prop q : always (counter < 200) ; }",
+        );
+        let mon_obligation = compile_formula(&m.properties[0].formula, &m).unwrap();
+        let mon_check = compile_formula(&m.properties[1].formula, &m).unwrap();
+        let mon = Mon::And(vec![mon_obligation, mon_check]);
+        let empty: HashMap<String, Val> = HashMap::new();
+        let emptyt: HashMap<String, Type> = HashMap::new();
+
+        // Non-pending shape (the Bug B case): step sample 0 only - no trigger,
+        // the obligation carries no snapshots, the sibling check follows it in
+        // the key. Reconstruction must consume the key exactly and land on an
+        // equal re-encoding.
+        let mut st = mon_init(&mon);
+        let s0 = s0(vec![Val::Bit(5)]);
+        mon_step(&mut st, &mon, 0, &s0, &m).unwrap();
+        let key1 = mon_key(&st, &mon, &m);
+        let mut pos = 0usize;
+        let st2 = mon_from_key(&mon, &key1, &mut pos, &empty, &emptyt, &m).unwrap();
+        assert_eq!(pos, key1.len(), "the key must be consumed exactly");
+        assert_eq!(
+            mon_key(&st2, &mon, &m),
+            key1,
+            "a non-pending trigger-using obligation with a sibling after it must reconstruct"
+        );
+
+        // Pending shape: E(2) at sample 1 (prev threaded) - the obligation is
+        // pending with capture x=2 AND trigger snapshots (counter = 5 at the
+        // trigger sample, counter = 5 pre-trigger). The key encodes them and
+        // must round-trip losslessly.
+        let mut st = mon_init(&mon);
+        mon_step(&mut st, &mon, 0, &s0, &m).unwrap();
+        let s1 = sin_prev(
+            0,
+            vec![Val::Bit(2)],
+            0,
+            vec![],
+            vec![Val::Bit(5)],
+            0,
+            vec![Val::Bit(5)],
+        );
+        mon_step(&mut st, &mon, 1, &s1, &m).unwrap();
+        let key2 = mon_key(&st, &mon, &m);
+        let mut pos = 0usize;
+        let st3 = mon_from_key(&mon, &key2, &mut pos, &empty, &emptyt, &m).unwrap();
+        assert_eq!(pos, key2.len(), "the key must be consumed exactly");
+        assert_eq!(
+            mon_key(&st3, &mon, &m),
+            key2,
+            "a pending trigger-using obligation's key must round-trip losslessly"
         );
     }
 }

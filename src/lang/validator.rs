@@ -1396,10 +1396,8 @@ pub(crate) fn expr_uses_value_at_trigger(e: &Expr) -> bool {
 /// node (the `trigger` designator is well-defined at sample 0 - it reads the
 /// initial configuration - so it does not count). Used to flag obligation
 /// instances whose trigger-at-sample-0 case is vacuously satisfied.
-/// Landed ahead of its consumers (task 8D.2's `has_trigger_prev` flags and
-/// task 8D.3's vacuity gates) so those engine subtasks stay free of validator
-/// edits - the allow goes with them when the first consumer lands.
-#[allow(dead_code)]
+/// Consumers: task 8D.2's SMT `has_trigger_prev` flags and task 8D.3's exact-mode
+/// vacuity gates (`sig_uses_trigger_prev` / `mon_uses_trigger_prev`).
 pub(crate) fn expr_uses_value_at_trigger_prev(e: &Expr) -> bool {
     match e {
         Expr::ValueAt { time, inner } => {

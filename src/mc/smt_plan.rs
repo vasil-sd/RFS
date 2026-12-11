@@ -743,6 +743,12 @@ pub fn build_smt_spec(module: &Module, plan: &McPlan) -> Result<SmtSpec, String>
                     bind_types: std::collections::HashMap::new(),
                     prev_state: None,
                     prev_vars: None,
+                    // Task 8D follow-through: init folding is trigger-free by
+                    // construction (the validator rejects value_at there).
+                    trig_state: None,
+                    trig_vars: None,
+                    trig_prev_state: None,
+                    trig_prev_vars: None,
                 };
                 match crate::mc::ref_mc::eval_expr(other, &ctx) {
                     // Task 3L rule 4: mask the folded constant to the var's

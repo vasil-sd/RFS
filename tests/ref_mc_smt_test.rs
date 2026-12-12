@@ -1051,6 +1051,257 @@ fn parity_task1a(src: &str, tag: &str, full: bool, expect_exit: impl Fn(usize) -
     }
 }
 
+// ---------------------------------------------------------------------------
+// Task 8D.4: five-surface parity helpers. The four verdict surfaces (exact ref
+// + the three SMT engines) agree on PASS/FAIL; the generated exact test
+// monitors (both backends) prove the per-test monitor codegen renders the
+// trigger forms and is backend-parity.
+// ---------------------------------------------------------------------------
+
+/// Run the in-process EXACT reference model checker on a spec source and return
+/// its verdict (the first of the five surfaces). Panics if the run errors - a
+/// validated trigger spec must model-check, not reject (8D.3's exit criterion).
+fn exact_ref_status(src: &str) -> rfs::codegen::mc_concepts::ExactStatus {
+    let ir = rfs::parse_source(src).unwrap_or_else(|e| panic!("spec must parse: {e}"));
+    assert_eq!(ir.modules.len(), 1);
+    let out = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
+        .unwrap_or_else(|e| panic!("exact ref run failed: {e}"));
+    out.status
+}
+
+/// The exact-ref FAIL detail (reason, label, step) for a failing spec.
+fn exact_ref_fail(src: &str) -> Option<(String, String, usize)> {
+    let ir = rfs::parse_source(src).unwrap_or_else(|e| panic!("spec must parse: {e}"));
+    let out = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
+        .unwrap_or_else(|e| panic!("exact ref run failed: {e}"));
+    out.fail.map(|(r, l, s)| (format!("{r:?}"), l, s))
+}
+
+/// Assert the exact ref finds NO violation on a PASS spec, within a bounded
+/// state exploration. Large trigger specs (a 256-valued payload x combined with
+/// a wrapping counter) exceed the default 1M-state cap, so the complete run is
+/// impractical in-test; the meaningful parity is "no violation found", which
+/// agrees with the SMT surfaces' PASS-within-bound. A small `max_states` keeps
+/// the run fast while still exploring far past any shallow violation depth.
+fn exact_ref_no_violation(src: &str, max_states: usize) {
+    let ir = rfs::parse_source(src).unwrap_or_else(|e| panic!("spec must parse: {e}"));
+    assert_eq!(ir.modules.len(), 1);
+    let cfg = rfs::mc::ref_mc::RefConfig {
+        max_states,
+        ..rfs::mc::ref_mc::RefConfig::default()
+    };
+    let out = rfs::mc::ref_mc::run(&ir.modules[0], &cfg)
+        .unwrap_or_else(|e| panic!("exact ref run failed: {e}"));
+    assert_ne!(
+        out.status,
+        rfs::codegen::mc_concepts::ExactStatus::Fail,
+        "exact ref found a violation on a PASS spec: {:?}",
+        out.fail
+    );
+}
+
+/// Per-process cache of generated exact test-monitor binaries, keyed by
+/// (backend, tag). The test command emits a single file with a #[cfg(test)]
+/// module (Rust) or a header/source pair + test source (C); each is compiled to
+/// a standalone harness executable and run.
+static TESTMON_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn testmon_binary(backend: &str, src: &str, tag: &str) -> PathBuf {
+    let mut cache = TESTMON_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(p) = cache.get(&format!("{backend}:{tag}")) {
+        return p.clone();
+    }
+    let ir = rfs::parse_source(src).unwrap_or_else(|e| panic!("{tag} must parse: {e}"));
+    assert_eq!(ir.modules.len(), 1);
+    let backend_impl = rfs::codegen::get_backend(backend)
+        .unwrap_or_else(|| panic!("backend {backend} registered"));
+    let options = rfs::codegen::BackendOptions {
+        steps: 4,
+        ..rfs::codegen::BackendOptions::default()
+    };
+    let out = rfs::codegen::CodegenCommandKind::UnitTests
+        .run(backend_impl, &ir, &options)
+        .unwrap_or_else(|e| panic!("exact test-monitor codegen {backend} for {tag}: {e:?}"));
+    let dir = root()
+        .join("target")
+        .join(format!("ref_mc_smt_testmon_{backend}_{tag}"));
+    std::fs::create_dir_all(&dir).expect("create output dir");
+    let bin = dir.join("testmon_bin");
+    if backend == "c" {
+        // The C test artifact references the fsm header - build via object+link
+        // (the standalone default header name; no custom reference names).
+        let fh = dir.join("rfs_fsm.h");
+        let fc = dir.join("rfs_fsm.c");
+        let tc = dir.join("main.c");
+        std::fs::write(
+            &fh,
+            out.fsm_header
+                .as_deref()
+                .expect("c test fills the fsm-header slot"),
+        )
+        .expect("write fsm header");
+        std::fs::write(
+            &fc,
+            out.fsm_code
+                .as_deref()
+                .expect("c test fills the fsm-code slot"),
+        )
+        .expect("write fsm source");
+        std::fs::write(&tc, out.primary_code()).expect("write test source");
+        common::prod_driver::compile_c_object(&fc, &dir.join("rfs_fsm.o"), &dir);
+        common::prod_driver::compile_c_object(&tc, &dir.join("testmon.o"), &dir);
+        let linked = std::process::Command::new(common::toolchain::gcc())
+            .arg(dir.join("rfs_fsm.o"))
+            .arg(dir.join("testmon.o"))
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .expect("link test-monitor objects");
+        assert!(
+            linked.status.success(),
+            "link of c test-monitor objects failed:\n{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+    } else {
+        // The Rust test artifact references the fsm via include! - give it a
+        // per-tag fsm file so parallel tags do not collide on rfs_fsm.rs.
+        let mut code = out.primary_code().to_string();
+        if let Some(fsm) = out.fsm_code.as_deref() {
+            let fsm_name = format!("{tag}_testmon_fsm.rs");
+            std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
+            code = code.replace(
+                "include!(\"rfs_fsm.rs\")",
+                &format!("include!(\"{fsm_name}\")"),
+            );
+        }
+        let srcp = dir.join("main.rs");
+        std::fs::write(&srcp, code).expect("write test source");
+        let o = std::process::Command::new(common::toolchain::rustc())
+            .args(["--edition", "2021", "--test"])
+            .arg(&srcp)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .expect("run rustc on generated test monitor");
+        assert!(
+            o.status.success(),
+            "rustc failed on generated Rust test monitor:\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    cache.insert(format!("{backend}:{tag}"), bin.clone());
+    bin
+}
+
+/// Parse the per-test outcomes from a generated test-monitor run's stdout as
+/// (name, passed) pairs. Rust (libtest) prints `test tests::<name> ... ok|FAILED`;
+/// C prints `PASS <name>` / `FAIL <name>`. Both reduce to the same sorted set of
+/// (name, passed) - the backend-parity unit. A FAIL spec with an IMMEDIATE
+/// violation (body false from sample 0) makes every step record a violation, so
+/// `positive_sequence_runs` fails in BOTH backends - parity is agreement, not
+/// "both pass".
+fn parse_testmon_outcomes(stdout: &str, backend: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = stdout
+        .lines()
+        .filter_map(|l| {
+            if backend == "c" {
+                if let Some(n) = l.strip_prefix("PASS ") {
+                    Some((n.trim().to_string(), true))
+                } else if let Some(n) = l.strip_prefix("FAIL ") {
+                    Some((n.trim().to_string(), false))
+                } else {
+                    None
+                }
+            } else {
+                // `test tests::<name> ... ok` / `... FAILED`
+                let rest = l.strip_prefix("test tests::")?;
+                let mut parts = rest.split_whitespace();
+                let name = parts.next()?.to_string();
+                let passed = rest.contains("... ok");
+                Some((name, passed))
+            }
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The random-trace coverage line - the one stdout artifact directly comparable
+/// across backends (both print `random_trace seed=... steps=... ok=... ...`).
+fn testmon_coverage_line(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|l| {
+        let i = l.find("random_trace seed=")?;
+        Some(l[i..].to_string())
+    })
+}
+
+/// Five-surface leg 5: generate + compile + run BOTH backends' exact test
+/// monitors for a spec and assert BACKEND PARITY - the exit codes agree, the
+/// per-test outcomes (name, passed) are identical, and the random-trace coverage
+/// line is byte-identical. This proves the trigger forms render in the per-test
+/// monitor structs (the core of 8D.4) and that Rust/C agree on every planned
+/// test - whatever the verdict. A FAIL spec with an immediate violation fails
+/// `positive_sequence_runs` in BOTH backends (parity), not just one.
+fn testmon_parity(src: &str, tag: &str) {
+    let mut outs: Vec<(String, i32, String)> = Vec::new();
+    for backend in ["rust", "c"] {
+        let bin = testmon_binary(backend, src, tag);
+        let r = std::process::Command::new(&bin)
+            .output()
+            .unwrap_or_else(|e| panic!("run {backend} test monitor: {e}"));
+        let code = r.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&r.stdout).into_owned();
+        outs.push((backend.to_string(), code, stdout));
+    }
+    let (rb, rc, rout) = &outs[0];
+    let (cb, cc, cout) = &outs[1];
+    // Compare success/failure, NOT the raw code: a failing Rust test panics
+    // (exit 101) while a failing C test returns cleanly (exit 1) - the same
+    // backend convention difference backend_parity_test accommodates.
+    assert_eq!(
+        *rc == 0,
+        *cc == 0,
+        "{tag}: pass/fail must match across backends (rust={rc} c={cc})\n[rust]\n{rout}\n[c]\n{cout}"
+    );
+    let r_outcomes = parse_testmon_outcomes(rout, rb);
+    let c_outcomes = parse_testmon_outcomes(cout, cb);
+    assert!(
+        !r_outcomes.is_empty(),
+        "rust test monitor produced no per-test lines"
+    );
+    assert_eq!(
+        r_outcomes, c_outcomes,
+        "{tag}: per-test outcomes must be identical across backends\n[rust]\n{:?}\n[c]\n{:?}",
+        r_outcomes, c_outcomes
+    );
+    // The random-trace line: Rust prints it only under --nocapture (libtest
+    // captures stdout otherwise), so re-run just that test; C prints it
+    // unconditionally.
+    let rt_name = r_outcomes
+        .iter()
+        .find(|t| t.0.starts_with("random_trace_seed"))
+        .expect("random-trace test missing from the plan")
+        .0
+        .clone();
+    let rbin = testmon_binary("rust", src, tag);
+    let rt = std::process::Command::new(&rbin)
+        .args(["--exact", &format!("tests::{rt_name}"), "--nocapture"])
+        .output()
+        .expect("run rust random-trace test");
+    let r_cov = testmon_coverage_line(&String::from_utf8_lossy(&rt.stdout))
+        .unwrap_or_else(|| "rust coverage line missing".into());
+    let c_cov = testmon_coverage_line(cout).unwrap_or_else(|| "c coverage line missing".into());
+    assert_eq!(
+        r_cov, c_cov,
+        "{tag}: random-trace coverage lines must be byte-identical"
+    );
+}
+
 #[test]
 fn task1a_input_is_pass_and_fail() {
     parity_task1a(SMT_II_PASS_SRC, "ii_pass", false, |_| 0);
@@ -1146,10 +1397,12 @@ fn task8c_next_prev_identity() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 8D: value_at(trigger / trigger_prev, expr) - SMT-side pins (the cheap
-// half). Exact mode still rejects the forms until 8D.3, so these assert the
-// three SMT surfaces (ref + both generated backends); the full five-surface
-// parity re-lands in 8D.4.
+// Task 8D: value_at(trigger / trigger_prev, expr) - FIVE-SURFACE parity pins
+// (8D.4). Every pin asserts all five surfaces agree: exact ref (in-process
+// BFS), smt-bounded ref (in-process), generated Rust SMT, generated C SMT,
+// and the generated rust/c exact test monitors (backend-parity). PASS outputs
+// byte-compare across the SMT surfaces; FAILs assert exit parity + the pinned
+// summary fragment (witness payloads are solver-model-dependent).
 // ---------------------------------------------------------------------------
 
 /// The demo correlation (PASS): an input Evt(x) obliges a later input Evt2(y)
@@ -1215,27 +1468,35 @@ module smt_trig_fail {
 }
 "#;
 
-/// The trigger_prev vacuity pin: the antecedent `counter == 7` holds ONLY at
-/// sample 0 (the initial configuration; counter then increments forever). The
+/// The trigger_prev vacuity pin: the antecedent `state == Start` holds ONLY at
+/// sample 0 (the machine leaves Start permanently after the first Tick). The
 /// single obligation instance is triggered at sample 0, whose body references
 /// trigger_prev - no pre-trigger sample exists, so the instance is VACUOUSLY
 /// SATISFIED. A saturating or current-value trigger_prev would read counter(0)
 /// = 7 != 100 and false-fail; only the vacuity rule yields PASS at every bound.
+/// (The antecedent is state-based, NOT `counter == 7`: a counter-based
+/// antecedent re-holds after the bit<8> wraps mod 256 back to 7, triggering a
+/// later instance with a REAL trigger_prev read - a genuine deep violation the
+/// bounded SMT surfaces cannot see but the complete exact ref can. State-based
+/// keeps the antecedent sample-0-only on every path, so all five surfaces agree.)
 const SMT_TRIGPREV_VACUOUS_SRC: &str = r#"
 module smt_trigprev_vac {
-  enum State { Idle }
-  initial Idle
+  enum State { Start, Run }
+  initial Start
 
   event Tick
 
   var counter: bit<8> init 7
 
-  transition Idle on Tick {
-    next Idle;
+  transition Start on Tick {
+    next Run;
+  }
+  transition Run on Tick {
+    next Run;
     set counter = counter + 1;
   }
 
-  prop p : always (counter == 7 -> bounded_eventually[3](value_at(trigger_prev, counter) == 100)) ;
+  prop p : always (state == Start -> bounded_eventually[3](value_at(trigger_prev, counter) == 100)) ;
 }
 "#;
 
@@ -1333,12 +1594,79 @@ module smt_prev_trig_compose {
 }
 "#;
 
+/// Persistent consequent (PASS): `always (input_is(E(V(x))) -> always(
+/// value_at(trigger, counter) == 9))`. E's step sets counter to 9, so the
+/// ACTIVATION SAMPLE's post-step configuration has counter = 9; Tick then
+/// advances it, but at every later sample the body must still read the snapshot
+/// (9), not the current value - a now-read would false-fail from the next step
+/// on. Five-surface: exact ref pass-complete, SMT surfaces PASS, generated test
+/// monitors backend-parity.
+const SMT_TRIG_PERSIST_PASS_SRC: &str = r#"
+module smt_trig_persist_pass {
+  enum State { A }
+  initial A
+
+  event E(V(x: bit<8>))
+  event Tick
+
+  var counter: bit<8> init 5
+
+  transition A on E(V(_)) {
+    next A;
+    set counter = 9;
+  }
+  transition A on Tick {
+    next A;
+    set counter = counter + 1;
+  }
+
+  prop p : always (input_is(E(V(x))) -> always(value_at(trigger, counter) == 9)) ;
+}
+"#;
+
+/// The persistent-consequent FAIL twin: the body demands value_at(trigger,
+/// counter) == 8, but the activation sample has counter = 9 - so the body fails
+/// at the trigger (activation) sample itself. A now-read would also fail, but
+/// for a different reason (it would read the advancing counter); the snapshot
+/// read fails immediately and deterministically.
+const SMT_TRIG_PERSIST_FAIL_SRC: &str = r#"
+module smt_trig_persist_fail {
+  enum State { A }
+  initial A
+
+  event E(V(x: bit<8>))
+  event Tick
+
+  var counter: bit<8> init 5
+
+  transition A on E(V(_)) {
+    next A;
+    set counter = 9;
+  }
+  transition A on Tick {
+    next A;
+    set counter = counter + 1;
+  }
+
+  prop p : always (input_is(E(V(x))) -> always(value_at(trigger, counter) == 8)) ;
+}
+"#;
+
 #[test]
 fn task8d_trigger_pass() {
     // The trigger-time correlation holds at every bound. FULL class (an
     // always-implication with a BE consequent) - checked via --full-properties
-    // on all three surfaces, so the pass is genuine, not an omission.
+    // on all three SMT surfaces, so the pass is genuine, not an omission.
+    // Five-surface (8D.4): the exact ref finds NO violation (the 256-valued x
+    // combined with the wrapping counter exceeds the 1M-state cap, so a bounded
+    // run asserts no-violation - agreeing with the SMT PASS-within-bound), and
+    // the generated exact test monitors (both backends) render the trigger
+    // snapshot + are backend-parity. The body's `input_is(Evt2(W(y))) && y ==
+    // x + value_at(trigger, counter)` is a bind-bearing fused signal - this pin
+    // also exercises the C fused-path trig setup (the 8C fused-correction shape).
+    exact_ref_no_violation(SMT_TRIG_PASS_SRC, 200_000);
     parity_task1a(SMT_TRIG_PASS_SRC, "trig_pass", true, |_| 0);
+    testmon_parity(SMT_TRIG_PASS_SRC, "trig_pass");
 }
 
 #[test]
@@ -1376,6 +1704,20 @@ fn task8d_trigger_fail_stale_counter() {
             );
         }
     }
+    // Five-surface (8D.4): exact ref FAILs with the pinned label, and the
+    // generated exact test monitors (both backends) render the trigger snapshot
+    // + are backend-parity.
+    assert_eq!(
+        exact_ref_status(SMT_TRIG_FAIL_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::Fail,
+        "exact ref must FAIL the stale-counter defect"
+    );
+    assert_eq!(
+        exact_ref_fail(SMT_TRIG_FAIL_SRC).map(|f| f.1),
+        Some("correlate".to_string()),
+        "pinned exact-ref FAIL label"
+    );
+    testmon_parity(SMT_TRIG_FAIL_SRC, "trig_fail");
 }
 
 #[test]
@@ -1384,7 +1726,15 @@ fn task8d_trigger_prev_vacuous_at_0() {
     // vacuously satisfied, so PASS at every bound (a saturating read would
     // false-fail). FULL class - checked via --full-properties so the pass is
     // the vacuity rule firing, not an omission.
+    // Five-surface (8D.4): exact ref is pass-complete (the vacuity gate fires)
+    // and the generated exact test monitors are backend-parity.
+    assert_eq!(
+        exact_ref_status(SMT_TRIGPREV_VACUOUS_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "exact ref must be pass-complete (vacuous at trigger 0)"
+    );
     parity_task1a(SMT_TRIGPREV_VACUOUS_SRC, "trigprev_vac", true, |_| 0);
+    testmon_parity(SMT_TRIGPREV_VACUOUS_SRC, "trigprev_vac");
 }
 
 #[test]
@@ -1394,6 +1744,18 @@ fn task8d_trigger_at_0_well_defined() {
     // well-defined (not vacuous like trigger_prev-at-0).
     // The one-shot window is 2: at bound 1 it exceeds the horizon (pending ->
     // PASS), from bound 2 on the full window is checked and ==8 never holds.
+    // Five-surface (8D.4): exact ref agrees on both twins (pass-complete /
+    // fail) and the generated exact test monitors are backend-parity.
+    assert_eq!(
+        exact_ref_status(SMT_TRIG_AT0_PASS_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "trigger-at-0 ==7 must be pass-complete"
+    );
+    assert_eq!(
+        exact_ref_status(SMT_TRIG_AT0_FAIL_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::Fail,
+        "trigger-at-0 ==8 must FAIL (well-defined, not vacuous)"
+    );
     parity_task1a(SMT_TRIG_AT0_PASS_SRC, "trig_at0_pass", false, |_| 0);
     parity_task1a(SMT_TRIG_AT0_FAIL_SRC, "trig_at0_fail", false, |b| {
         if b >= 2 {
@@ -1402,6 +1764,8 @@ fn task8d_trigger_at_0_well_defined() {
             0
         }
     });
+    testmon_parity(SMT_TRIG_AT0_PASS_SRC, "trig_at0_pass");
+    testmon_parity(SMT_TRIG_AT0_FAIL_SRC, "trig_at0_fail");
 }
 
 #[test]
@@ -1409,7 +1773,15 @@ fn task8d_trigger_prev_oneshot_skipped() {
     // A top-level one-shot BE with a trigger_prev body is vacuously satisfied
     // (triggered at sample 0, no pre-trigger sample) - the check site skips it
     // entirely, so PASS at every bound. DEFAULT class (no --full-properties).
+    // Five-surface (8D.4): exact ref is pass-complete and the generated exact
+    // test monitors are backend-parity.
+    assert_eq!(
+        exact_ref_status(SMT_TRIGPREV_ONESHOT_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "one-shot trigger_prev must be vacuously satisfied"
+    );
     parity_task1a(SMT_TRIGPREV_ONESHOT_SRC, "trigprev_oneshot", false, |_| 0);
+    testmon_parity(SMT_TRIGPREV_ONESHOT_SRC, "trigprev_oneshot");
 }
 
 #[test]
@@ -1418,7 +1790,110 @@ fn task8d_prev_trigger_compose() {
     // at every bound. Confirms the 8D machinery leaves 8C's prev semantics
     // intact inside obligation bodies. FULL class - checked via
     // --full-properties so the pass is genuine, not an omission.
+    // Five-surface (8D.4): exact ref is pass-complete and the generated exact
+    // test monitors are backend-parity.
+    assert_eq!(
+        exact_ref_status(SMT_PREV_TRIG_COMPOSE_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "prev/trigger composition must be pass-complete"
+    );
     parity_task1a(SMT_PREV_TRIG_COMPOSE_SRC, "prev_trig_compose", true, |_| 0);
+    testmon_parity(SMT_PREV_TRIG_COMPOSE_SRC, "prev_trig_compose");
+}
+
+#[test]
+fn task8d_persistent_consequent() {
+    // Item 5: the persistent always-consequent reads the ACTIVATION sample's
+    // post-step configuration at every later sample. PASS twin (==9): exact ref
+    // is pass-complete, the SMT surfaces PASS under --full-properties, and the
+    // generated exact test monitors are backend-parity.
+    assert_eq!(
+        exact_ref_status(SMT_TRIG_PERSIST_PASS_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "persistent consequent must read the activation snapshot (==9)"
+    );
+    parity_task1a(SMT_TRIG_PERSIST_PASS_SRC, "trig_persist_pass", true, |_| 0);
+    testmon_parity(SMT_TRIG_PERSIST_PASS_SRC, "trig_persist_pass");
+
+    // FAIL twin (==8): the activation sample has counter = 9, so the body fails
+    // at the trigger (activation) sample itself. Exact ref FAILs with the pinned
+    // label + step; the SMT surfaces agree on exit parity + the summary fragment
+    // (E cannot fire at sample 0, so bound 1 is still pending -> PASS; from
+    // bound 2 on the activation is reachable and the body never holds).
+    assert_eq!(
+        exact_ref_status(SMT_TRIG_PERSIST_FAIL_SRC),
+        rfs::codegen::mc_concepts::ExactStatus::Fail,
+        "persistent consequent ==8 must FAIL at the activation sample"
+    );
+    assert_eq!(
+        exact_ref_fail(SMT_TRIG_PERSIST_FAIL_SRC).map(|f| (f.1, f.2)),
+        Some(("p".to_string(), 1)),
+        "pinned exact-ref FAIL (label, step)"
+    );
+    let note = version_note();
+    for &bound in &BOUNDS {
+        let expect_exit = if bound >= 2 { 1 } else { 0 };
+        let (ref_code, ref_out, _warnings) =
+            ref_smt(SMT_TRIG_PERSIST_FAIL_SRC, bound, true, false, "all");
+        assert_eq!(ref_code, expect_exit, "ref exit at bound {bound} {note}");
+        if expect_exit == 1 {
+            assert!(
+                ref_out.contains("reason=property-violation label=p"),
+                "pinned FAIL summary missing at bound {bound} {note}:\n{ref_out}"
+            );
+        }
+        for backend in ["rust", "c"] {
+            let bin = smt_binary(backend, SMT_TRIG_PERSIST_FAIL_SRC, "trig_persist_fail");
+            let (gen_code, _gen_out) =
+                run_bin(&bin, &["--bound", &bound.to_string(), "--full-properties"]);
+            assert_eq!(
+                ref_code, gen_code,
+                "{backend} exit mismatch at bound {bound} {note}"
+            );
+        }
+    }
+    testmon_parity(SMT_TRIG_PERSIST_FAIL_SRC, "trig_persist_fail");
+}
+
+/// Provider-gating proof: a trigger-FREE spec's generated exact test monitor
+/// output carries NO trig snapshot fields (the per-node `n{id}_trig_*` / `n{id}_
+/// trig_prev_*` fields are emitted only for provider nodes whose body uses a
+/// trigger designator). This is the byte-identity guarantee at the codegen level
+/// - a trigger-free generation is unchanged by 8D.4.
+#[test]
+fn task8d_trigger_free_generation_has_no_trig_fields() {
+    // A plain always-safety spec with no value_at(trigger, ...) anywhere.
+    const TRIG_FREE_SRC: &str = r#"
+module trig_free {
+  enum State { A, B }
+  initial A
+  event Go
+  var flag: bool init false
+  transition A on Go { next B; set flag = true; }
+  transition B on Go { next A; set flag = false; }
+  prop safe : always (state == A || state == B) ;
+}
+"#;
+    for backend in ["rust", "c"] {
+        let ir = rfs::parse_source(TRIG_FREE_SRC).unwrap();
+        let b = rfs::codegen::get_backend(backend).unwrap();
+        let options = rfs::codegen::BackendOptions {
+            steps: 4,
+            ..rfs::codegen::BackendOptions::default()
+        };
+        let out = rfs::codegen::CodegenCommandKind::UnitTests
+            .run(b, &ir, &options)
+            .unwrap_or_else(|e| panic!("{backend} codegen: {e:?}"));
+        let all = format!(
+            "{}\n{}",
+            out.primary_code(),
+            out.fsm_code.as_deref().unwrap_or("")
+        );
+        assert!(
+            !all.contains("_trig_state") && !all.contains("_trig_prev_"),
+            "{backend}: a trigger-free generation must emit no trig snapshot fields\n{all}"
+        );
+    }
 }
 
 #[test]

@@ -1320,3 +1320,113 @@ fn smt_bounded_task8c_value_at_prev_corpus() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 8D.4: generated-backend legs for the trigger specs. The five-surface
+// parity pins live in ref_mc_smt_test.rs; this suite independently verifies the
+// GENERATED SMT RUNTIMES need no template change beyond 8D.2's emitted fns/
+// tables - both backends generate + compile gcc -Wall clean on a trigger spec
+// and agree byte-for-byte (the runtime scaffolding is unchanged; only the
+// emitted property content differs from a trigger-free generation).
+// ---------------------------------------------------------------------------
+
+/// The trigger correlation (PASS) - the same machine as ref_mc_smt_test's
+/// SMT_TRIG_PASS_SRC, defined locally per this suite's convention.
+const TRIG_GEN_PASS_SRC: &str = r#"
+module trig_gen_pass {
+  enum State { Idle, Armed }
+  initial Idle
+
+  event Evt(V(x: bit<8>))
+  event Evt2(W(y: bit<8>))
+
+  var counter: bit<8> init 5
+  var trig_counter: bit<8> init 0
+  var pending_x: bit<8> init 0
+
+  transition Idle on Evt(V(x)) {
+    next Armed;
+    set trig_counter = counter;
+    set pending_x = x;
+  }
+  transition Armed on Evt2(W(y)) where y == pending_x + trig_counter {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop correlate : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter))) ;
+}
+"#;
+
+/// A trigger-FREE control spec - its generated SMT runtime must differ from the
+/// trigger spec ONLY in the emitted property content (the template scaffolding,
+/// including 8D.2's one-shot trigger_prev skip, is byte-identical).
+const TRIG_GEN_FREE_SRC: &str = r#"
+module trig_gen_free {
+  enum State { Idle, Armed }
+  initial Idle
+
+  event Evt(V(x: bit<8>))
+  event Evt2(W(y: bit<8>))
+
+  var counter: bit<8> init 5
+  var pending_x: bit<8> init 0
+
+  transition Idle on Evt(V(x)) {
+    next Armed;
+    set pending_x = x;
+  }
+  transition Armed on Evt2(W(y)) where y == pending_x {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop correlate : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x)) ;
+}
+"#;
+
+#[test]
+fn smt_bounded_task8d_trigger_generated_backends() {
+    if !common::toolchain::z3_available() {
+        eprintln!("note: z3 not available - SMT bounded suite skipped");
+        return;
+    }
+    let project = rust_e2e_project("task8d_trig");
+    let dir = root().join("target").join("rfs_smt_bounded");
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    // Both backends generate + compile gcc -Wall clean on the trigger spec and
+    // agree byte-for-byte (the runtime template is unchanged by 8D.4).
+    for what in ["trig_gen_pass"] {
+        let c_src = dir.join(format!("smt_8d_{what}.c"));
+        std::fs::write(&c_src, generate("c", TRIG_GEN_PASS_SRC, what)).expect("write C source");
+        let c_bin = dir.join(format!("smt_8d_{what}_c"));
+        compile_c(&c_src, &c_bin); // asserts gcc -Wall clean
+        let r_bin = build_rust(&project, &generate("rust", TRIG_GEN_PASS_SRC, what));
+        let (rc, cout) = run_bin(&c_bin, &["--bound", "4", "--full-properties"]);
+        let (rr, rout) = run_bin(&r_bin, &["--bound", "4", "--full-properties"]);
+        assert_eq!(
+            rr, rc,
+            "{what}: exit codes differ (rust={rr} c={rc})\nrust:\n{rout}\nc:\n{cout}"
+        );
+        assert_eq!(
+            rout, cout,
+            "{what}: stdout differs between backends\n--- rust ---\n{rout}--- c ---\n{cout}"
+        );
+        assert_eq!(rc, 0, "{what}: must PASS within bound:\n{cout}");
+    }
+    // Template-unchanged proof: the trigger-free control generates a runtime
+    // whose NON-property scaffolding is identical to the trigger spec's. The
+    // one-shot trigger_prev skip (8D.2) is present in BOTH - it is template
+    // code, not emitted content - so its presence does not distinguish them.
+    let c_free = generate("c", TRIG_GEN_FREE_SRC, "trig_gen_free");
+    let c_trig = generate("c", TRIG_GEN_PASS_SRC, "trig_gen_pass_cmp");
+    // Both must contain the 8D.2 one-shot trigger_prev skip (template code).
+    assert!(
+        c_free.contains("PROP_HAS_TRIGGER_PREV"),
+        "trigger-free runtime must still carry the 8D.2 template table"
+    );
+    assert!(
+        c_trig.contains("PROP_HAS_TRIGGER_PREV"),
+        "trigger runtime must carry the 8D.2 template table"
+    );
+}

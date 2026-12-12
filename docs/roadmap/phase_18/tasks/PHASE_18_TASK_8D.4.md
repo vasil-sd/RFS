@@ -210,6 +210,10 @@ one failing surface must be visible as a red pin, not a silent divergence.
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| C fused-path trigger-only-signal fix | `fused_sig_expr_c`'s return-None condition dropped `&& trig_names.is_none()`: a trigger-ONLY signal (no binds/caps/stores) was entering the fused renderer and dying with "no binds to fuse"; it now falls through to the plain path (`gen_signal_c_capped`), which resolves trig names. Bind-bearing signals that also reference a trigger still take the fused path with the trig maps (the 8C fused-correction shape). Found by `task8d_trigger_prev_oneshot_skipped`. |
+| Vacuity-spec wrap-around correction | `SMT_TRIGPREV_VACUOUS_SRC`'s antecedent changed from `counter == 7` to `state == Start` (the machine leaves Start permanently): a counter-based antecedent re-holds after the bit<8> wraps mod 256 back to 7 (sample 256), triggering a later instance with a REAL trigger_prev read - a genuine deep violation the complete exact ref finds (FAIL step 258) but the bounded SMT surfaces cannot see. State-based keeps the antecedent sample-0-only on every path so all five surfaces agree. |
+| Bounded no-violation exact-ref leg for the large PASS twin | The trigger PASS twin's 256-valued x combined with the wrapping counter exceeds the default 1M-state cap, so a complete exact-ref run is impractical in-test; the leg uses `exact_ref_no_violation` (bounded 200k states) asserting no-violation - the meaningful parity agreeing with the SMT PASS-within-bound. |
+| Clippy baseline preservation | Three cited `#[allow(clippy::too_many_arguments)]` on the C functions the trig pair pushed over the 7-arg limit (`render_signal_expr_c`, `render_fused_check_c`, `gen_signal_c_capped`); removed a redundant explicit tuple annotation on the flowing-trig binding (very-complex-type); four `unwrap_or_else(\|\| "A")` -> `unwrap_or("A")`. Net: the real-warning set is identical to pristine master. |
 
 ### Changes in design decisions (optional)
 

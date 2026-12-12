@@ -359,6 +359,7 @@ fn render_invariant_test_c(
     // signal takes the per-pattern-helper path below.
     {
         if crate::codegen::monitor::needs_fused_rendering(&inv.signal) {
+            // Task 8D: invariants sit outside obligation bodies - no trigger context.
             let fused = crate::codegen::backends::c::fsm::render_fused_check_c(
                 module,
                 variants,
@@ -367,6 +368,8 @@ fn render_invariant_test_c(
                 None,
                 &[],
                 &[],
+                None,
+                None,
             )
             .map_err(|e| vec![format!("invariant '{}': {e}", inv.label)])?;
             let bound = match inv.bound {
@@ -428,6 +431,7 @@ fn render_invariant_test_c(
                 })?,
         );
     }
+    // Task 8D: invariants sit outside obligation bodies - no trigger context.
     let sig = crate::codegen::backends::c::fsm::render_signal_expr_c(
         module,
         &inv.signal,
@@ -435,6 +439,8 @@ fn render_invariant_test_c(
         &input_pats,
         &output_pats,
         &[],
+        None,
+        None,
     )
     .map_err(|e| vec![format!("invariant '{}': {e}", inv.label)])?;
     let _ = writeln!(

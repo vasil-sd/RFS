@@ -525,9 +525,15 @@ fn render_invariant_test(
     inv: &InvariantCase,
     k: usize,
 ) -> Result<String, Vec<String>> {
-    let sig =
-        crate::codegen::backends::rust::fsm::render_signal_expr(module, variants, &inv.signal)
-            .map_err(|e| vec![format!("invariant '{}': {}", inv.label, e)])?;
+    // Task 8D: invariants sit outside obligation bodies - no trigger context.
+    let sig = crate::codegen::backends::rust::fsm::render_signal_expr(
+        module,
+        variants,
+        &inv.signal,
+        None,
+        None,
+    )
+    .map_err(|e| vec![format!("invariant '{}': {}", inv.label, e)])?;
     let bound = match inv.bound {
         None => "None".to_string(),
         Some(n) => format!("Some({n})"),

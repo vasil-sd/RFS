@@ -132,6 +132,9 @@ enum Piece {
 /// referencing pattern helpers named `{prefix}_in_<i>` / `{prefix}_out_<i>`.
 /// Shared by the monitor renderer (prefix `mon_<m>`), the liveness sample
 /// evaluator and the generated invariant tests (Phase 5 task 6).
+// Task 8D.4: the trig_names / trig_prev_maps push this over clippy's 7-arg
+// limit - they are a cohesive trigger-snapshot accessor pair, not splittable.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_signal_expr_c(
     module: &Module,
     sig: &SignalExpr,
@@ -139,6 +142,8 @@ pub(crate) fn render_signal_expr_c(
     input_pats: &[&EventPattern],
     output_pats: &[&OutputPattern],
     caps: &[(String, String, crate::lang::validator::ExprType)],
+    trig_names: Option<&std::collections::HashMap<String, String>>,
+    trig_prev_names: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<String, String> {
     match sig {
         SignalExpr::Atom(SignalAtom::True) => Ok("(true)".into()),
@@ -163,6 +168,11 @@ pub(crate) fn render_signal_expr_c(
                 prev_names.insert(v.name.clone(), format!("s->prev_vars.{}", c_ident(&v.name)));
             }
             ctx.prev_names = Some(prev_names);
+            // Task 8D: trigger-designated expressions resolve against the
+            // obligation's snapshot fields (the provider is fixed at codegen
+            // time - the expression reads them through `m` at run time).
+            ctx.trig_names = trig_names.cloned();
+            ctx.trig_prev_names = trig_prev_names.cloned();
             // Task 8B: carried captures resolve to the monitor's capture fields.
             for (n, e, t) in caps {
                 ctx.names.insert(n.clone(), e.clone());
@@ -186,17 +196,62 @@ pub(crate) fn render_signal_expr_c(
         }
         SignalExpr::Not(inner) => Ok(format!(
             "(!({}))",
-            render_signal_expr_c(module, inner, prefix, input_pats, output_pats, caps)?
+            render_signal_expr_c(
+                module,
+                inner,
+                prefix,
+                input_pats,
+                output_pats,
+                caps,
+                trig_names,
+                trig_prev_names
+            )?
         )),
         SignalExpr::And(l, r) => Ok(format!(
             "({}) && ({})",
-            render_signal_expr_c(module, l, prefix, input_pats, output_pats, caps)?,
-            render_signal_expr_c(module, r, prefix, input_pats, output_pats, caps)?
+            render_signal_expr_c(
+                module,
+                l,
+                prefix,
+                input_pats,
+                output_pats,
+                caps,
+                trig_names,
+                trig_prev_names
+            )?,
+            render_signal_expr_c(
+                module,
+                r,
+                prefix,
+                input_pats,
+                output_pats,
+                caps,
+                trig_names,
+                trig_prev_names
+            )?
         )),
         SignalExpr::Or(l, r) => Ok(format!(
             "({}) || ({})",
-            render_signal_expr_c(module, l, prefix, input_pats, output_pats, caps)?,
-            render_signal_expr_c(module, r, prefix, input_pats, output_pats, caps)?
+            render_signal_expr_c(
+                module,
+                l,
+                prefix,
+                input_pats,
+                output_pats,
+                caps,
+                trig_names,
+                trig_prev_names
+            )?,
+            render_signal_expr_c(
+                module,
+                r,
+                prefix,
+                input_pats,
+                output_pats,
+                caps,
+                trig_names,
+                trig_prev_names
+            )?
         )),
     }
 }
@@ -206,6 +261,9 @@ pub(crate) fn render_signal_expr_c(
 /// captures every bound field into a local (defaults elsewhere), and sets a
 /// per-atom matched flag; the boolean structure is then evaluated inline with
 /// those locals in scope. Returns the full `static bool {prefix}_check(...)` body.
+// Task 8D.4: the trig_names / trig_prev_maps push this over clippy's 7-arg
+// limit - they are a cohesive trigger-snapshot accessor pair, not splittable.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_fused_check_c(
     module: &Module,
     variants: &FsmVariants,
@@ -214,6 +272,8 @@ pub(crate) fn render_fused_check_c(
     m_name: Option<&str>,
     caps: &[(String, String, crate::lang::validator::ExprType)],
     stores: &[(String, String)],
+    trig_names: Option<&std::collections::HashMap<String, String>>,
+    trig_prev_names: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<String, String> {
     let mut establishing = Vec::new();
     collect_establishing(sig, &mut establishing);
@@ -494,6 +554,11 @@ pub(crate) fn render_fused_check_c(
         prev_names.insert(v.name.clone(), format!("s->prev_vars.{}", c_ident(&v.name)));
     }
     ctx.prev_names = Some(prev_names);
+    // Task 8D: trigger-designated expressions resolve against the obligation's
+    // snapshot fields (the fused path must carry them too - without this a
+    // bind-bearing signal containing value_at(trigger) fails codegen).
+    ctx.trig_names = trig_names.cloned();
+    ctx.trig_prev_names = trig_prev_names.cloned();
     for (name, local) in locals_order.iter().zip(local_names.iter()) {
         ctx.names.insert(name.clone(), local.clone());
     }
@@ -1552,6 +1617,12 @@ struct Ctx {
     /// Task 8C: previous-sample accessors for value_at(prev, ...) - the
     /// generated Sample carries prev_vars / prev_state (NULL at sample 0).
     prev_names: Option<std::collections::HashMap<String, String>>,
+    /// Task 8D: trigger-sample snapshot accessors for value_at(trigger, ...)
+    /// (`m->n{id}_trig_{name}` / `m->n{id}_trig_state`). None outside a
+    /// trigger-designated expression.
+    trig_names: Option<std::collections::HashMap<String, String>>,
+    /// Task 8D: pre-trigger snapshot accessors for value_at(trigger_prev, ...).
+    trig_prev_names: Option<std::collections::HashMap<String, String>>,
 }
 
 /// True iff `ident` occurs in `s` as a whole C identifier (word boundaries).
@@ -1683,12 +1754,40 @@ fn gen_expr_c(e: &Expr, env: &Env, ctx: &Ctx, module: &Module) -> Result<String,
                         .ok_or("value_at(prev) rendered without prev accessors")?,
                     state_variants: ctx.state_variants.clone(),
                     prev_names: None, // no nesting (validator rejects it)
+                    trig_names: None,
+                    trig_prev_names: None,
                 };
                 gen_expr_c(inner, env, &pctx, module)
             }
-            ValueAtTime::Trigger | ValueAtTime::TriggerPrev => Err(
-                "value_at(trigger, ...) / value_at(trigger_prev, ...) are not yet implemented (task 8D)".into(),
-            ),
+            // Task 8D: trigger / trigger_prev resolve against the enclosing
+            // obligation's snapshot fields (the provider is fixed at codegen
+            // time - the expression reads them through `m` at run time).
+            ValueAtTime::Trigger => {
+                let pctx = Ctx {
+                    names: ctx
+                        .trig_names
+                        .clone()
+                        .ok_or("value_at(trigger) rendered without trigger accessors")?,
+                    state_variants: ctx.state_variants.clone(),
+                    prev_names: None,
+                    trig_names: None,
+                    trig_prev_names: None,
+                };
+                gen_expr_c(inner, env, &pctx, module)
+            }
+            ValueAtTime::TriggerPrev => {
+                let pctx = Ctx {
+                    names: ctx
+                        .trig_prev_names
+                        .clone()
+                        .ok_or("value_at(trigger_prev) rendered without pre-trigger accessors")?,
+                    state_variants: ctx.state_variants.clone(),
+                    prev_names: None,
+                    trig_names: None,
+                    trig_prev_names: None,
+                };
+                gen_expr_c(inner, env, &pctx, module)
+            }
         },
         Expr::Int { value } => Ok(int_c_literal(*value, width)),
         Expr::Bool { value } => Ok(if *value {
@@ -2030,6 +2129,7 @@ impl<'a> Gen<'a> {
             &mut fused_fns,
             "",
             &[],
+            None, // Task 8D: no enclosing persistent at the top level
         )?;
 
         let kind = if plan.is_assumption {
@@ -2112,7 +2212,16 @@ impl<'a> Gen<'a> {
         fused_fns: &mut Vec<String>,
         caps: &[(String, String, crate::lang::validator::ExprType)],
         stores: &[(String, String)],
+        trig_names: Option<&std::collections::HashMap<String, String>>,
+        trig_prev_names: Option<&std::collections::HashMap<String, String>>,
     ) -> Option<Result<String, String>> {
+        // Task 8D.4 correction: a trigger-ONLY signal (no binds, no caps, no
+        // stores) must take the PLAIN path - the fused renderer fails with
+        // "no binds to fuse" when there is nothing to fuse. The plain path
+        // (`gen_signal_c_capped`) resolves trig names just fine. The fused path
+        // is entered only when there are real binds/caps/stores, and it still
+        // receives the trig maps for a bind-bearing signal that also references
+        // a trigger (the 8C fused-correction shape).
         if !crate::codegen::monitor::needs_fused_rendering(sig)
             && caps.is_empty()
             && stores.is_empty()
@@ -2120,9 +2229,9 @@ impl<'a> Gen<'a> {
             return None;
         }
         let prefix = format!("mon_{m}_n{id}{tag}");
-        // The check function needs the monitor pointer only when it reads or
-        // writes carried-capture fields.
-        let needs_m = !caps.is_empty() || !stores.is_empty();
+        // The check function needs the monitor pointer when it reads or writes
+        // carried-capture fields OR trigger-snapshot fields (task 8D).
+        let needs_m = !caps.is_empty() || !stores.is_empty() || trig_names.is_some();
         Some(
             render_fused_check_c(
                 self.module,
@@ -2132,6 +2241,8 @@ impl<'a> Gen<'a> {
                 needs_m.then_some(m),
                 caps,
                 stores,
+                trig_names,
+                trig_prev_names,
             )
             .map(|f| {
                 fused_fns.push(f);
@@ -2142,6 +2253,108 @@ impl<'a> Gen<'a> {
                 }
             }),
         )
+    }
+
+    // Task 8D: the trigger-snapshot accessor maps for provider node `p` -
+    // variable paths and `state` resolve to the monitor's snapshot fields.
+    fn trig_names_for_c(module: &Module, p: usize) -> std::collections::HashMap<String, String> {
+        let mut tn = std::collections::HashMap::new();
+        tn.insert("state".into(), format!("m->n{p}_trig_state"));
+        for v in &module.vars {
+            tn.insert(v.name.clone(), format!("m->n{p}_trig_{}", c_ident(&v.name)));
+        }
+        tn
+    }
+
+    fn trig_prev_names_for_c(
+        module: &Module,
+        p: usize,
+    ) -> std::collections::HashMap<String, String> {
+        let mut tpn = std::collections::HashMap::new();
+        tpn.insert("state".into(), format!("m->n{p}_trig_prev_state"));
+        for v in &module.vars {
+            tpn.insert(
+                v.name.clone(),
+                format!("m->n{p}_trig_prev_{}", c_ident(&v.name)),
+            );
+        }
+        tpn
+    }
+
+    /// Task 8D: true when a signal contains a `value_at(trigger, ...)` or
+    /// `value_at(trigger_prev, ...)` anywhere.
+    fn sig_uses_trigger_c(sig: &SignalExpr) -> bool {
+        match sig {
+            SignalExpr::Atom(SignalAtom::VarExpr(e)) => validator::expr_uses_value_at_trigger(e),
+            SignalExpr::Not(i) => Self::sig_uses_trigger_c(i),
+            SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
+                Self::sig_uses_trigger_c(l) || Self::sig_uses_trigger_c(r)
+            }
+            SignalExpr::Atom(_) => false,
+        }
+    }
+
+    /// Task 8D: true when a signal contains a `value_at(trigger_prev, ...)`
+    /// (the trigger designator alone is well-defined at sample 0).
+    fn sig_uses_trigger_prev_c(sig: &SignalExpr) -> bool {
+        match sig {
+            SignalExpr::Atom(SignalAtom::VarExpr(e)) => {
+                validator::expr_uses_value_at_trigger_prev(e)
+            }
+            SignalExpr::Not(i) => Self::sig_uses_trigger_prev_c(i),
+            SignalExpr::And(l, r) | SignalExpr::Or(l, r) => {
+                Self::sig_uses_trigger_prev_c(l) || Self::sig_uses_trigger_prev_c(r)
+            }
+            SignalExpr::Atom(_) => false,
+        }
+    }
+
+    /// Task 8D: true when any signal in a monitor subtree references a trigger
+    /// designator - decides whether a Persistent emits snapshot fields.
+    fn mon_uses_trigger_c(node: &MonNode) -> bool {
+        match node {
+            MonNode::RangeCheck { expr, .. } => Self::sig_uses_trigger_c(expr),
+            MonNode::DelayedCheck {
+                antecedent,
+                consequent,
+                ..
+            } => Self::sig_uses_trigger_c(antecedent) || Self::sig_uses_trigger_c(consequent),
+            MonNode::Obligation { trigger, body, .. } => {
+                Self::sig_uses_trigger_c(trigger) || Self::sig_uses_trigger_c(body)
+            }
+            MonNode::Persistent { trigger, inner, .. } => {
+                Self::sig_uses_trigger_c(trigger) || Self::mon_uses_trigger_c(inner)
+            }
+            MonNode::And(children) | MonNode::Or(children) => {
+                children.iter().any(Self::mon_uses_trigger_c)
+            }
+        }
+    }
+
+    /// Task 8D: true when any signal in a monitor subtree references
+    /// `value_at(trigger_prev, ...)` - the vacuity gate for a Persistent's
+    /// activation at sample 0.
+    fn mon_uses_trigger_prev_c(node: &MonNode) -> bool {
+        match node {
+            MonNode::RangeCheck { expr, .. } => Self::sig_uses_trigger_prev_c(expr),
+            MonNode::DelayedCheck {
+                antecedent,
+                consequent,
+                ..
+            } => {
+                Self::sig_uses_trigger_prev_c(antecedent)
+                    || Self::sig_uses_trigger_prev_c(consequent)
+            }
+            MonNode::Obligation { trigger, body, .. } => {
+                Self::sig_uses_trigger_prev_c(trigger) || Self::sig_uses_trigger_prev_c(body)
+            }
+            MonNode::Persistent { trigger, inner, .. } => {
+                Self::sig_uses_trigger_prev_c(trigger) || Self::mon_uses_trigger_prev_c(inner)
+            }
+            MonNode::And(children) | MonNode::Or(children) => {
+                children.iter().any(Self::mon_uses_trigger_prev_c)
+            }
+        }
     }
 
     /// Task 8B: the trigger signal's fresh bind names with their C field type,
@@ -2226,11 +2439,31 @@ impl<'a> Gen<'a> {
         input_pats: &[&EventPattern],
         output_pats: &[&OutputPattern],
         fused_fns: &mut Vec<String>,
+        trig_names: Option<&std::collections::HashMap<String, String>>,
+        trig_prev_names: Option<&std::collections::HashMap<String, String>>,
     ) -> Result<String, String> {
-        if let Some(r) = self.fused_sig_expr_c(sig, m, id, tag, fused_fns, caps, stores) {
+        if let Some(r) = self.fused_sig_expr_c(
+            sig,
+            m,
+            id,
+            tag,
+            fused_fns,
+            caps,
+            stores,
+            trig_names,
+            trig_prev_names,
+        ) {
             r
         } else {
-            self.gen_signal_c_capped(sig, m, caps, input_pats, output_pats)
+            self.gen_signal_c_capped(
+                sig,
+                m,
+                caps,
+                input_pats,
+                output_pats,
+                trig_names,
+                trig_prev_names,
+            )
         }
     }
 
@@ -2248,9 +2481,21 @@ impl<'a> Gen<'a> {
         fused_fns: &mut Vec<String>,
         gate: &str,
         caps: &[(String, String, crate::lang::validator::ExprType)],
+        trig_provider: Option<usize>,
     ) -> Result<(), String> {
         let id = *next_id;
         *next_id += 1;
+        // Task 8D: the enclosing persistent's trigger-snapshot accessors (None
+        // at top level) - a trigger reference in this subtree resolves to that
+        // node's snapshot fields.
+        let (flowing_trig, flowing_trig_prev) = match trig_provider {
+            Some(p) => {
+                let tn = Self::trig_names_for_c(self.module, p);
+                let tpn = Self::trig_prev_names_for_c(self.module, p);
+                (Some(tn), Some(tpn))
+            }
+            None => (None, None),
+        };
         // Task 8B: a node under a not-yet-activated Persistent must not step
         // (the reference interpreter short-circuits `step_node(inner)` until
         // activation) - wrap its per-sample block in the gate.
@@ -2267,6 +2512,8 @@ impl<'a> Gen<'a> {
                 range,
                 has_prev,
             } => {
+                // Task 8D: a check under a persistent-always consequent sees
+                // the activation's trigger snapshots.
                 let sig_expr = self.gen_signal_capped_c(
                     expr,
                     m,
@@ -2277,6 +2524,8 @@ impl<'a> Gen<'a> {
                     input_pats,
                     output_pats,
                     fused_fns,
+                    flowing_trig.as_ref(),
+                    flowing_trig_prev.as_ref(),
                 )?;
                 sigs.push(sig_expr.clone());
                 fields.push(format!("    bool n{id}_failed;"));
@@ -2317,6 +2566,8 @@ impl<'a> Gen<'a> {
                     .iter()
                     .map(|(n, _, _, _)| (n.clone(), format!("m->n{id}_cap_{n}")))
                     .collect();
+                // Task 8D: the trigger signal may reference an enclosing
+                // persistent's trigger - render it with the flowing snapshots.
                 let tsig_expr = self.gen_signal_capped_c(
                     trigger,
                     m,
@@ -2327,6 +2578,8 @@ impl<'a> Gen<'a> {
                     input_pats,
                     output_pats,
                     fused_fns,
+                    flowing_trig.as_ref(),
+                    flowing_trig_prev.as_ref(),
                 )?;
                 sigs.push(tsig_expr.clone());
                 let own_caps: Vec<(String, String, crate::lang::validator::ExprType)> = cap_names
@@ -2334,6 +2587,19 @@ impl<'a> Gen<'a> {
                     .map(|(n, _t, _d, e)| (n.clone(), format!("m->n{id}_cap_{n}"), e.clone()))
                     .collect();
                 let body_caps = Self::merge_caps_c(caps, &own_caps);
+                // Task 8D: the body's trigger references resolve to the
+                // enclosing persistent's snapshot when present, else to THIS
+                // node's own snapshot fields.
+                let body_provider =
+                    trig_provider.or((Self::sig_uses_trigger_c(body)).then_some(id));
+                let (body_trig, body_trig_prev) = match body_provider {
+                    Some(p) => {
+                        let tn = Self::trig_names_for_c(self.module, p);
+                        let tpn = Self::trig_prev_names_for_c(self.module, p);
+                        (Some(tn), Some(tpn))
+                    }
+                    None => (None, None),
+                };
                 let bsig_expr = self.gen_signal_capped_c(
                     body,
                     m,
@@ -2344,6 +2610,8 @@ impl<'a> Gen<'a> {
                     input_pats,
                     output_pats,
                     fused_fns,
+                    body_trig.as_ref(),
+                    body_trig_prev.as_ref(),
                 )?;
                 sigs.push(bsig_expr.clone());
                 fields.push(format!("    bool n{id}_failed;"));
@@ -2356,23 +2624,77 @@ impl<'a> Gen<'a> {
                     fields.push(format!("    long long n{id}_remaining;"));
                     inits.push(format!("m->n{id}_pending = false; m->n{id}_remaining = 0;"));
                 }
+                // Task 8D: trigger-snapshot fields - emitted only when this
+                // node PROVIDES the snapshots (no enclosing persistent) and
+                // the body actually references a trigger designator.
+                let is_provider = trig_provider.is_none() && Self::sig_uses_trigger_c(body);
+                let has_tp = Self::sig_uses_trigger_prev_c(body);
+                let mut trig_store = String::new();
+                if is_provider {
+                    fields.push(format!("    state_t n{id}_trig_state;"));
+                    inits.push(format!(
+                        "m->n{id}_trig_state = STATE_{};",
+                        self.module
+                            .initial_state
+                            .as_deref()
+                            .unwrap_or("A")
+                            .to_uppercase()
+                    ));
+                    for v in &self.module.vars {
+                        let ty = c_type(&v.ty).unwrap_or_else(|_| "uint8_t".into());
+                        fields.push(format!("    {ty} n{id}_trig_{};", c_ident(&v.name)));
+                        inits.push(format!(
+                            "m->n{id}_trig_{} = {};",
+                            c_ident(&v.name),
+                            default_c_val(self.module, &v.ty)
+                        ));
+                    }
+                    fields.push(format!("    state_t n{id}_trig_prev_state;"));
+                    inits.push(format!(
+                        "m->n{id}_trig_prev_state = STATE_{};",
+                        self.module
+                            .initial_state
+                            .as_deref()
+                            .unwrap_or("A")
+                            .to_uppercase()
+                    ));
+                    for v in &self.module.vars {
+                        let ty = c_type(&v.ty).unwrap_or_else(|_| "uint8_t".into());
+                        fields.push(format!("    {ty} n{id}_trig_prev_{};", c_ident(&v.name)));
+                        inits.push(format!(
+                            "m->n{id}_trig_prev_{} = {};",
+                            c_ident(&v.name),
+                            default_c_val(self.module, &v.ty)
+                        ));
+                    }
+                    trig_store = format!(
+                        "m->n{id}_trig_state = s->to_state; {} m->n{id}_trig_prev_state = s->prev_state; {}",
+                        self.module.vars.iter().map(|v| format!("m->n{id}_trig_{} = s->vars.{};", c_ident(&v.name), c_ident(&v.name))).collect::<Vec<_>>().join(" "),
+                        self.module.vars.iter().map(|v| format!("m->n{id}_trig_prev_{} = s->prev_vars.{};", c_ident(&v.name), c_ident(&v.name))).collect::<Vec<_>>().join(" ")
+                    );
+                }
                 fields.push(format!("    bool n{id}_now;"));
                 inits.push(format!("m->n{id}_now = false;"));
                 let cond = Self::range_cond_c(range);
                 if *bound == 0 {
                     // be[0]: the body must hold at the trigger sample itself.
+                    // Task 8D: an instance triggered at sample 0 with a
+                    // trigger_prev reference is VACUOUSLY SATISFIED.
                     push_block(
                         blocks,
                         format!(
-                            "    if (!m->n{id}_failed && {cond} && ({tsig_expr}) && !({bsig_expr})) {{ m->n{id}_failed = true; m->n{id}_trigger_step = idx; }}\n    m->n{id}_now = m->n{id}_failed;"
+                            "    if (!m->n{id}_failed && {cond} && ({tsig_expr})) {{\n        if (!(idx == 0 && {has_tp})) {{\n            {trig_store}\n            if (!({bsig_expr})) {{ m->n{id}_failed = true; m->n{id}_trigger_step = idx; }}\n        }}\n    }}\n    m->n{id}_now = m->n{id}_failed;"
                         ),
                     );
                 } else {
                     // D-P3-3 pending model (the Rust backend renders).
+                    // Task 8D: the snapshot lands before the first body check
+                    // (store-before-body ordering), and a trigger_prev body
+                    // triggered at sample 0 is born satisfied.
                     push_block(
                         blocks,
                         format!(
-                            "    if (!m->n{id}_failed) {{\n        bool a = {cond} && ({tsig_expr});\n        bool b = ({bsig_expr});\n        if (!m->n{id}_pending && a) {{ m->n{id}_pending = true; m->n{id}_remaining = {bound}; m->n{id}_trigger_step = idx; }}\n        if (m->n{id}_pending) {{\n            if (b) {{ m->n{id}_pending = false; }}\n            else {{ m->n{id}_remaining -= 1; if (m->n{id}_remaining == 0) {{ m->n{id}_failed = true; }} }}\n        }}\n    }}\n    // Obligation failures are terminal: once confirmed, the node is\n    // failing at every later sample.\n    m->n{id}_now = m->n{id}_failed;"
+                            "    if (!m->n{id}_failed) {{\n        bool a = {cond} && ({tsig_expr});\n        if (!m->n{id}_pending && a) {{\n            if (!(idx == 0 && {has_tp})) {{\n                {trig_store}\n                m->n{id}_pending = true; m->n{id}_remaining = {bound}; m->n{id}_trigger_step = idx;\n            }}\n        }}\n        bool b = ({bsig_expr});\n        if (m->n{id}_pending) {{\n            if (b) {{ m->n{id}_pending = false; }}\n            else {{ m->n{id}_remaining -= 1; if (m->n{id}_remaining == 0) {{ m->n{id}_failed = true; }} }}\n        }}\n    }}\n    // Obligation failures are terminal: once confirmed, the node is\n    // failing at every later sample.\n    m->n{id}_now = m->n{id}_failed;"
                         ),
                     );
                 }
@@ -2394,6 +2716,8 @@ impl<'a> Gen<'a> {
                     .iter()
                     .map(|(n, _, _, _)| (n.clone(), format!("m->n{id}_cap_{n}")))
                     .collect();
+                // Task 8D: a delayed check under a persistent-always consequent
+                // inherits its anchor for trigger references.
                 let asig_expr = self.gen_signal_capped_c(
                     antecedent,
                     m,
@@ -2404,6 +2728,8 @@ impl<'a> Gen<'a> {
                     input_pats,
                     output_pats,
                     fused_fns,
+                    flowing_trig.as_ref(),
+                    flowing_trig_prev.as_ref(),
                 )?;
                 sigs.push(asig_expr.clone());
                 let own_caps: Vec<(String, String, crate::lang::validator::ExprType)> = cap_names
@@ -2421,6 +2747,8 @@ impl<'a> Gen<'a> {
                     input_pats,
                     output_pats,
                     fused_fns,
+                    flowing_trig.as_ref(),
+                    flowing_trig_prev.as_ref(),
                 )?;
                 sigs.push(csig_expr.clone());
                 fields.push(format!("    bool n{id}_failed;"));
@@ -2445,6 +2773,8 @@ impl<'a> Gen<'a> {
                 let mut child_ids: Vec<usize> = Vec::new();
                 for c in children {
                     child_ids.push(*next_id);
+                    // Task 8D: the flowing trigger context passes through
+                    // unchanged (a sibling obligation keeps its own anchor).
                     self.render_node(
                         c,
                         next_id,
@@ -2458,6 +2788,7 @@ impl<'a> Gen<'a> {
                         fused_fns,
                         gate,
                         caps,
+                        trig_provider,
                     )?;
                 }
                 fields.push(format!("    bool n{id}_failed;"));
@@ -2515,6 +2846,8 @@ impl<'a> Gen<'a> {
                     .iter()
                     .map(|(n, _, _, _)| (n.clone(), format!("m->n{id}_cap_{n}")))
                     .collect();
+                // Task 8D: a nested persistent under an outer one inherits the
+                // outer anchor for trigger references in its trigger signal.
                 let tsig_expr = self.gen_signal_capped_c(
                     trigger,
                     m,
@@ -2525,8 +2858,51 @@ impl<'a> Gen<'a> {
                     input_pats,
                     output_pats,
                     fused_fns,
+                    flowing_trig.as_ref(),
+                    flowing_trig_prev.as_ref(),
                 )?;
                 sigs.push(tsig_expr.clone());
+                // Task 8D: trigger-snapshot fields - emitted when the inner
+                // subtree references a trigger designator (this node is then
+                // the provider for the whole subtree).
+                if Self::mon_uses_trigger_c(inner) {
+                    fields.push(format!("    state_t n{id}_trig_state;"));
+                    inits.push(format!(
+                        "m->n{id}_trig_state = STATE_{};",
+                        self.module
+                            .initial_state
+                            .as_deref()
+                            .unwrap_or("A")
+                            .to_uppercase()
+                    ));
+                    for v in &self.module.vars {
+                        let ty = c_type(&v.ty).unwrap_or_else(|_| "uint8_t".into());
+                        fields.push(format!("    {ty} n{id}_trig_{};", c_ident(&v.name)));
+                        inits.push(format!(
+                            "m->n{id}_trig_{} = {};",
+                            c_ident(&v.name),
+                            default_c_val(self.module, &v.ty)
+                        ));
+                    }
+                    fields.push(format!("    state_t n{id}_trig_prev_state;"));
+                    inits.push(format!(
+                        "m->n{id}_trig_prev_state = STATE_{};",
+                        self.module
+                            .initial_state
+                            .as_deref()
+                            .unwrap_or("A")
+                            .to_uppercase()
+                    ));
+                    for v in &self.module.vars {
+                        let ty = c_type(&v.ty).unwrap_or_else(|_| "uint8_t".into());
+                        fields.push(format!("    {ty} n{id}_trig_prev_{};", c_ident(&v.name)));
+                        inits.push(format!(
+                            "m->n{id}_trig_prev_{} = {};",
+                            c_ident(&v.name),
+                            default_c_val(self.module, &v.ty)
+                        ));
+                    }
+                }
                 fields.push(format!("    bool n{id}_activated;"));
                 fields.push(format!("    bool n{id}_failed;"));
                 fields.push(format!("    int n{id}_trigger_step;"));
@@ -2536,12 +2912,25 @@ impl<'a> Gen<'a> {
                 fields.push(format!("    bool n{id}_now;"));
                 inits.push(format!("m->n{id}_now = false;"));
                 let cond = Self::range_cond_c(range);
+                // Task 8D: the activation snapshot store + vacuity gate (an
+                // activation at sample 0 with a trigger_prev reference in the
+                // consequent is VACUOUSLY SATISFIED - it never activates).
+                let has_tp = Self::mon_uses_trigger_prev_c(inner);
+                let trig_store = if Self::mon_uses_trigger_c(inner) {
+                    format!(
+                        "m->n{id}_trig_state = s->to_state; {} m->n{id}_trig_prev_state = s->prev_state; {}",
+                        self.module.vars.iter().map(|v| format!("m->n{id}_trig_{} = s->vars.{};", c_ident(&v.name), c_ident(&v.name))).collect::<Vec<_>>().join(" "),
+                        self.module.vars.iter().map(|v| format!("m->n{id}_trig_prev_{} = s->prev_vars.{};", c_ident(&v.name), c_ident(&v.name))).collect::<Vec<_>>().join(" ")
+                    )
+                } else {
+                    String::new()
+                };
                 // 1. Activation - runs before the inner's block so the inner
                 //    steps at the trigger sample itself (reference parity).
                 push_block(
                     blocks,
                     format!(
-                        "    if (!m->n{id}_failed && !m->n{id}_activated && {cond} && ({tsig_expr})) {{ m->n{id}_activated = true; m->n{id}_trigger_step = idx; }}"
+                        "    if (!m->n{id}_failed && !m->n{id}_activated && {cond} && ({tsig_expr})) {{\n        if (!(idx == 0 && {has_tp})) {{\n            {trig_store}\n            m->n{id}_activated = true; m->n{id}_trigger_step = idx;\n        }}\n    }}"
                     ),
                 );
                 // 2. Inner check, gated on activation (the reference steps the
@@ -2570,6 +2959,7 @@ impl<'a> Gen<'a> {
                     fused_fns,
                     &inner_gate,
                     &inner_caps,
+                    Some(id), // Task 8D: the inner subtree sees THIS node's snapshots
                 )?;
                 // 3. Failure: the inner's current-sample failure confirms it.
                 push_block(
@@ -2604,10 +2994,14 @@ impl<'a> Gen<'a> {
         input_pats: &[&EventPattern],
         output_pats: &[&OutputPattern],
     ) -> Result<String, String> {
-        self.gen_signal_c_capped(sig, m, &[], input_pats, output_pats)
+        // Task 8D: no carried captures, no enclosing obligation.
+        self.gen_signal_c_capped(sig, m, &[], input_pats, output_pats, None, None)
     }
 
     /// Task 8B: plain-path signal rendering with carried captures in scope.
+    // Task 8D.4: the trig_names / trig_prev_maps push this over clippy's 7-arg
+    // limit - they are a cohesive trigger-snapshot accessor pair, not splittable.
+    #[allow(clippy::too_many_arguments)]
     fn gen_signal_c_capped(
         &self,
         sig: &SignalExpr,
@@ -2615,6 +3009,8 @@ impl<'a> Gen<'a> {
         caps: &[(String, String, crate::lang::validator::ExprType)],
         input_pats: &[&EventPattern],
         output_pats: &[&OutputPattern],
+        trig_names: Option<&std::collections::HashMap<String, String>>,
+        trig_prev_names: Option<&std::collections::HashMap<String, String>>,
     ) -> Result<String, String> {
         render_signal_expr_c(
             self.module,
@@ -2623,6 +3019,8 @@ impl<'a> Gen<'a> {
             input_pats,
             output_pats,
             caps,
+            trig_names,
+            trig_prev_names,
         )
     }
 
@@ -3366,7 +3764,18 @@ pub(crate) fn render_liv_sample_evaluator_c(
     // caller's `{name}(s)` contract.
     {
         if crate::codegen::monitor::needs_fused_rendering(&signal) {
-            let fused = render_fused_check_c(module, &gen.variants, &signal, name, None, &[], &[])?;
+            // Task 8D: liveness leaves sit outside obligation bodies.
+            let fused = render_fused_check_c(
+                module,
+                &gen.variants,
+                &signal,
+                name,
+                None,
+                &[],
+                &[],
+                None,
+                None,
+            )?;
             return Ok(format!(
                 "{fused}\nstatic int {name}(const rfs_sample_t* s) {{ return {name}_check(s); }}\n"
             ));

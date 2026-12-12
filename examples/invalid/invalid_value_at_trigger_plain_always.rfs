@@ -1,0 +1,4 @@
+# Task 8D scoping negative control: value_at(trigger_prev, ...) under a PLAIN always
+# without an implication - no antecedent to anchor a trigger sample. Rejected with
+# the pinned scoping diagnostic (8D.1).
+module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : always (value_at(trigger_prev, c) == 0) ; transition A on E { next A; emit O; } }

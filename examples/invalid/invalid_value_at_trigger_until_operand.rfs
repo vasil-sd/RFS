@@ -1,0 +1,4 @@
+# Task 8D scoping negative control: value_at(trigger, ...) inside an UNTIL operand -
+# until has no single trigger sample (its left operand is checked throughout a
+# prefix), so the reference is rejected with the pinned scoping diagnostic (8D.1).
+module m { enum State { A, B } initial A event E output O var c: bit<8> init 0 prop p : (value_at(trigger, c) == 0) until (state == B) ; transition A on E { next B; emit O; } }

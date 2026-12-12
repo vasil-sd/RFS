@@ -177,6 +177,8 @@ re-pin silently.
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| spec-json model + committed-schema sync pulled forward from 8D.7 | The task file's affected-files list omitted `src/cli/info_format/mod.rs` and the committed `json_schema_ci` schema, on the 8D.1 premise that "no spec uses the trigger forms" so those surfaces had no test dependency. Adding the first trigger-using corpus spec (example 60) created exactly that dependency: `spec_json_walk_all_valid_examples` walks EVERY valid example against the spec-json model and went red on `value 'trigger' … not in enum { now, prev }`. Pulled the mechanical sync forward (model time enum `{now,prev}` -> all four designators + regenerated the committed schema, byte-identical otherwise), matching 8D.1's precedent of pulling forward mechanically-required grammar-model syncs. The genuine form-advertising user docs stay in 8D.7. |
+| sweep-clean criterion for the new example's differential legs deferred to 8D.8 | The exit criterion "corpus sweep green with only intended count-pin movements" is met for every PRE-EXISTING example (none moved) but the NEW example 60's three mc-ref-vs-generated-MC differential legs (`ref_mc_diff_test` x2 + `ref_mc_sweep_test`) are red: `[60_value_at_trigger.rfs] states diverge gen=513 vs ref=4369`. Verdicts agree (both pass-complete) - no soundness bug; the divergence is mc-ref's trig_prev key over-encoding, which is precisely the already-planned 8D.8. Per the task file's "if the sweep exposes a divergence, fix it in the engine task" rule, those legs are expected-red until 8D.8 lands and are re-verified there. The backend_parity pin is taken from the generated MC (513), not mc-ref. |
 
 ### Changes in design decisions (optional)
 

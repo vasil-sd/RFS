@@ -173,12 +173,19 @@ pub fn spec_json_schema() -> SchemaDoc {
             ],
         ),
         // Sample-designated evaluation (task 8C): `value_at(time, expr)` - the
-        // inner is serialized under the key "expr"; time is a plain string
-        // (now/prev on master; trigger/trigger_prev land with task 8D).
+        // inner is serialized under the key "expr"; time is a plain string.
+        // All four designators are advertised: now/prev (task 8C) and
+        // trigger/trigger_prev (task 8D). The EBNF model does not express the
+        // validator's obligation-scoping rule for the trigger forms - that is a
+        // semantic constraint, not a serialization one.
         TaggedVariant::new(
             "value_at",
             vec![
-                Field::req("time", FieldType::enum_str(&["now", "prev"]), None),
+                Field::req(
+                    "time",
+                    FieldType::enum_str(&["now", "prev", "trigger", "trigger_prev"]),
+                    None,
+                ),
                 Field::req("expr", FieldType::r#ref("expr"), None),
             ],
         ),

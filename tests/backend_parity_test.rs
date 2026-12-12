@@ -818,6 +818,31 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
+        // Task 8D.5: the corpus trigger-demo - a payload must correlate with a STATE
+        // VARIABLE at the trigger moment (value_at(trigger, counter)), expressible only
+        // via the trigger designator (8B captures payloads, not vars). Authored at
+        // bit<4> pending task 8D.8's trig_prev key over-encoding fix (the bit<8> form
+        // OOMs until then); 8D.8 restores bit<8> and re-checks this entry. Passes
+        // complete: every fired obligation is confirmed by the correlated Evt2 or the
+        // trace dies in Armed before the deadline (weak at trace death, task 3A).
+        //
+        // Pinned from the GENERATED MC engine (what this suite runs), NOT mc-ref:
+        // here the trigger snapshot equals the current config, so the generated MC
+        // keys pending obligations by current state alone (513). mc-ref additionally
+        // over-encodes the unread trig_prev snapshot (the 8D.8 bug) and reports 4369 -
+        // a divergence 8D.8 resolves by dropping the over-encoding so both agree.
+        "60_value_at_trigger.rfs" => Pinned {
+            exit_code: 0,
+            status: "pass-complete",
+            states: 513,
+            transitions: 4368,
+            max_depth: 32,
+            reason: None,
+            label: None,
+            step: None,
+            trigger_step: None,
+            violation_step: None,
+        },
         other => panic!(
             "no pinned exact-mode expectation for {other} - add one (re-pin from actual output)"
         ),
@@ -881,8 +906,9 @@ fn mc_exact_results_match_re_pinned_values() {
     // are the Phase 18 task 8B cross-sample-binding specs: fail (pinned CEs);
     // example 58 is the Phase 18 task 8B.6 flagship correlation spec:
     // pass-complete; example 59 is the Phase 18 task 8C value_at(prev) corpus
-    // demo: pass-complete.
-    assert_eq!((n_pass, n_fail), (24, 7), "pass/fail split drifted");
+    // demo: pass-complete; example 60 is the Phase 18 task 8D.5 value_at(trigger)
+    // corpus demo: pass-complete.
+    assert_eq!((n_pass, n_fail), (25, 7), "pass/fail split drifted");
 }
 
 // ---------------------------------------------------------------------------

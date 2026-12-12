@@ -1,0 +1,4 @@
+# Task 8D scoping negative control: value_at(trigger, ...) at BARE TOP LEVEL - no
+# obligation body, so no trigger sample exists. Rejected by the validator's
+# obligation-scoping rule (8D.1) with the pinned diagnostic.
+module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : value_at(trigger, c) == 0 ; transition A on E { next A; emit O; } }

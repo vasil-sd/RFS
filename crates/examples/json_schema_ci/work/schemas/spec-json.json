@@ -1079,7 +1079,9 @@
               "type": "string",
               "enum": [
                 "now",
-                "prev"
+                "prev",
+                "trigger",
+                "trigger_prev"
               ]
             },
             "expr": {

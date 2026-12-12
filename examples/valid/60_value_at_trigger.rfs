@@ -1,0 +1,42 @@
+# rfs 1.0
+# Task 8D corpus demo for value_at(trigger, ...): a payload must correlate with a
+# STATE VARIABLE at the trigger moment - expressible ONLY with value_at(trigger, ...),
+# because task 8B's cross-sample binding captures PAYLOAD fields at the trigger, not
+# state variables. On Evt(x) the machine stores the live counter in trig_counter (the
+# trigger-time snapshot); the property demands that within 3 steps an Evt2(y) arrives
+# with y == x + counter-AT-TRIGGER. The counter advances only at the Evt2 step
+# (post-step), so a now/post-step read of `counter` would see the already-incremented
+# value and false-fail this PASS spec - only the trigger-sample referent holds.
+#
+# The Armed state accepts ONLY the correctly-correlated Evt2; any other input
+# deadlocks there, making the pending bounded_eventually obligation unconfirmable -
+# weak at trace death (task 3A), so it is satisfied rather than a violation. That is
+# what makes the machine PASS complete: every fired obligation is either confirmed by
+# the correlated Evt2 or the trace dies before the deadline.
+#
+# Width note: authored at bit<4> (4369 states, pass-complete in ~2 s) because the
+# bit<8> form of this machine OOMs under exact MC until task 8D.8 fixes the
+# trig_prev key over-encoding; 8D.8 restores bit<8> and re-pins the state count.
+module value_at_trigger_demo {
+  enum State { Idle, Armed }
+  initial Idle
+
+  event Evt(V(x: bit<4>))
+  event Evt2(W(y: bit<4>))
+
+  var counter: bit<4> init 5
+  var trig_counter: bit<4> init 0
+  var pending_x: bit<4> init 0
+
+  transition Idle on Evt(V(x)) {
+    next Armed;
+    set trig_counter = counter;
+    set pending_x = x;
+  }
+  transition Armed on Evt2(W(y)) where y == pending_x + trig_counter {
+    next Idle;
+    set counter = counter + 1;
+  }
+
+  prop correlate : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter))) ;
+}

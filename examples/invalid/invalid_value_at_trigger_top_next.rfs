@@ -1,0 +1,4 @@
+# Task 8D scoping negative control: value_at(trigger, ...) under a TOP-LEVEL next -
+# next shifts the check one sample but defines no trigger sample, so the reference is
+# rejected with the pinned scoping diagnostic (8D.1).
+module m { enum State { A } initial A event E output O var c: bit<8> init 0 prop p : next (value_at(trigger, c) == 0) ; transition A on E { next A; emit O; } }

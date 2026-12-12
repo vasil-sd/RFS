@@ -14,9 +14,17 @@
 # what makes the machine PASS complete: every fired obligation is either confirmed by
 # the correlated Evt2 or the trace dies before the deadline.
 #
-# Width note: authored at bit<4> (4369 states, pass-complete in ~2 s) because the
-# bit<8> form of this machine OOMs under exact MC until task 8D.8 fixes the
-# trig_prev key over-encoding; 8D.8 restores bit<8> and re-pins the state count.
+# Width note (task 8D.8): authored at bit<4>. The trig_prev key over-encoding
+# that made the bit<8> form of this machine OOM under exact MC (~71 min, "memory
+# allocation of 212 bytes failed") is fixed - mc-ref now completes the bit<8>
+# machine pass-complete at 131073 states, agreeing byte-for-byte with both
+# generated MC backends (the pending obligation's trigger snapshot coincides
+# with the current configuration, so no state splits on it). The corpus demo
+# stays at bit<4> (513 states) because the differential sweeps' measured 60 s
+# budgets (ref_mc_diff_test, ref_mc_sweep_test under par=16 contention) cannot
+# carry a 131k-state / ~17-min machine deterministically; the full bit<8>
+# pass-complete regression pin lives in task8d_trigger_pass's guarded exact-ref
+# leg (tests/ref_mc_smt_test.rs).
 module value_at_trigger_demo {
   enum State { Idle, Armed }
   initial Idle

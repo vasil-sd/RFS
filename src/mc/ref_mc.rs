@@ -2077,8 +2077,20 @@ fn mon_step_env(
                         // threads the same anchor through the always body).
                         let own_trig = Some((sample.to_state, sample.vars.clone()));
                         let eff_trig = trig_cfg.as_ref().cloned().or(own_trig);
-                        let own_prev = sample.prev_state.zip(sample.prev_vars.clone());
-                        let eff_prev = trig_prev_cfg.as_ref().cloned().or(own_prev);
+                        // Task 8D.8: the pre-trigger snapshot is carried state
+                        // only when the body reads trigger_prev - compute (and
+                        // clone) it then, so an unread snapshot is neither
+                        // carried nor keyed (the over-encoding that split every
+                        // pending obligation by 2^w). The flowing outer anchor
+                        // still wins when present.
+                        let eff_prev = if *has_trigger_prev {
+                            trig_prev_cfg
+                                .as_ref()
+                                .cloned()
+                                .or_else(|| sample.prev_state.zip(sample.prev_vars.clone()))
+                        } else {
+                            None
+                        };
                         // Vacuity: an instance triggered at sample 0 (no
                         // pre-trigger sample) whose body references trigger_prev
                         // is VACUOUSLY SATISFIED - it never starts a countdown.
@@ -2088,7 +2100,7 @@ fn mon_step_env(
                             *trigger_step = s as i64;
                             *capture = Some((env, envt)); // trigger-time snapshot (task 8B)
                             *st_trig = eff_trig;
-                            *st_trig_prev = eff_prev;
+                            *st_trig_prev = eff_prev; // None for trigger-only bodies
                         }
                     }
                     if *pending {
@@ -2173,8 +2185,19 @@ fn mon_step_env(
                     {
                         let own_trig = Some((sample.to_state, sample.vars.clone()));
                         let eff_trig = trig_cfg.as_ref().cloned().or(own_trig);
-                        let own_prev = sample.prev_state.zip(sample.prev_vars.clone());
-                        let eff_prev = trig_prev_cfg.as_ref().cloned().or(own_prev);
+                        // Task 8D.8: the pre-trigger snapshot is carried state
+                        // only when the consequent reads trigger_prev - compute
+                        // (and clone) it then, so an unread snapshot is neither
+                        // carried nor keyed (the over-encoding fix). The flowing
+                        // outer anchor still wins when present.
+                        let eff_prev = if *has_trigger_prev {
+                            trig_prev_cfg
+                                .as_ref()
+                                .cloned()
+                                .or_else(|| sample.prev_state.zip(sample.prev_vars.clone()))
+                        } else {
+                            None
+                        };
                         // Vacuity: an activation at sample 0 (no pre-trigger
                         // sample) with a trigger_prev reference anywhere in the
                         // consequent is VACUOUSLY SATISFIED - it never activates.
@@ -2183,7 +2206,7 @@ fn mon_step_env(
                             *trigger_step = s as i64;
                             *capture = Some((env, envt)); // activation-time snapshot (task 8B)
                             *st_trig = eff_trig;
-                            *st_trig_prev = eff_prev;
+                            *st_trig_prev = eff_prev; // None for trigger-only consequents
                         }
                     }
                 }
@@ -2464,8 +2487,16 @@ fn mon_key_node(st: &MonSt, spec: &Mon, module: &Module, out: &mut Vec<u64>) {
             // trigger-free monitors contribute no trig words (pre-8D keys stay
             // byte-identical); ALWAYS pushed for trigger-using nodes (pending
             // or not) so mon_from_key reads them back symmetrically.
+            // Task 8D.8: the pre-trigger snapshot is carried state ONLY when
+            // the body actually reads trigger_prev - a trigger-only body's
+            // arbitrary pre-trigger valuation must not split the key (the 2^w
+            // over-encoding that OOMed the bit<8> demo). trig_cfg stays under
+            // the either-designator gate; trig_prev moves to the prev-only
+            // gate. mon_from_key reads back under the same gates.
             if sig_uses_trigger(body) {
                 push_trig_cfg_words(trig_cfg, module, out);
+            }
+            if sig_uses_trigger_prev(body) {
                 push_trig_cfg_words(trig_prev_cfg, module, out);
             }
         }
@@ -2497,8 +2528,12 @@ fn mon_key_node(st: &MonSt, spec: &Mon, module: &Module, out: &mut Vec<u64>) {
             // Task 8D: the activation snapshots are carried state (the inner
             // subtree's trigger references read them at every later sample) -
             // gated on subtree usage, always pushed when used.
+            // Task 8D.8: same prev-only split as the obligation arm - the
+            // pre-trigger snapshot is keyed only when the subtree reads it.
             if mon_uses_trigger(ispec) {
                 push_trig_cfg_words(trig_cfg, module, out);
+            }
+            if mon_uses_trigger_prev(ispec) {
                 push_trig_cfg_words(trig_prev_cfg, module, out);
             }
             mon_key_node(inner, ispec, module, out);
@@ -4898,13 +4933,20 @@ fn mon_from_key(
                     read_capture_words(key, pos, bind_names, bind_field_types, bind_enum_variants)?;
                 // Task 8D: the trigger snapshots - symmetric with mon_key_node's
                 // gate (always read for trigger-using nodes, pending or not).
-                let (trig_cfg, trig_prev_cfg) = if sig_uses_trigger(body) {
-                    (
-                        read_trig_cfg_words(key, pos, module)?,
-                        read_trig_cfg_words(key, pos, module)?,
-                    )
+                // Task 8D.8: the prev-only split - trig_prev words are read
+                // back only when the body reads trigger_prev (the push side
+                // gates on the same predicate; an asymmetric read would
+                // desynchronize the key cursor for every following word - the
+                // 8D.3 Bug-B rule).
+                let trig_cfg = if sig_uses_trigger(body) {
+                    read_trig_cfg_words(key, pos, module)?
                 } else {
-                    (None, None)
+                    None
+                };
+                let trig_prev_cfg = if sig_uses_trigger_prev(body) {
+                    read_trig_cfg_words(key, pos, module)?
+                } else {
+                    None
                 };
                 Ok(MonSt::Obligation {
                     pending,
@@ -4954,13 +4996,16 @@ fn mon_from_key(
             };
             // Task 8D: the activation snapshots - symmetric with mon_key_node's
             // gate (always read for trigger-using subtrees, activated or not).
-            let (trig_cfg, trig_prev_cfg) = if mon_uses_trigger(inner) {
-                (
-                    read_trig_cfg_words(key, pos, module)?,
-                    read_trig_cfg_words(key, pos, module)?,
-                )
+            // Task 8D.8: the prev-only split - symmetric with the push side.
+            let trig_cfg = if mon_uses_trigger(inner) {
+                read_trig_cfg_words(key, pos, module)?
             } else {
-                (None, None)
+                None
+            };
+            let trig_prev_cfg = if mon_uses_trigger_prev(inner) {
+                read_trig_cfg_words(key, pos, module)?
+            } else {
+                None
             };
             // The inner subtree flows the activation snapshot (or the outer
             // env while not yet activated - it is not stepped then).

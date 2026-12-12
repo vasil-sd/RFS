@@ -1058,45 +1058,47 @@ fn parity_task1a(src: &str, tag: &str, full: bool, expect_exit: impl Fn(usize) -
 // trigger forms and is backend-parity.
 // ---------------------------------------------------------------------------
 
-/// Run the in-process EXACT reference model checker on a spec source and return
-/// its verdict (the first of the five surfaces). Panics if the run errors - a
-/// validated trigger spec must model-check, not reject (8D.3's exit criterion).
-fn exact_ref_status(src: &str) -> rfs::codegen::mc_concepts::ExactStatus {
-    let ir = rfs::parse_source(src).unwrap_or_else(|e| panic!("spec must parse: {e}"));
-    assert_eq!(ir.modules.len(), 1);
-    let out = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
-        .unwrap_or_else(|e| panic!("exact ref run failed: {e}"));
-    out.status
-}
-
-/// The exact-ref FAIL detail (reason, label, step) for a failing spec.
-fn exact_ref_fail(src: &str) -> Option<(String, String, usize)> {
-    let ir = rfs::parse_source(src).unwrap_or_else(|e| panic!("spec must parse: {e}"));
-    let out = rfs::mc::ref_mc::run(&ir.modules[0], &rfs::mc::ref_mc::RefConfig::default())
-        .unwrap_or_else(|e| panic!("exact ref run failed: {e}"));
-    out.fail.map(|(r, l, s)| (format!("{r:?}"), l, s))
-}
-
-/// Assert the exact ref finds NO violation on a PASS spec, within a bounded
-/// state exploration. Large trigger specs (a 256-valued payload x combined with
-/// a wrapping counter) exceed the default 1M-state cap, so the complete run is
-/// impractical in-test; the meaningful parity is "no violation found", which
-/// agrees with the SMT surfaces' PASS-within-bound. A small `max_states` keeps
-/// the run fast while still exploring far past any shallow violation depth.
-fn exact_ref_no_violation(src: &str, max_states: usize) {
+/// Task 8D.8: guarded exact-ref run - the state-space-explosion regression
+/// guards (the first of the five surfaces). Every value_at(trigger/trigger_prev,
+/// ...) parity test routes its exact-ref leg through here so an over-encoding
+/// regression fails fast instead of hanging for an hour (the pre-fix bit<8>
+/// demo OOMed at ~71 min):
+/// (a) STATE-COUNT CAP - `max_states` bounds the BFS; hitting it yields
+///     UnknownStateLimit instead of a completeness claim. Pass-complete callers
+///     additionally assert the reported count stays below a soft cap a generous
+///     multiple above the measured post-fix count, so even a completed run that
+///     inflates the space is caught.
+/// (b) WALL-CLOCK TIMEOUT - `timeout_sec` kills the run between levels; a hit
+///     yields UnknownStateLimit with `timeout_secs` recorded.
+fn exact_ref_guarded(src: &str, max_states: usize, timeout_sec: u64) -> rfs::mc::ref_mc::RefResult {
     let ir = rfs::parse_source(src).unwrap_or_else(|e| panic!("spec must parse: {e}"));
     assert_eq!(ir.modules.len(), 1);
     let cfg = rfs::mc::ref_mc::RefConfig {
         max_states,
+        timeout_sec,
         ..rfs::mc::ref_mc::RefConfig::default()
     };
-    let out = rfs::mc::ref_mc::run(&ir.modules[0], &cfg)
-        .unwrap_or_else(|e| panic!("exact ref run failed: {e}"));
-    assert_ne!(
+    rfs::mc::ref_mc::run(&ir.modules[0], &cfg)
+        .unwrap_or_else(|e| panic!("exact ref run failed: {e}"))
+}
+
+/// Task 8D.8: assert a guarded run is pass-complete and its state count stays
+/// below the soft cap (a generous multiple above the measured post-fix count -
+/// legitimate growth allowed, a 2^w over-encoding caught).
+fn assert_pass_complete_capped(out: &rfs::mc::ref_mc::RefResult, soft_cap: usize, note: &str) {
+    assert_eq!(
         out.status,
-        rfs::codegen::mc_concepts::ExactStatus::Fail,
-        "exact ref found a violation on a PASS spec: {:?}",
-        out.fail
+        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
+        "{note}: exact ref must be pass-complete (got {:?}, timeout_secs={:?}) - a \n\
+         state-space explosion regression hits the cap or the wall-clock guard",
+        out.status,
+        out.timeout_secs
+    );
+    assert!(
+        out.states <= soft_cap,
+        "{note}: state count {} exceeds the soft cap {soft_cap} - over-encoding \n\
+         regression (the measured post-fix count is a small fraction of the cap)",
+        out.states
     );
 }
 
@@ -1657,14 +1659,19 @@ fn task8d_trigger_pass() {
     // The trigger-time correlation holds at every bound. FULL class (an
     // always-implication with a BE consequent) - checked via --full-properties
     // on all three SMT surfaces, so the pass is genuine, not an omission.
-    // Five-surface (8D.4): the exact ref finds NO violation (the 256-valued x
-    // combined with the wrapping counter exceeds the 1M-state cap, so a bounded
-    // run asserts no-violation - agreeing with the SMT PASS-within-bound), and
-    // the generated exact test monitors (both backends) render the trigger
-    // snapshot + are backend-parity. The body's `input_is(Evt2(W(y))) && y ==
-    // x + value_at(trigger, counter)` is a bind-bearing fused signal - this pin
-    // also exercises the C fused-path trig setup (the 8C fused-correction shape).
-    exact_ref_no_violation(SMT_TRIG_PASS_SRC, 200_000);
+    // Five-surface (8D.4): the exact ref agrees, and the generated exact test
+    // monitors (both backends) render the trigger snapshot + are backend-parity.
+    // The body's `input_is(Evt2(W(y))) && y == x + value_at(trigger, counter)`
+    // is a bind-bearing fused signal - this pin also exercises the C fused-path
+    // trig setup (the 8C fused-correction shape).
+    // Task 8D.8: the trig_prev over-encoding is fixed, so the exact-ref leg runs
+    // to FULL pass-complete at bit<8> (measured: 131073 states, ~17 min in-process
+    // debug; pre-fix this OOMed at ~71 min). Guards calibrated from that
+    // measurement: hard cap 1M states (~7.6x), soft cap 500k (~3.8x), wall-clock
+    // 2000s (~2x the measured run, well under the pre-fix OOM) - a re-introduced
+    // over-encoding fails on one of them in minutes, not after an hour.
+    let out = exact_ref_guarded(SMT_TRIG_PASS_SRC, 1_000_000, 2000);
+    assert_pass_complete_capped(&out, 500_000, "trig_pass");
     parity_task1a(SMT_TRIG_PASS_SRC, "trig_pass", true, |_| 0);
     testmon_parity(SMT_TRIG_PASS_SRC, "trig_pass");
 }
@@ -1706,14 +1713,17 @@ fn task8d_trigger_fail_stale_counter() {
     }
     // Five-surface (8D.4): exact ref FAILs with the pinned label, and the
     // generated exact test monitors (both backends) render the trigger snapshot
-    // + are backend-parity.
+    // + are backend-parity. Task 8D.8: guarded run - the violation is found at
+    // depth ~4, long before any explosion; the guards are uniform regression
+    // protection.
+    let out = exact_ref_guarded(SMT_TRIG_FAIL_SRC, 1_000_000, 300);
     assert_eq!(
-        exact_ref_status(SMT_TRIG_FAIL_SRC),
+        out.status,
         rfs::codegen::mc_concepts::ExactStatus::Fail,
         "exact ref must FAIL the stale-counter defect"
     );
     assert_eq!(
-        exact_ref_fail(SMT_TRIG_FAIL_SRC).map(|f| f.1),
+        out.fail.as_ref().map(|f| f.1.clone()),
         Some("correlate".to_string()),
         "pinned exact-ref FAIL label"
     );
@@ -1727,12 +1737,10 @@ fn task8d_trigger_prev_vacuous_at_0() {
     // false-fail). FULL class - checked via --full-properties so the pass is
     // the vacuity rule firing, not an omission.
     // Five-surface (8D.4): exact ref is pass-complete (the vacuity gate fires)
-    // and the generated exact test monitors are backend-parity.
-    assert_eq!(
-        exact_ref_status(SMT_TRIGPREV_VACUOUS_SRC),
-        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
-        "exact ref must be pass-complete (vacuous at trigger 0)"
-    );
+    // and the generated exact test monitors are backend-parity. Task 8D.8:
+    // guarded run (measured post-fix space ~257 states; soft cap 10k ~40x).
+    let out = exact_ref_guarded(SMT_TRIGPREV_VACUOUS_SRC, 1_000_000, 300);
+    assert_pass_complete_capped(&out, 10_000, "trigprev_vac");
     parity_task1a(SMT_TRIGPREV_VACUOUS_SRC, "trigprev_vac", true, |_| 0);
     testmon_parity(SMT_TRIGPREV_VACUOUS_SRC, "trigprev_vac");
 }
@@ -1746,13 +1754,13 @@ fn task8d_trigger_at_0_well_defined() {
     // PASS), from bound 2 on the full window is checked and ==8 never holds.
     // Five-surface (8D.4): exact ref agrees on both twins (pass-complete /
     // fail) and the generated exact test monitors are backend-parity.
+    // Task 8D.8: guarded runs (measured post-fix space ~256 states each;
+    // soft cap 10k).
+    let out = exact_ref_guarded(SMT_TRIG_AT0_PASS_SRC, 1_000_000, 300);
+    assert_pass_complete_capped(&out, 10_000, "trig_at0_pass");
+    let out = exact_ref_guarded(SMT_TRIG_AT0_FAIL_SRC, 1_000_000, 300);
     assert_eq!(
-        exact_ref_status(SMT_TRIG_AT0_PASS_SRC),
-        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
-        "trigger-at-0 ==7 must be pass-complete"
-    );
-    assert_eq!(
-        exact_ref_status(SMT_TRIG_AT0_FAIL_SRC),
+        out.status,
         rfs::codegen::mc_concepts::ExactStatus::Fail,
         "trigger-at-0 ==8 must FAIL (well-defined, not vacuous)"
     );
@@ -1774,12 +1782,10 @@ fn task8d_trigger_prev_oneshot_skipped() {
     // (triggered at sample 0, no pre-trigger sample) - the check site skips it
     // entirely, so PASS at every bound. DEFAULT class (no --full-properties).
     // Five-surface (8D.4): exact ref is pass-complete and the generated exact
-    // test monitors are backend-parity.
-    assert_eq!(
-        exact_ref_status(SMT_TRIGPREV_ONESHOT_SRC),
-        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
-        "one-shot trigger_prev must be vacuously satisfied"
-    );
+    // test monitors are backend-parity. Task 8D.8: guarded run (measured
+    // post-fix space ~256 states; soft cap 10k).
+    let out = exact_ref_guarded(SMT_TRIGPREV_ONESHOT_SRC, 1_000_000, 300);
+    assert_pass_complete_capped(&out, 10_000, "trigprev_oneshot");
     parity_task1a(SMT_TRIGPREV_ONESHOT_SRC, "trigprev_oneshot", false, |_| 0);
     testmon_parity(SMT_TRIGPREV_ONESHOT_SRC, "trigprev_oneshot");
 }
@@ -1791,12 +1797,10 @@ fn task8d_prev_trigger_compose() {
     // intact inside obligation bodies. FULL class - checked via
     // --full-properties so the pass is genuine, not an omission.
     // Five-surface (8D.4): exact ref is pass-complete and the generated exact
-    // test monitors are backend-parity.
-    assert_eq!(
-        exact_ref_status(SMT_PREV_TRIG_COMPOSE_SRC),
-        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
-        "prev/trigger composition must be pass-complete"
-    );
+    // test monitors are backend-parity. Task 8D.8: guarded run (the counter is
+    // constant, so the space is ~2 states; soft cap 10k).
+    let out = exact_ref_guarded(SMT_PREV_TRIG_COMPOSE_SRC, 1_000_000, 300);
+    assert_pass_complete_capped(&out, 10_000, "prev_trig_compose");
     parity_task1a(SMT_PREV_TRIG_COMPOSE_SRC, "prev_trig_compose", true, |_| 0);
     testmon_parity(SMT_PREV_TRIG_COMPOSE_SRC, "prev_trig_compose");
 }
@@ -1806,12 +1810,10 @@ fn task8d_persistent_consequent() {
     // Item 5: the persistent always-consequent reads the ACTIVATION sample's
     // post-step configuration at every later sample. PASS twin (==9): exact ref
     // is pass-complete, the SMT surfaces PASS under --full-properties, and the
-    // generated exact test monitors are backend-parity.
-    assert_eq!(
-        exact_ref_status(SMT_TRIG_PERSIST_PASS_SRC),
-        rfs::codegen::mc_concepts::ExactStatus::PassComplete,
-        "persistent consequent must read the activation snapshot (==9)"
-    );
+    // generated exact test monitors are backend-parity. Task 8D.8: guarded run
+    // (measured post-fix space ~257 states; soft cap 10k).
+    let out = exact_ref_guarded(SMT_TRIG_PERSIST_PASS_SRC, 1_000_000, 300);
+    assert_pass_complete_capped(&out, 10_000, "trig_persist_pass");
     parity_task1a(SMT_TRIG_PERSIST_PASS_SRC, "trig_persist_pass", true, |_| 0);
     testmon_parity(SMT_TRIG_PERSIST_PASS_SRC, "trig_persist_pass");
 
@@ -1820,13 +1822,15 @@ fn task8d_persistent_consequent() {
     // label + step; the SMT surfaces agree on exit parity + the summary fragment
     // (E cannot fire at sample 0, so bound 1 is still pending -> PASS; from
     // bound 2 on the activation is reachable and the body never holds).
+    // Task 8D.8: guarded run.
+    let out = exact_ref_guarded(SMT_TRIG_PERSIST_FAIL_SRC, 1_000_000, 300);
     assert_eq!(
-        exact_ref_status(SMT_TRIG_PERSIST_FAIL_SRC),
+        out.status,
         rfs::codegen::mc_concepts::ExactStatus::Fail,
         "persistent consequent ==8 must FAIL at the activation sample"
     );
     assert_eq!(
-        exact_ref_fail(SMT_TRIG_PERSIST_FAIL_SRC).map(|f| (f.1, f.2)),
+        out.fail.as_ref().map(|f| (f.1.clone(), f.2)),
         Some(("p".to_string(), 1)),
         "pinned exact-ref FAIL (label, step)"
     );

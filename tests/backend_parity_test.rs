@@ -818,19 +818,24 @@ fn pinned(name: &str) -> Pinned {
             trigger_step: None,
             violation_step: None,
         },
-        // Task 8D.5: the corpus trigger-demo - a payload must correlate with a STATE
-        // VARIABLE at the trigger moment (value_at(trigger, counter)), expressible only
-        // via the trigger designator (8B captures payloads, not vars). Authored at
-        // bit<4> pending task 8D.8's trig_prev key over-encoding fix (the bit<8> form
-        // OOMs until then); 8D.8 restores bit<8> and re-checks this entry. Passes
-        // complete: every fired obligation is confirmed by the correlated Evt2 or the
-        // trace dies in Armed before the deadline (weak at trace death, task 3A).
+        // Task 8D.5 (re-verified by 8D.8): the corpus trigger-demo - a payload
+        // must correlate with a STATE VARIABLE at the trigger moment
+        // (value_at(trigger, counter)), expressible only via the trigger
+        // designator (8B captures payloads, not vars). Authored at bit<4>:
+        // 8D.8's trig_prev key over-encoding fix makes mc-ref agree with the
+        // generated MC exactly (513/32 - pre-fix mc-ref reported 4369), and the
+        // bit<8> form of this machine now completes pass-complete at 131073
+        // states in all three exact engines. The corpus demo stays at bit<4>
+        // because the differential sweeps' measured 60 s budgets cannot carry a
+        // 131k-state / ~17-min machine deterministically (the full bit<8>
+        // regression pin lives in task8d_trigger_pass's guarded exact-ref leg;
+        // see the example's width note).
+        // Passes complete: every fired obligation is confirmed by the correlated
+        // Evt2 or the trace dies in Armed before the deadline (weak at trace
+        // death, task 3A).
         //
-        // Pinned from the GENERATED MC engine (what this suite runs), NOT mc-ref:
-        // here the trigger snapshot equals the current config, so the generated MC
-        // keys pending obligations by current state alone (513). mc-ref additionally
-        // over-encodes the unread trig_prev snapshot (the 8D.8 bug) and reports 4369 -
-        // a divergence 8D.8 resolves by dropping the over-encoding so both agree.
+        // Pinned from the GENERATED MC engine (what this suite runs); mc-ref
+        // agrees exactly since 8D.8 - verified by the ref_mc_diff/sweep legs.
         "60_value_at_trigger.rfs" => Pinned {
             exit_code: 0,
             status: "pass-complete",

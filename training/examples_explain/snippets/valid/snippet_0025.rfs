@@ -1,14 +1,21 @@
-module dead_state {
-  enum State { Active, Dead }
-  initial Active
-  event Work
-  event Fail
-  output Done
-  transition Active on Work {
-    next Active;
-    emit Done;
+module counter {
+  enum State { Counting }
+  initial Counting
+  event Inc
+  event Reset
+  output Reached
+  var count: bit<8> init 0
+  transition Counting on Inc where count < 255 {
+    next Counting;
+    set count = count + 1;
   }
-  transition Active on Fail {
-    next Dead;
+  transition Counting on Inc where count == 255 {
+    next Counting;
+    emit Reached;
+    set count = 0;
+  }
+  transition Counting on Reset {
+    next Counting;
+    set count = 0;
   }
 }

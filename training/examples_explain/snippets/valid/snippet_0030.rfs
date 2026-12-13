@@ -1,22 +1,27 @@
-module multi_event_group {
-  enum State { S }
-  initial S
-  event Msg(A)
-  event Msg(B(x: bit<4>))
-  event Msg(C(y: bool))
-  output SawA
-  output SawB
-  output SawC
-  transition S on Msg(A) {
-    next S;
-    emit SawA;
+module handshake_model {
+  enum State { Idle, SynSent, Established }
+  initial Idle
+  terminal Established
+  event Recv(Syn)
+  event Recv(Ack(ack_seq: bit<4>))
+  event Tick
+  output Send(SynAck)
+  var seq: bit<4> init 0
+  var timer: bit<3> init 7
+  transition Idle on Recv(Syn) {
+    next SynSent;
+    emit Send(SynAck);
+    set seq = 1;
   }
-  transition S on Msg(B(x)) where x > 0 {
-    next S;
-    emit SawB;
+  transition SynSent on Recv(Ack(ack_seq)) where ack_seq == seq {
+    next Established;
   }
-  transition S on Msg(C(y)) where y == true {
-    next S;
-    emit SawC;
+  transition SynSent on Tick where timer > 0 {
+    next SynSent;
+    set timer = timer - 1;
+    emit Send(SynAck);
+  }
+  transition SynSent on Tick where timer == 0 {
+    next Idle;
   }
 }

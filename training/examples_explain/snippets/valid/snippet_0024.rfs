@@ -1,21 +1,21 @@
-module counter {
-  enum State { Counting }
-  initial Counting
+module comparisons {
+  enum State { S }
+  initial S
+  var x: bit<8> init 5
   event Inc
-  event Reset
-  output Reached
-  var count: bit<8> init 0
-  transition Counting on Inc where count < 255 {
-    next Counting;
-    set count = count + 1;
+  event Dec
+  event Check
+  output InRange
+  transition S on Inc where x < 255 {
+    next S;
+    set x = x + 1;
   }
-  transition Counting on Inc where count == 255 {
-    next Counting;
-    emit Reached;
-    set count = 0;
+  transition S on Dec where x > 0 {
+    next S;
+    set x = x - 1;
   }
-  transition Counting on Reset {
-    next Counting;
-    set count = 0;
+  transition S on Check where x >= 3 && x <= 10 {
+    next S;
+    emit InRange;
   }
 }

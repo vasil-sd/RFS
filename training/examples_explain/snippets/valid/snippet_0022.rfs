@@ -1,15 +1,24 @@
-module bounded_eventually {
-  enum State { Idle, Waiting, Complete }
-  initial Idle
-  event Start
-  event Tick
-  output Finished
-  transition Idle on Start {
-    next Waiting;
+module boolean_var {
+  enum State { S }
+  initial S
+  var enabled: bool init false
+  event Enable
+  event Disable
+  event Toggle
+  output On
+  output Off
+  transition S on Enable where !enabled {
+    next S;
+    set enabled = true;
+    emit On;
   }
-  transition Waiting on Tick {
-    next Complete;
-    emit Finished;
+  transition S on Disable where enabled {
+    next S;
+    set enabled = false;
+    emit Off;
   }
-  prop start_finish : always (input_is(Start) -> bounded_eventually[3] (output_has(Finished))) ;
+  transition S on Toggle {
+    next S;
+    set enabled = !enabled;
+  }
 }

@@ -1,26 +1,24 @@
-module timeout_retry {
-  enum State { Idle, Sending }
+module request_response {
+  enum State { Idle, Waiting }
   initial Idle
-  event Send
-  event Ack
+  event Req
+  event Resp
   event Tick
-  output Retry
-  output Drop
-  var timer: bit<3> init 3
-  transition Idle on Send {
-    next Sending;
-    set timer = 3;
+  output SendResp
+  var timer: bit<3> init 2
+  transition Idle on Req {
+    next Waiting;
+    emit SendResp;
+    set timer = 2;
   }
-  transition Sending on Ack {
+  transition Waiting on Resp {
     next Idle;
   }
-  transition Sending on Tick where timer > 0 {
-    next Sending;
+  transition Waiting on Tick where timer > 0 {
+    next Waiting;
     set timer = timer - 1;
-    emit Retry;
   }
-  transition Sending on Tick where timer == 0 {
+  transition Waiting on Tick where timer == 0 {
     next Idle;
-    emit Drop;
   }
 }

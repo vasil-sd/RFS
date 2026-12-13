@@ -1,16 +1,22 @@
-module output_group_multi {
+module multi_event_group {
   enum State { S }
   initial S
-  event Go
-  event Stop
-  output Action(Go)
-  output Action(Stop(reason: bit<8>))
-  transition S on Go {
+  event Msg(A)
+  event Msg(B(x: bit<4>))
+  event Msg(C(y: bool))
+  output SawA
+  output SawB
+  output SawC
+  transition S on Msg(A) {
     next S;
-    emit Action(Go);
+    emit SawA;
   }
-  transition S on Stop {
+  transition S on Msg(B(x)) where x > 0 {
     next S;
-    emit Action(Stop(7));
+    emit SawB;
+  }
+  transition S on Msg(C(y)) where y == true {
+    next S;
+    emit SawC;
   }
 }

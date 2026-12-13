@@ -1,26 +1,28 @@
-module bit_ops {
-  enum State { S }
-  initial S
-  var flags: bit<8> init 0
-  event Set1
-  event Set2
-  event Clear2
-  event Check
-  output Ok
-  transition S on Set1 {
-    next S;
-    set flags = flags | 1;
+module battery_guard {
+  enum State { Normal, Warning, Trip }
+  initial Normal
+  terminal Trip
+  event Sample(Sample(soc: bit<8>))
+  output Alert
+  var low_count: bit<4> init 0
+  transition Normal on Sample(Sample(soc)) where soc < 20 {
+    next Warning;
+    set low_count = 1;
+    emit Alert;
   }
-  transition S on Set2 {
-    next S;
-    set flags = flags | 2;
+  transition Normal on Sample(Sample(soc)) where soc >= 20 {
+    next Normal;
+    set low_count = 0;
   }
-  transition S on Clear2 {
-    next S;
-    set flags = flags & ~2;
+  transition Warning on Sample(Sample(soc)) where low_count >= 3 {
+    next Trip;
   }
-  transition S on Check where (flags & 3) == 3 {
-    next S;
-    emit Ok;
+  transition Warning on Sample(Sample(soc)) where soc < 20 {
+    next Warning;
+    set low_count = low_count + 1;
+  }
+  transition Warning on Sample(Sample(soc)) where soc >= 20 {
+    next Normal;
+    set low_count = 0;
   }
 }

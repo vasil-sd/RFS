@@ -1,7 +1,23 @@
-module m {
-  enum State { A, B, C }
-  initial A
-  var mode: Mode init Mode::Normal
-  enum Mode { Normal, Fast, Error }
-  var flag: bool init false
+module http2_rst_fail {
+  enum State { Idle, Open, HalfClosedLocal, Closed }
+  initial Idle
+  terminal Closed
+  event SendData(SendData(w: bit<5>))
+  event RstStream
+  output DataSent
+  var send_window: bit<5> init 16
+  transition Idle on SendData(SendData(w)) where w > 0 {
+    next Open;
+    set send_window = send_window - w;
+    emit DataSent;
+  }
+  transition Open on SendData(SendData(w)) where w > 0 {
+    next Open;
+    set send_window = send_window - w;
+    emit DataSent;
+  }
+  transition Open on RstStream {
+    next HalfClosedLocal;
+  }
+  prop rst_goes_closed : always (input_is(RstStream) -> next (state == Closed)) ;
 }

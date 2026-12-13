@@ -1,9 +1,21 @@
-module next_property {
-  enum State { A, B }
-  initial A
-  event Go
-  transition A on Go {
-    next B;
+module mode_machine {
+  enum State { Running }
+  initial Running
+  enum Mode { Normal, Fast, Error }
+  var mode: Mode init Mode::Normal
+  event SetFast
+  event SetError
+  event Reset
+  transition Running on SetFast where mode == Mode::Normal {
+    next Running;
+    set mode = Mode::Fast;
   }
-  prop goes_to_b : always (input_is(Go) -> next (state == B)) ;
+  transition Running on SetError where mode != Mode::Error {
+    next Running;
+    set mode = Mode::Error;
+  }
+  transition Running on Reset {
+    next Running;
+    set mode = Mode::Normal;
+  }
 }

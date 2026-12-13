@@ -1,18 +1,31 @@
-module var_init_enum {
-  enum State { S }
-  initial S
-  enum Phase { Init, Run, Done }
-  var phase: Phase init Phase::Init
-  event Begin
-  event End
-  output Running
-  transition S on Begin where phase == Phase::Init {
-    next S;
-    set phase = Phase::Run;
-    emit Running;
+module stream_window {
+  enum State { Idle, Open, Closed }
+  initial Idle
+  terminal Closed
+  event SendData(SendData(w: bit<5>))
+  event WindowUpdate(WindowUpdate(w: bit<5>))
+  event RstStream
+  output DataSent
+  var send_window: bit<5> init 16
+  transition Idle on SendData(SendData(w)) where w > 0 && w <= send_window {
+    next Open;
+    set send_window = send_window - w;
+    emit DataSent;
   }
-  transition S on End where phase == Phase::Run {
-    next S;
-    set phase = Phase::Done;
+  transition Open on SendData(SendData(w)) where w > 0 && w <= send_window {
+    next Open;
+    set send_window = send_window - w;
+    emit DataSent;
+  }
+  transition Open on WindowUpdate(WindowUpdate(w)) where send_window + w < send_window {
+    next Open;
+    set send_window = 31;
+  }
+  transition Open on WindowUpdate(WindowUpdate(w)) where send_window + w >= send_window {
+    next Open;
+    set send_window = send_window + w;
+  }
+  transition Open on RstStream {
+    next Closed;
   }
 }

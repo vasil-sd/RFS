@@ -1389,3 +1389,671 @@ into usable variables; formula `input_is` captures them for same-sample use unde
 evaluation-order dominance; formula `output_has` constrains with them but cannot
 capture. Everything else - the pattern classes, the matchers, and (since 4B) the
 structural validation - is shared.
+
+## 13. `value_at`: reading other samples, visualized
+
+Section 11 teaches the temporal operators - statements about WINDOWS of the trace.
+`value_at(time, expr)` is different in kind: it is an EXPRESSION operator that
+changes WHICH SAMPLE a variable is read from, while the check itself still happens
+at the current sample. This section gives the operator the same treatment: a
+formula on top, a discrete time axis below, per-sample truth values, and clearly
+marked regions where the formula HOLDS and where it is VIOLATED - for ALL FOUR
+designators as landed by tasks 8C (`now`/`prev`) and 8D (`trigger`/`trigger_prev`).
+
+The core idea being taught: **property bodies read variables at the current
+sample's POST-step valuation; `value_at` is the only way to read them anywhere
+else.** Every subtlety below - the pre-step referent, the vacuity rules, the
+trigger-sample definition, the scoping rule - exists because "which sample" is a
+question the rest of the language never asks.
+
+Rendering note: as in section 11, binary images are prohibited - every
+visualization is an annotated ASCII timeline in a code fence. Every VIOLATION
+timeline is backed by a REAL `rfs mc-ref` counterexample (quoted verbatim,
+re-verified byte-for-byte against a fresh run); every HOLD timeline is constructed
+from the spec's transition table and marked as an illustrative walk-through,
+because mc-ref only prints FAIL traces. Scratch teaching specs that no corpus
+spec provides are fenced inline and never enter the corpus.
+
+**The teaching set:**
+
+| # | Example | Formula (abridged) | Concept it uniquely teaches |
+|---|---------|--------------------|------------------------------|
+| 13.1 | inline formula | `value_at(now, e)` vs bare `e` | `now` is a symmetry no-op - the family can vary only the designator |
+| 13.2 | [raft_election_log](../../crates/examples/raft_election_log/README.md) `log_append_only_advances` (C1) + scratch stale-append twin + scratch naive-form contrast | `always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx > value_at(prev, last_log_index))` | the `prev` pre-step referent; the naive same-sample form's FALSE-FAIL; sample-0 vacuity (universal drop + BE disjunct omission); the `next(value_at(prev,e)) == e` identity and the monotonicity idiom |
+| 13.3 | [spec 60](../../examples/valid/60_value_at_trigger.rfs) `correlate` | `always (input_is(Evt(V(x))) -> bounded_eventually[3](... y == x + value_at(trigger, counter)))` | the `trigger` referent: the obligation's trigger sample in all four shapes |
+| 13.4 | scratch trigger_prev spec + scratch vacuous-at-trigger-0 spec | `... y == value_at(trigger_prev, counter)`; `always (state == Start -> bounded_eventually[3](value_at(trigger_prev, counter) == 100))` | the `trigger_prev` referent: one step before the trigger; the vacuity-at-trigger-0 rule (vacuously satisfied, NOT a saturating read) |
+| 13.5 | scratch scoping specs (four illegal shapes) + nesting spec + guard-boundary spec | `value_at(trigger, x)` at bare top level / under plain `always` / in an `until` operand / under `next`; nested `value_at`; `value_at` in init/guard/set/emit | the scoping rule with pinned diagnostics; no nesting; the formula-vs-guard legality boundary |
+| 13.6 | composition formulas (prev + trigger in one body; payload capture + `value_at(trigger)`) | - | prev is relative to the BODY's sample, not the trigger; free composition with 8B's payload capture; weak-at-trace-death; per-mode agreement |
+
+### 13.1 `now` - the symmetry no-op
+
+`value_at(now, e)` evaluates `e` at the current sample's post-step valuation -
+which is exactly what bare `e` already does. It desugars away at conversion:
+
+```rfs
+// these two properties are identical - the monitor cannot tell them apart:
+prop a : always (x == 5) ;
+prop b : always (value_at(now, x) == 5) ;
+```
+
+It exists for FAMILY SYMMETRY: a set of formulas that differ only in the time
+designator (`now` / `prev` / `trigger` / `trigger_prev`) reads as one pattern,
+and tooling that rewrites the designator never has to special-case the bare form.
+No vacuity, no subtlety - `value_at(now, e)` is `e`, full stop.
+
+### 13.2 `prev` - the pre-step referent (C1's flagship)
+
+The core subtlety of the whole operator: a bare variable reference in a property
+body reads the sample's POST-step value - the value AFTER the transition that
+produced this sample ran. `value_at(prev, var)` reads the value that step STARTED
+FROM - the previous sample's post-step valuation. They differ exactly when the
+current step modified the variable.
+
+C1 ([raft_election_log](../../crates/examples/raft_election_log/README.md)) is
+the canonical case. The leader emits `AppendEntry` exactly on the transition
+`Leader on AppendOk(A(idx)) where idx > last_log_index`, and that same
+transition sets `last_log_index = idx`. So at the sample that emits
+`AppendEntry`, the POST-step `last_log_index` already equals `idx`:
+
+```rfs
+prop log_append_only_advances :
+  always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx > value_at(prev, last_log_index)) ;
+```
+
+**HOLD case** (illustrative walk-through from pass.rfs's transition table - a
+genuine forward advance):
+
+```text
+sample:         t0          t1..t3 (election)      t4                t5
+state (after):  Follower    ... Leader             Leader            Leader
+last_log_index: 0           ... 0                  5                 7
+input:          -           ElectionTimeout, ...   AppendOk(A(5))    AppendOk(A(7))
+output:         -           ... DeclareLeader      AppendEntry       AppendEntry
+antecedent (output_has(AppendEntry)): F            F                  T                 T
+prev(last_log_index): -      -                    0                 5
+body (idx > prev(last_log_index)):    -            -                  5 > 0 = T         7 > 5 = T
+formula:        HOLD        HOLD               HOLD                HOLD
+```
+
+Walk: at `t4` the append of index 5 is consumed; the transition's guard checked
+`5 > last_log_index(=0)` against the PRE-step value and fired, setting
+`last_log_index = 5` and emitting `AppendEntry`. The property's body re-checks
+the same fact from the formula side: `idx(=5) > value_at(prev, last_log_index)(=0)`
+- TRUE. At `t5` the next advance (index 7) is checked against the pre-step value
+5 - TRUE again. A post-step read would compare `idx` to itself and fail every
+legitimate append.
+
+Real output of `rfs mc-ref --mode exact crates/examples/raft_election_log/pass.rfs`
+(byte-identical to a fresh run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=4096 transitions=150016 max_depth=9
+  unexpected terminations: 255488
+  first unexpected: config 0 input index 33
+  monitor size: 0 bits
+  memory estimate: 139264 bytes
+```
+
+**VIOLATION case** (REAL pinned counterexample - a scratch teaching spec where the
+machine emits `AppendEntry` on EVERY append, stale or not; the duplicate of index
+0 against an empty log at 0 is the shortest witness):
+
+```rfs
+module stale_append {
+  enum State { Leader }
+  initial Leader
+  event AppendOk(A(idx: bit<8>))
+  output AppendEntry
+  var last_log_index: bit<8> init 0
+  transition Leader on AppendOk(A(idx)) {
+    next Leader;
+    set last_log_index = idx;
+    emit AppendEntry;
+  }
+  prop append_advances : always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx > value_at(prev, last_log_index)) ;
+}
+```
+
+```text
+sample:         t0          t1
+state (after):  Leader      Leader
+last_log_index: 0           0
+input:          -           AppendOk(A(0))
+output:         -           AppendEntry
+antecedent:     F           T
+prev(last_log_index): -     0
+body (idx > prev(last_log_index)): -   0 > 0 = F
+formula:        HOLD        VIOLATED
+```
+
+Real output of `rfs mc-ref --mode exact` on the twin (byte-identical to a fresh
+run):
+
+```text
+FAIL
+model-check summary: status=fail states=1 transitions=1 max_depth=0 reason=property-violation label=append_advances step=1
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 33 bytes
+property violation: append_advances
+  violation step: 1
+  vars at violation step: Vars { last_log_index: 0 }
+counterexample trace:
+  initial state=State::Leader vars=Vars { last_log_index: 0 }
+  step 0 input=Input::AppendOk_A { idx: 0 } outputs=[Output::AppendEntry] from=State::Leader to=State::Leader vars=Vars { last_log_index: 0 }
+```
+
+**The false-fail contrast** (the most instructive picture in this section - the
+naive same-sample form on a CORRECT machine). The machine emits `AppendEntry`
+only on genuine advances, exactly like pass.rfs's leader transition; the property
+compares the payload to the POST-step variable:
+
+```rfs
+module naive_same_sample {
+  enum State { Leader }
+  initial Leader
+  event AppendOk(A(idx: bit<8>))
+  output AppendEntry
+  var last_log_index: bit<8> init 0
+  transition Leader on AppendOk(A(idx)) where idx > last_log_index {
+    next Leader;
+    set last_log_index = idx;
+    emit AppendEntry;
+  }
+  transition Leader on AppendOk(A(idx)) where idx <= last_log_index {
+    next Leader;
+  }
+  prop naive : always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx > last_log_index) ;
+}
+```
+
+```text
+sample:         t0          t1
+state (after):  Leader      Leader
+last_log_index: 0           1   <- post-step: already updated to idx by the transition
+input:          -           AppendOk(A(1))
+output:         -           AppendEntry
+antecedent:     F           T
+body naive (idx > last_log_index, POST-step): -      1 > 1 = F
+formula:        HOLD        VIOLATED  <- FALSE-FAIL on a legitimate advance
+```
+
+Real output of `rfs mc-ref --mode exact` on the contrast spec (byte-identical to
+a fresh run):
+
+```text
+FAIL
+model-check summary: status=fail states=1 transitions=2 max_depth=0 reason=property-violation label=naive step=1
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 33 bytes
+property violation: naive
+  violation step: 1
+  vars at violation step: Vars { last_log_index: 1 }
+counterexample trace:
+  initial state=State::Leader vars=Vars { last_log_index: 0 }
+  step 0 input=Input::AppendOk_A { idx: 1 } outputs=[Output::AppendEntry] from=State::Leader to=State::Leader vars=Vars { last_log_index: 1 }
+```
+
+The machine did everything right - the append of index 1 against an empty log is
+a genuine forward advance, and the transition's own guard (`idx > last_log_index`
+at pre-step) fired for good reason. The property still fails, because its body
+reads `last_log_index` AFTER the transition overwrote it with `idx`. This is the
+exact failure of INEXPRESSIBLE.md row C1 variant 1: every formulation that
+compares the payload to a post-step variable false-fails on legitimate behavior.
+Only the pre-step referent `value_at(prev, last_log_index)` states the invariant.
+The full example project (pass/fail/fixed variants) is
+[crates/examples/raft_election_log](../../crates/examples/raft_election_log/README.md);
+a minimal standalone demo of the operator is
+[`examples/valid/59_value_at_prev.rfs`](../../examples/valid/59_value_at_prev.rfs)
+(a counter that advances by exactly one from its pre-step value on every
+increment - PASS complete at 256 states, including the 255 -> 0 wrap, which is
++1 mod 256).
+
+**Sample-0 vacuity (the soundness core).** At absolute sample 0 no previous
+sample exists, so `value_at(prev, e)` has nothing to read. Two consequences, both
+pinned:
+
+*Universal anchors drop sample 0.* A prev-bearing universal check is simply not
+performed at the initial sample - it can only miss a violation there, never
+false-fail (sound exactly like the `next_depth` trailing-anchor clipping). The
+scratch spec below starts in the state its antecedent names, so WITHOUT the drop
+the check at t0 would read a non-existent previous sample and false-fail:
+
+```rfs
+module prev_anchor0 {
+  enum State { Counting }
+  initial Counting
+  event Inc
+  var count: bit<8> init 5
+  transition Counting on Inc { next Counting; set count = count + 1; }
+  prop p : always (state == Counting -> count == value_at(prev, count) + 1) ;
+}
+```
+
+```text
+sample:         t0                    t1          t2
+state:          Counting              Counting    Counting
+count:          5                     6           7
+input:          -                     Inc         Inc
+antecedent (state == Counting): T     T           T
+prev(count):    DOES NOT EXIST        5           6
+body (count == prev + 1):   DROPPED (anchor 0 vacuous)   6 == 5+1 = T   7 == 6+1 = T
+formula:        HOLD                  HOLD        HOLD
+```
+
+Real output of `rfs mc-ref --mode exact` on the spec (byte-identical to a fresh
+run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=256 transitions=256 max_depth=255
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 8448 bytes
+```
+
+*BE window positions at absolute sample 0 are omitted from the satisfaction
+disjunction.* An obligation triggered at sample 0 has its first window position
+at that same sample 0; the body evaluation there references a non-existent
+previous sample and is simply ABSENT - exact semantics, not a weakening. The set
+equivalence: "exists j in [0, N-1] with e at j-1" = "e at some sample in
+[0, N-2]" - the j=0 disjunct references a non-existent sample and drops out.
+
+```rfs
+module be_disjunct {
+  enum State { Armed }
+  initial Armed
+  event Inc
+  var count: bit<8> init 5
+  transition Armed on Inc { next Armed; set count = count + 1; }
+  prop p : always (state == Armed -> bounded_eventually[3](count == value_at(prev, count) + 1)) ;
+}
+```
+
+```text
+sample:         t0                    t1          t2
+state:          Armed                 Armed       Armed
+count:          5                     6           7
+input:          -                     Inc         Inc
+trigger (state == Armed): T           T           T
+obligation:     armed @t0, window [t0,t3)   pending   CLEARED at t1
+body position:  OMITTED (j=0 disjunct absent)  6 == 5+1 = T   -
+formula:        HOLD                  HOLD        HOLD
+```
+
+Real output of `rfs mc-ref --mode exact` on the spec (byte-identical to a fresh
+run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=257 transitions=257 max_depth=256
+  unexpected terminations: 0
+  monitor size: 3 bits
+  memory estimate: 8738 bytes
+```
+
+**The `next(value_at(prev, e)) == e` identity and the monotonicity idiom.** Under
+`next`, the body evaluates at s+1 >= 1 - always a sample with a predecessor - so
+a prev there is NEVER vacuous; it reads configuration s, giving net shift 0
+relative to the anchor. The identity `next (value_at(prev, e)) == e` holds at
+every anchor, and the idiom it enables is a genuine TWO-SAMPLE check with no
+witness variable: compare a variable across two consecutive samples' post-step
+valuations.
+
+```rfs
+module monotone {
+  enum State { Run }
+  initial Run
+  event Up
+  event Hold
+  var counter: bit<8> init 0
+  transition Run on Up where counter < 255 { next Run; set counter = counter + 1; }
+  transition Run on Hold { next Run; }
+  prop p : always (next (value_at(prev, counter) <= counter)) ;
+}
+```
+
+```text
+sample:         t0    t1    t2    t3
+counter:        0     1     2     3
+input:          -     Up    Up    Up
+anchor at s:    *     *     *     -
+body at s+1 (value_at(prev, counter) <= counter): -   0 <= 1 = T   1 <= 2 = T   2 <= 3 = T
+formula:        HOLD  HOLD  HOLD  HOLD
+```
+
+Real output of `rfs mc-ref --mode exact` on the spec (byte-identical to a fresh
+run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=256 transitions=511 max_depth=255
+  unexpected terminations: 1
+  first unexpected: config 255 input index 0
+  monitor size: 0 bits
+  memory estimate: 8448 bytes
+```
+
+The FAIL twin - a counter that sometimes decreases - violates the idiom at the
+first decrease:
+
+```rfs
+module nonmonotone {
+  enum State { Run }
+  initial Run
+  event Up
+  event Down
+  var counter: bit<8> init 5
+  transition Run on Up { next Run; set counter = counter + 1; }
+  transition Run on Down where counter > 0 { next Run; set counter = counter - 1; }
+  prop p : always (next (value_at(prev, counter) <= counter)) ;
+}
+```
+
+```text
+sample:         t0    t1
+counter:        5     4
+input:          -     Down
+anchor at s:    *     -
+body at s+1 (value_at(prev, counter) <= counter): -   5 <= 4 = F
+formula:        HOLD  VIOLATED
+```
+
+Real output of `rfs mc-ref --mode exact` on the twin (byte-identical to a fresh
+run):
+
+```text
+FAIL
+model-check summary: status=fail states=2 transitions=2 max_depth=1 reason=property-violation label=p step=1
+  unexpected terminations: 0
+  monitor size: 0 bits
+  memory estimate: 66 bytes
+property violation: p
+  violation step: 1
+  vars at violation step: Vars { counter: 4 }
+counterexample trace:
+  initial state=State::Run vars=Vars { counter: 5 }
+  step 0 input=Input::Down outputs=[] from=State::Run to=State::Run vars=Vars { counter: 4 }
+```
+
+### 13.3 `trigger` - the obligation's trigger sample
+
+`value_at(trigger, expr)` evaluates `expr` at the enclosing obligation's TRIGGER
+SAMPLE - the sample where the antecedent held. A trigger sample exists in exactly
+four shapes:
+
+- **Reactive bounded obligation** `A -> bounded_eventually[N](B)` (including
+  always-wrapped forms): the sample where `A` held, per anchor.
+- **Constant-true trigger**: the anchor itself.
+- **Top-level one-shot** `bounded_eventually[N](B)`: sample 0 - there is no
+  antecedent, so the single instance is anchored at the initial sample.
+- **Persistent consequent** `A -> always(B)`: the sample where `A` held (the
+  activation sample); the body reads it at every later sample.
+
+The flagship use: correlating a payload with a STATE VARIABLE at the moment an
+obligation fires - expressible ONLY with `value_at(trigger, ...)`, because task
+8B's cross-sample binding captures PAYLOAD fields at the trigger, never state
+variables. The demo machine ([spec 60](../../examples/valid/60_value_at_trigger.rfs))
+arms on `Evt(x)` - storing the live counter in `trig_counter` - and accepts back
+to Idle only a correctly correlated `Evt2(y)`:
+
+```rfs
+prop correlate : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter))) ;
+```
+
+**HOLD case** (illustrative walk-through from the transition table - a correct
+correlation with x=3, counter=5):
+
+```text
+sample:         t0        t1          t2           t3
+input:          -         Evt(x=3)    Evt2(y=8)    -
+state (after):  Idle      Armed       Idle         -
+counter:        5         5           6            -
+trig_counter:   0         5           5            -
+antecedent:     F         T           F            -
+trigger sample: -         * @t1       -            -
+body (window):  -         F (input is Evt)  T (8 == 3 + 5)  -
+obligation:     -         armed @t1, deadline t4   CLEARED at t2  -
+formula:        HOLD      HOLD        HOLD         HOLD
+```
+
+Walk: at `t1` Evt(x=3) is consumed and the machine arms with trig_counter=5 -
+trigger TRUE, obligation armed with window `[t1, t4)`. The body is checked at
+the trigger sample itself: the input there is Evt, not Evt2, so the body is false
+and the countdown runs. At `t2` the correlated Evt2(y=8) arrives - 8 == 3 +
+counter-at-trigger(5) - and the body is TRUE: obligation cleared one sample
+before its deadline. Any OTHER input at `t2` would deadlock the machine in Armed
+- the trace dies before the deadline and the obligation is weakly satisfied
+(task 3A), which is what makes the machine PASS complete.
+
+Real output of `rfs mc-ref --mode exact examples/valid/60_value_at_trigger.rfs`
+(byte-identical to a fresh run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=513 transitions=4368 max_depth=32
+  unexpected terminations: 12048
+  first unexpected: config 0 input index 16
+  monitor size: 7 bits
+  memory estimate: 17955 bytes
+```
+
+The full walkthrough - including the stale-counter FAIL twin's pinned
+counterexample - is [11.9](#119-spec-60-correlate---value_attrigger-and-the-trigger-sample-referent);
+this subsection adds the four trigger-sample shapes and the referent's meaning.
+The one-shot shape (trigger = sample 0, well-defined - it reads the initial
+configuration) and the persistent-consequent shape are pinned by the five-surface
+tests in `tests/ref_mc_smt_test.rs` (`task8d_trigger_at_0_well_defined`,
+`task8d_persistent_consequent`).
+
+### 13.4 `trigger_prev` - one step before the trigger
+
+`value_at(trigger_prev, expr)` evaluates `expr` at the sample BEFORE the trigger
+sample. The normal case: a machine that ticks up a counter, arms on `Arm`, and
+must be closed by a `Done(y)` whose payload equals the counter as it was ONE
+STEP BEFORE the arm - a referent neither the current read nor the trigger read
+can provide (the arm step itself increments the counter, so trigger and
+trigger_prev already differ by one):
+
+```rfs
+module trigprev_normal {
+  enum State { Idle, Armed }
+  initial Idle
+  event Tick
+  event Arm(V(x: bit<8>))
+  event Done(W(y: bit<8>))
+  var counter: bit<8> init 0
+  transition Idle on Tick { next Idle; set counter = counter + 1; }
+  transition Idle on Arm(V(x)) { next Armed; set counter = counter + 1; }
+  transition Armed on Done(W(y)) where y == counter - 1 { next Idle; }
+  prop p : always (input_is(Arm(V(x))) -> bounded_eventually[3](input_is(Done(W(y))) && y == value_at(trigger_prev, counter))) ;
+}
+```
+
+**HOLD case** (illustrative walk-through from the transition table):
+
+```text
+sample:         t0      t1       t2        t3
+state (after):  Idle    Idle     Armed     Idle
+counter:        0       1        2         2
+input:          -       Tick     Arm(V(x)) Done(W(1))
+trigger sample: -       -        * @t2     -
+trigger_prev:   -       -        t1 (counter = 1)  -
+body (y == value_at(trigger_prev, counter)): -  -   F (input is Arm)   1 == 1 = T
+obligation:     -       -        armed @t2, window [t2,t5)   CLEARED at t3
+formula:        HOLD    HOLD     HOLD      HOLD
+```
+
+Walk: at `t2` Arm is consumed and the counter increments 1 -> 2 (post-step). The
+trigger sample is t2; trigger_prev is t1, where the counter was 1. The property
+demands a Done(y) with y == 1 within `[t2, t5)`; the machine's own guard accepts
+exactly `y == counter - 1 = 1` - the same referent from the transition side. At
+`t3` Done(W(1)) arrives and the body holds: obligation cleared. A trigger read
+would have demanded y == 2 (the post-arm value); a current read at t3 would also
+demand y == 2. Only trigger_prev names the sample the invariant actually points
+at.
+
+Real output of `rfs mc-ref --mode exact` on the spec (byte-identical to a fresh
+run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=512 transitions=768 max_depth=256
+  unexpected terminations: 131328
+  first unexpected: config 0 input index 2
+  monitor size: 3 bits
+  memory estimate: 17408 bytes
+```
+
+**The vacuity-at-trigger-0 rule.** An obligation INSTANCE triggered at sample 0
+has no pre-trigger sample, so a `trigger_prev` reference in its body has nothing
+to read. The rule: the instance is VACUOUSLY SATISFIED - it can never be a
+violation. Crucially this is NOT a saturating read of sample 0's vars (that would
+silently become `now` and change the check). The scratch spec below triggers at
+t0 (the antecedent names the initial state, which the machine leaves
+permanently); its body demands `value_at(trigger_prev, counter) == 100` - a value
+no sample ever holds. A saturating or current-value trigger_prev would read
+counter(0) = 7 != 100 and false-fail; only the vacuity rule yields PASS:
+
+```rfs
+module smt_trigprev_vac {
+  enum State { Start, Run }
+  initial Start
+  event Tick
+  var counter: bit<8> init 7
+  transition Start on Tick { next Run; }
+  transition Run on Tick { next Run; set counter = counter + 1; }
+  prop p : always (state == Start -> bounded_eventually[3](value_at(trigger_prev, counter) == 100)) ;
+}
+```
+
+```text
+sample:         t0                              t1
+state (after):  Start                           Run
+counter:        7                               7
+input:          -                               Tick
+trigger (state == Start): T                     F
+obligation:     armed @t0, window [t0,t3)       VACUOUSLY SATISFIED (no pre-trigger sample at t0)
+body:           value_at(trigger_prev, counter) == 100 - UNDEFINED at t0 -> instance renders satisfied
+formula:        HOLD                            HOLD
+```
+
+Real output of `rfs mc-ref --mode exact` on the spec (byte-identical to a fresh
+run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=257 transitions=257 max_depth=256
+  unexpected terminations: 0
+  monitor size: 3 bits
+  memory estimate: 8738 bytes
+```
+
+The contrast that pins the rule: `value_at(trigger, counter)` at the same trigger
+sample 0 is WELL-DEFINED - it reads the initial configuration (counter = 7). The
+two designators differ exactly at trigger-0: one is vacuous, the other is the
+initial sample. Both are pinned by the five-surface tests
+(`task8d_trigger_prev_vacuous_at_0`, `task8d_trigger_at_0_well_defined`).
+
+### 13.5 Scoping, nesting, and the formula-vs-guard boundary
+
+**The scoping rule.** `trigger` / `trigger_prev` are valid ONLY inside a body
+where a trigger sample is defined - a `bounded_eventually[N]` body that is an
+implication consequent (`A -> be[N](B)`, including always-wrapped reactive
+forms), a top-level one-shot BE, or a persistent always consequent
+(`A -> always(B)`). The reading is STRICT: the reference must sit in the
+consequent's own body subtree - a BE buried under another constructor inside the
+consequent (e.g. `A -> next(be[N](...))`) has no trigger, because the obligation
+it introduces is anchored by the NEXT sample, not by `A`. Everywhere else there
+is no trigger sample and the validator rejects the reference with this pinned
+diagnostic (shown here for each of the four illegal shapes - bare top level,
+plain `always` without an implication, an `until` operand, and a position under
+`next`):
+
+```text
+error: ... 1 validation error(s): module 'scope_bare' property 'p': value_at(trigger, ...) / value_at(trigger_prev, ...) are only defined inside an obligation body - a bounded_eventually[N] or always consequent of an implication, or a top-level bounded_eventually (trigger sample 0); no trigger sample exists here
+```
+
+The same message is produced verbatim by the plain-`always`, `until`, and
+under-`next` shapes (`scope_always`, `scope_until`, `scope_next` in the scratch
+set) - the diagnostic names the rule, not the shape. WHY the exclusions hold:
+`until`'s left operand is checked throughout a prefix, so it has no single
+trigger sample; a plain `always` body has no antecedent to anchor; under `next`
+the obligation is anchored by the next sample, not by the current one.
+
+**No nested `value_at`.** Every occurrence is a single-step reference; nesting is
+a structural validation error:
+
+```text
+error: ... 1 validation error(s): module 'scope_nested' property 'p': nested value_at is not allowed - each value_at is a single-step reference
+```
+
+**Temporal operators cannot appear in `expr` by construction.** They are formula
+constructors, not expression constructors - there is no grammar position for
+`value_at(prev, always (x))`, so there is nothing to check. Stated here so users
+do not look for a way.
+
+**The formula-vs-guard legality boundary.** `value_at` is a FORMULA-language
+operator: "sample" and "trigger sample" are formula-evaluation concepts, and
+transition guards, assignments, initializers, and emit arguments evaluate at the
+post-step valuation by construction. The validator rejects it in all four
+positions with pinned diagnostics (one spec violating all four, quoted verbatim):
+
+```text
+error: ... 4 validation error(s): module 'guard_boundary' var 'x' init: value_at is a formula-language operator and cannot be used in a variable initializer; module 'guard_boundary' transition #0: guard: value_at is a formula-language operator and cannot be used in a transition guard; module 'guard_boundary' transition #0: set 'x': value_at is a formula-language operator and cannot be used in a transition assignment; module 'guard_boundary' transition #0: emit: arg for 'y': value_at is a formula-language operator and cannot be used in an emit argument
+```
+
+A machine that needs a pre-step or trigger-time value in a GUARD maintains its
+own snapshot variable (as spec 60's `trig_counter` does) - the transition side
+and the formula side then agree on the same referent by construction.
+
+### 13.6 Composition: capture, trace death, and per-mode agreement
+
+**prev/now inside an obligation body keep their 8C semantics.** A `prev` in a
+body is relative to the BODY's evaluation sample - NOT the trigger. The two
+"past" references point at different samples whenever the body evaluates later
+than the trigger:
+
+```rfs
+// at the body sample s (s > trigger t): value_at(prev, counter) reads counter(s-1);
+// value_at(trigger, counter) reads counter(t). They coincide only when s = t + 1.
+prop p : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter) && counter == value_at(prev, counter) + 1)) ;
+```
+
+The composition is pinned by `task8d_prev_trigger_compose` (five surfaces): one
+step after the trigger the two reads agree; later they diverge, and the property
+says which sample it means.
+
+**Composition with 8B's payload capture.** Captures and `value_at` are
+independent and compose freely: a captured payload field at the trigger sample
+PLUS a state variable at the trigger sample via `value_at(trigger, ...)`. One
+worked formula - the append invariant already binds `idx` from the payload AND
+reads the pre-step state variable; the trigger form does the same at the
+obligation's anchor:
+
+```rfs
+// idx is 8B's captured PAYLOAD field (at the establishing sample);
+// value_at(trigger, counter) is a STATE variable at the trigger sample.
+prop p : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter))) ;
+```
+
+Both refer to the same anchor; neither shadows the other.
+
+**Weak-at-trace-death interaction.** A prev-reference on a dead path is both
+unconfirmable and non-existent: an obligation whose deadline lies past the end of
+a dead path cannot fail there - the same rule as [11.3](#113-vending_machine-jam_resets_to_idle---the-next-form-weak-at-trace-death)'s
+next-form. Spec 60's PASS-complete verdict rests on exactly this: every fired
+obligation is either confirmed by the correlated Evt2 or the trace dies in Armed
+before the deadline, and the pending obligation is satisfied rather than a
+violation.
+
+**Per-mode behavior.** All five surfaces agree - exact ref, fuzz ref, smt-bounded
+(in-process + both generated backends), and the generated exact test monitors -
+and the vacuity rules are identical across modes: the anchor-0 drop, the BE
+disjunct-0 omission, the trigger-at-0 vacuous instance, and the one-shot skip all
+render the same way everywhere. The per-mode encoding details (monitor-carried
+trigger snapshots with usage-gated keys in exact mode; anchor-step var references
+with no carry in smt-bounded) are documented in
+[MODEL_CHECKING.md](MODEL_CHECKING.md) - cross-linked rather than duplicated here.

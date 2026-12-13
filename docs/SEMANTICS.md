@@ -572,7 +572,9 @@ value_at(prev, last_log_index))` states that every emitted append advanced the
 log index beyond its PRE-step value - expressible only with `prev` (a post-step
 read of `last_log_index` returns the very value being compared). See
 `examples/valid/59_value_at_prev.rfs` and the retired C1 witness in
-`INEXPRESSIBLE.md`.
+`INEXPRESSIBLE.md`. The full user-facing treatment - visualized timelines for
+every designator, vacuity case, and restriction - is section 13 of
+docs/user/PROPERTIES.md (`value_at: reading other samples, visualized`).
 
 ---
 

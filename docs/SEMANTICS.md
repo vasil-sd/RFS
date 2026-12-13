@@ -491,8 +491,25 @@ is rejected in transition guards, assignments, initializers, and emit arguments
 |---|---|---|
 | `now` | the current sample's post-step valuation - identical to bare `expr` (a symmetry no-op; desugars away) | implemented |
 | `prev` | the PREVIOUS sample's post-step valuation (= the current sample's pre-step valuation) | implemented |
-| `trigger` | the enclosing obligation's trigger sample (the sample where the antecedent held) | reserved (task 8D) |
-| `trigger_prev` | the sample before the trigger sample | reserved (task 8D) |
+| `trigger` | the enclosing obligation's TRIGGER SAMPLE - the sample where the antecedent held (definition below) | implemented (task 8D) |
+| `trigger_prev` | the sample BEFORE the trigger sample | implemented (task 8D) |
+
+**The trigger sample (task 8D).** A trigger sample exists exactly where an
+obligation is anchored to a triggering event - three shapes:
+- **Reactive bounded obligation** `A -> bounded_eventually[N](B)` (including
+  always-wrapped forms): the trigger sample of an instance is the sample where
+  `A` held - the antecedent's sample, per anchor.
+- **Persistent consequent** `A -> always(B)`: the sample where `A` held (the
+  activation sample); the body reads it at every later sample.
+- **Top-level one-shot** `bounded_eventually[N](B)`: sample 0 - there is no
+  antecedent, so the obligation's single instance is anchored at the initial
+  sample.
+
+Everywhere else (bare top level, a plain `always` body without an implication,
+inside `until` operands, under `next`) NO trigger sample exists - a
+`trigger`/`trigger_prev` reference there is a validation error (the scoping
+rule below). The definition deliberately excludes `until`: its left operand is
+checked throughout a prefix, so it has no single trigger sample.
 
 Restrictions:
 - **No nested `value_at`** inside `expr` - every occurrence is a single-step
@@ -500,6 +517,16 @@ Restrictions:
   one-sample look-back.
 - **Temporal operators cannot appear in `expr`** by construction - they are
   formula constructors, not expression constructors; there is nothing to check.
+- **Scoping rule (task 8D):** `trigger`/`trigger_prev` are valid ONLY inside a
+  body where a trigger sample is defined - a `bounded_eventually[N]` body that
+  is an implication consequent (`A -> be[N](B)`, including always-wrapped
+  reactive forms), a top-level one-shot BE, or a persistent always consequent
+  (`A -> always(B)`). The reading is STRICT: the reference must sit in the
+  consequent's own body subtree - a BE buried under another constructor inside
+  the consequent (e.g. `A -> next(be[N](...))`) has no trigger, because the
+  obligation it introduces is anchored by the NEXT sample, not by `A`. The
+  rule is inherited by the whole body subtree of a legal shape. Everywhere else
+  the validator rejects the reference with a pinned diagnostic.
 
 Vacuity at sample 0 (the soundness core): `value_at(prev, e)` at absolute
 sample s reads configuration s-1; at s = 0 no previous sample exists, so the
@@ -519,6 +546,25 @@ evaluation does not happen. Consequences per enclosing construct:
   shift 0 relative to the anchor). A prev under a next is therefore SHIFTED,
   not unshifted-at-the-anchor, and does not trigger the anchor-0 drop.
 - `value_at(now, e)` is never vacuous (it is `e`).
+
+Vacuity at the trigger sample (task 8D): an obligation INSTANCE triggered at
+sample 0 has no pre-trigger sample, so:
+- **`trigger_prev` in the body + trigger at sample 0:** the instance is
+  VACUOUSLY SATISFIED - it can never be a violation. The whole anchored-BE
+  instance at trigger i=0 renders satisfied (in the violation OR it contributes
+  false); a one-shot BE with a trigger_prev body is skipped entirely. Do NOT
+  saturate to sample 0's vars - that would read the trigger sample's own
+  valuation (semantically `now`, not `prev`) and silently change the check.
+- **`trigger` in the body + trigger at sample 0:** WELL-DEFINED - it reads the
+  initial configuration's valuation. No vacuity.
+- `prev`/`now` inside an obligation body keep their rules above unchanged (prev
+  is relative to the BODY's evaluation sample, not the trigger).
+
+The trigger snapshots compose freely with task 8B's payload capture: captures
+read PAYLOAD fields at the trigger sample, `value_at(trigger, ...)` reads STATE
+variables there - both refer to the same anchor. And they inherit task 3A's
+weak-at-trace-death rule: a pending obligation whose deadline lies past path
+death is unconfirmable, whether or not its body references the trigger.
 
 The pre-step referent is what makes "payload vs prior state" invariants native:
 e.g. `always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx >
@@ -1150,6 +1196,25 @@ violations can be missed, never false FAILs). A prev under `next` is shifted
 (checked at s+1 >= 1) and never triggers the anchor-0 drop. All three smt-bounded
 engines (in-process + both generated backends) apply the identical clipping, so
 verdicts agree byte-for-byte with exact mode's carried-previous-valuation monitor.
+`value_at(trigger, e)` / `value_at(trigger_prev, e)` (task 8D) convert `e`
+against the ANCHOR step's var/state arrays (`v_i`/`s_i`) and anchor-minus-1
+(`v_{i-1}`/`s_{i-1}`) respectively - the anchored-BE rendering already knows the
+trigger sample `i`, so this is the same plain-index pattern: no new quantifiers,
+no carried state. The vacuity gates (5.6) render as: an anchored-BE instance at
+anchor 0 whose body uses trigger_prev contributes TRUE to the satisfaction
+disjunction (the instance is vacuously satisfied), and a one-shot BE with a
+trigger_prev body is skipped entirely (no solver call). Exact mode mirrors this
+with monitor-carried trigger snapshots: when the antecedent holds, the monitor
+snapshots the current configuration (`trigger`) and its carried previous-sample
+configuration (`trigger_prev`, task 8C's state) into the obligation, and an
+instance triggered at sample 0 with a trigger_prev body is born satisfied. The
+snapshots are encoded into the BFS configuration key GATED ON USAGE: the
+trigger-sample words are keyed whenever the body reads `trigger` (genuinely
+carried state - by the time the body evaluates, the machine has advanced), and
+the pre-trigger words ONLY when the body reads `trigger_prev` (task 8D.8 - an
+unread pre-trigger snapshot must not split the key; encoding it for trigger-only
+bodies inflated their state spaces ~2^w-fold). Trigger-free monitors keep
+byte-identical keys to pre-8D.
 
 ---
 

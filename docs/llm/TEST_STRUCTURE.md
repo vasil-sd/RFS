@@ -1,4 +1,4 @@
-<!-- llm-budget: 1615 -->
+<!-- llm-budget: 1700 -->
 # RFS Test Structure - function and type inventory
 
 Complete, dependency-annotated inventory of every function and every data
@@ -893,8 +893,11 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/lang/validator.rs::tests::task8b_outside_in_temporal_uses_validate |  |  |  |  |  |
 | src/lang/validator.rs::tests::task8c_value_at_now_prev_validate_and_type_as_inner |  |  |  | Task 8C: value_at(now/prev, e) validates in formula position and types as its inner expression's type (bool, bit<N>, enum). |  |
 | src/lang/validator.rs::tests::task8c_nested_value_at_is_rejected |  |  |  | Task 8C: a nested value_at is rejected with the pinned single-step-reference diagnostic. |  |
-| src/lang/validator.rs::tests::task8c_trigger_designators_do_not_parse_yet |  |  |  | Task 8C: trigger/trigger_prev do not parse yet (task 8D) - the parser accepts only now/prev. |  |
 | src/lang/validator.rs::tests::task8c_value_at_rejected_outside_formula_position |  |  |  | Task 8C: value_at is rejected in guards, assignments, and initializers (formula-language operator) with pinned diagnostics. |  |
+| src/lang/validator.rs::tests::task8d_nested_value_at_trigger_is_rejected |  |  |  | pin: nested value_at inside a trigger expression is rejected |  |
+| src/lang/validator.rs::tests::task8d_trigger_designators_parse |  |  |  | pin: trigger/trigger_prev parse as value_at time designators |  |
+| src/lang/validator.rs::tests::task8d_trigger_rejected_outside_obligation_bodies |  |  |  | pin: scoping rule rejects bare top level / plain always / until operand / next positions with the pinned diagnostic |  |
+| src/lang/validator.rs::tests::task8d_trigger_valid_in_obligation_bodies |  |  |  | pin: trigger references accepted in BE consequents, persistent consequents, one-shot BEs |  |
 | src/json/json_rw.rs::tests::writer_escapes_specials | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | quote/backslash and the six control escapes render as \" \\ \b \t \n \f \r. |  |
 | src/json/json_rw.rs::tests::writer_escapes_control_chars_as_u00xx | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | U+0001 and U+001B become \u00XX; DEL (0x7F) stays raw - JSON only mandates escaping U+0000..=U+001F. |  |
 | src/json/json_rw.rs::tests::writer_keeps_non_ascii_raw | src/json/json_rw.rs::Json::str, src/json/json_rw.rs::Json::fmt | Inline unit tests, JSON I/O | behavior pinning | non-ASCII text (accented, arrow, CJK, emoji) is emitted unescaped. |  |
@@ -1092,6 +1095,15 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | src/mc/ref_mc.rs::tests::task8b_per_trigger_fresh_snapshot_per_trigger |  |  |  |  |  |
 | src/mc/ref_mc.rs::tests::task8b_persistent_always_consequent |  |  |  |  |  |
 | src/mc/ref_mc.rs::tests::task8b_sample0_no_trigger_no_capture |  |  |  |  |  |
+| src/mc/ref_mc.rs::tests::sin_prev |  |  |  | helper: a sample with the previous configuration threaded (pins trigger_prev) |  |
+| src/mc/ref_mc.rs::tests::step_trace_threads_prev_valuation |  |  |  | pin: CE replay threads the pre-step valuation into value_at(prev) witnesses |  |
+| src/mc/ref_mc.rs::tests::task8d_persistent_consequent_trigger_snapshot |  |  |  | pin: persistent consequent reads the activation sample's post-step config at every later sample (+FAIL twin) |  |
+| src/mc/ref_mc.rs::tests::task8d_prev_now_composition_in_body |  |  |  | pin: prev and trigger coexist in one body and agree one step after the trigger |  |
+| src/mc/ref_mc.rs::tests::task8d_trigger_at_0_well_defined |  |  |  | pin: one-shot BE reads the initial configuration (==7 PASS, ==8 FAIL twin) |  |
+| src/mc/ref_mc.rs::tests::task8d_trigger_key_round_trip_and_sibling_alignment |  |  |  | pin: key round-trip + Bug-B sibling alignment for trigger-using nodes |  |
+| src/mc/ref_mc.rs::tests::task8d_trigger_prev_reads_pre_trigger_sample |  |  |  | pin: trigger_prev reads the pre-trigger configuration (+wrong-value FAIL twin) |  |
+| src/mc/ref_mc.rs::tests::task8d_trigger_prev_vacuous_at_trigger_0 |  |  |  | pin: an instance triggered at sample 0 with a trigger_prev body is vacuously satisfied |  |
+| src/mc/ref_mc.rs::tests::task8d_trigger_reads_antecedent_sample |  |  |  | pin: trigger reads the antecedent sample's post-step configuration (+FAIL twin) |  |
 | src/mc/ref_mc_exact.rs::tests::pass_spec_is_pass_complete | src/mc/ref_mc_exact.rs::tests::module, src/mc/ref_mc_exact.rs::tests::cfg, src/mc/ref_mc_exact.rs::run, src/codegen/mc_concepts.rs::ExactStatus, src/mc/ref_mc.rs::RefResult | Inline unit tests, Reference MC | behavior pinning | a passing A<->B spec is pass-complete with pinned metrics (2 states, 2 transitions, depth 1) and no fail/CE. |  |
 | src/mc/ref_mc_exact.rs::tests::safety_fail_reports_label_and_step | src/mc/ref_mc_exact.rs::tests::module, src/mc/ref_mc_exact.rs::tests::cfg, src/mc/ref_mc_exact.rs::run, src/codegen/mc_concepts.rs::FailReason, src/mc/ref_mc.rs::CeData | Inline unit tests, Reference MC | behavior pinning | a safety FAIL reports the label + step; canonical input order puts the self-loop first, so the violation lands at step 1 with a one-step trace CE. |  |
 | src/mc/ref_mc_exact.rs::tests::liveness_fail_reports_lasso | src/mc/ref_mc_exact.rs::tests::module, src/mc/ref_mc_exact.rs::tests::cfg, src/mc/ref_mc_exact.rs::run, src/codegen/mc_concepts.rs::FailReason, src/mc/ref_mc.rs::CeData | Inline unit tests, Reference MC | behavior pinning | an eventually over an unreachable state FAILs with a lasso CE (cycle start 1, prefix + cycle steps, formula text and note pinned). |  |
@@ -1338,6 +1350,48 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | crates/examples/bms_protection/src/lib.rs::tests::overcharged_session_surfaces_over_voltage_violation | crates/examples/bms_protection/src/lib.rs::run_violating_session, crates/examples/bms_protection/src/lib.rs::MonitorReport | Inline unit tests, Example crates | behavior pinning | the over-charged session (one Tick past VMAX) surfaces never_above_vmax at the step API - the same property the MC counterexample reports for the one-defect variant |  |
 | crates/examples/bms_protection/src/lib.rs::tests::release_build_compiles_monitors_out | crates/examples/bms_protection/src/lib.rs::run_unmonitored_session, crates/examples/bms_protection/src/lib.rs::MonitorReport | Inline unit tests, Example crates | behavior pinning | release build: the same over-charged sequence steps all Ok - the monitors are compiled out (zero-cost claim pinned mechanically) |  |
 | crates/examples/uart_i2c_line/src/lib.rs::tests::full_frame_session_through_nostd_artifact | crates/examples/uart_i2c_line/src/lib.rs::run_session, crates/examples/uart_i2c_line/src/lib.rs::SessionReport | Inline unit tests, Example crates | behavior pinning | a full frame session through the #![no_std] artifact: the public API is identical to the std build (one byte on a valid stop, the I2C ack accepted, one framing error with no byte emitted) |  |
+| tests/ref_mc_smt_test.rs::assert_pass_complete_capped |  |  |  | 8D.8 guard: assert a guarded run is pass-complete and its state count stays below the soft cap |  |
+| tests/ref_mc_smt_test.rs::exact_ref_guarded |  |  |  | 8D.8 guarded exact-ref run - state-count cap + wall-clock timeout explosion guards |  |
+| tests/ref_mc_smt_test.rs::parse_testmon_outcomes |  |  |  | parse per-test outcomes from a generated test-monitor binary's output |  |
+| tests/ref_mc_smt_test.rs::task8d_persistent_consequent |  |  |  | five-surface pin: persistent always-consequent reads the activation snapshot (PASS + FAIL twins) |  |
+| tests/ref_mc_smt_test.rs::task8d_prev_trigger_compose |  |  |  | five-surface pin: prev/trigger composition in one body |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_at_0_well_defined |  |  |  | five-surface pin: trigger-at-0 well-defined (==7 PASS / ==8 FAIL twins) |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_fail_stale_counter |  |  |  | five-surface pin: stale-counter defect FAILs with the pinned label |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_free_generation_has_no_trig_fields |  |  |  | provider-gating proof: a trigger-free spec's generated monitor carries NO trig fields |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_pass |  |  |  | five-surface pin: trigger-correlation PASS - full pass-complete bit<8> exact-ref leg with the 8D.8 guards |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_prev_oneshot_skipped |  |  |  | five-surface pin: one-shot BE with a trigger_prev body is vacuously satisfied (skipped) |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_prev_vacuous_at_0 |  |  |  | five-surface pin: instance triggered at sample 0 with a trigger_prev body is vacuously satisfied |  |
+| tests/ref_mc_smt_test.rs::testmon_binary |  |  |  | generate + compile BOTH backends' exact test-monitor binaries for an inline spec (per-process cache) |  |
+| tests/ref_mc_smt_test.rs::testmon_coverage_line |  |  |  | extract the random-trace coverage line from a test-monitor run |  |
+| tests/ref_mc_smt_test.rs::testmon_parity |  |  |  | backend-parity assertion over generated test-monitor runs (outcomes + coverage line) |  |
+| tests/smt_bounded_test.rs::smt_bounded_task8d_trigger_generated_backends |  |  |  | both generated SMT backends compile gcc -Wall clean on a trigger spec and agree byte-for-byte; PROP_HAS_TRIGGER_PREV template table present in both |  |
+| tests/value_at_prev_test.rs::assumption_with_prev_prunes_successors |  |  |  | a prev-bearing assumption prunes the violating successor (unified sample-0 check) |  |
+| tests/value_at_prev_test.rs::bit_counter_advances_by_one_passes |  |  |  | a bit counter advances by exactly one from its pre-step value (PASS) |  |
+| tests/value_at_prev_test.rs::bitwise_prev_invariant_bit_passes |  |  |  | a bitwise prev invariant over bit vars (PASS) |  |
+| tests/value_at_prev_test.rs::bool_edge_via_wrong_input_fails |  |  |  | a bool rising-edge check fails on the wrong input (FAIL + CE) |  |
+| tests/value_at_prev_test.rs::bool_rising_edge_only_via_event_passes |  |  |  | a bool rising edge only via an event (PASS) |  |
+| tests/value_at_prev_test.rs::bounded_eventually_body_with_prev_passes |  |  |  | a BE body containing prev (PASS) |  |
+| tests/value_at_prev_test.rs::cfg |  |  |  | helper: the RefConfig for this suite's runs |  |
+| tests/value_at_prev_test.rs::counter_advances_by_two_fails_and_ce_confirms |  |  |  | a counter advancing by two violates the +1 invariant (FAIL; CE confirms the pre-step read) |  |
+| tests/value_at_prev_test.rs::counter_open |  |  |  | scratch spec source: the open counter machine |  |
+| tests/value_at_prev_test.rs::enum_state_self_loop_requires_stay_passes |  |  |  | an enum-state self-loop requires stay (PASS) |  |
+| tests/value_at_prev_test.rs::module |  |  |  | helper: parse the scratch module |  |
+| tests/value_at_prev_test.rs::nested_value_at_rejected |  |  |  | a nested value_at is rejected by the validator |  |
+| tests/value_at_prev_test.rs::next_value_at_prev_tautology_passes |  |  |  | the next(value_at(prev,e)) == e identity (PASS) |  |
+| tests/value_at_prev_test.rs::now_vs_prev_distinguishing_fail |  |  |  | now and prev read different valuations (FAIL distinguishes them) |  |
+| tests/value_at_prev_test.rs::output_anchored_prev_check_passes |  |  |  | an output_has-anchored prev check (PASS) |  |
+| tests/value_at_prev_test.rs::prev_in_simple_implication_drops_anchor_zero |  |  |  | a prev in a simple implication drops anchor 0 (vacuity) |  |
+| tests/value_at_prev_test.rs::prev_read_comparison_passes |  |  |  | a prev-read comparison (PASS) |  |
+| tests/value_at_prev_test.rs::run |  |  |  | helper: run exact MC on a spec source, return the result |  |
+| tests/value_at_prev_test.rs::sample_zero_vacuity_no_false_fail |  |  |  | sample-0 vacuity yields no false FAIL |  |
+| tests/value_at_prev_test.rs::two_var_correlation_inc_dec_passes |  |  |  | two-var correlation across inc/dec steps (PASS) |  |
+| tests/value_at_prev_test.rs::until_with_prev_body_passes |  |  |  | an until body containing prev (PASS) |  |
+| tests/value_at_prev_test.rs::validate_errs |  |  |  | helper: collect validation errors for a spec source |  |
+| tests/value_at_prev_test.rs::value_at_in_assignment_rejected |  |  |  | value_at in an assignment is rejected |  |
+| tests/value_at_prev_test.rs::value_at_in_emit_rejected |  |  |  | value_at in an emit argument is rejected |  |
+| tests/value_at_prev_test.rs::value_at_in_guard_rejected |  |  |  | value_at in a transition guard is rejected |  |
+| tests/value_at_prev_test.rs::value_at_in_initializer_rejected |  |  |  | value_at in a var initializer is rejected |  |
+| tests/value_at_prev_test.rs::value_at_now_identity_matches_bare_expr |  |  |  | the value_at(now,e) == e identity (PASS) |  |
 
 ## All types
 

@@ -114,7 +114,17 @@ arithmetic.
 |---|---|
 | `now` | the current sample's post-step value - identical to writing the bare expression (a symmetry no-op) |
 | `prev` | the PREVIOUS sample's post-step value (= the current sample's pre-step value) |
-| `trigger` / `trigger_prev` | reserved for a future release (the enclosing obligation's trigger sample, and the sample before it) - not yet parseable |
+| `trigger` | the enclosing obligation's TRIGGER SAMPLE - the sample where the antecedent held (`A -> be[N](B)`), the activation sample (`A -> always(B)`), or sample 0 for a top-level one-shot BE |
+| `trigger_prev` | the sample BEFORE the trigger sample (vacuously satisfied instance if the trigger is at sample 0) |
+
+The trigger forms are legal ONLY inside an obligation body where a trigger
+sample exists - a bounded-eventually consequent of an implication, a persistent
+always consequent, or a top-level one-shot BE. Bare top level, plain `always`
+bodies without an implication, `until` operands, and positions under `next`
+have no trigger sample: the validator rejects a reference there (SEMANTICS 5.6
+carries the full rule). They compose freely with payload capture: a capture
+reads a PAYLOAD field at the trigger sample, `value_at(trigger, ...)` reads a
+STATE variable there.
 
 Why it exists: property bodies read variables at the current sample's POST-step
 value. To compare a payload against a variable's value from BEFORE the current
@@ -451,11 +461,14 @@ other selected example covers):
 | 11.5 | [uav_flight_modes](../../crates/examples/uav_flight_modes/README.md) `geofence_held` | `always (input_is(GeoBreach) -> state == Rtl \|\| state == Failsafe)` | the `input_is` anchoring atom + the POST-TRANSITION sampling rule made concrete |
 | 11.6 | [watchdog_reset](../../crates/examples/watchdog_reset/README.md) `window_enforced` | `always (input_is(Feed) && last_feed_rem > 5 -> state == WindowViolation)` | the WITNESS variable: making an otherwise-unobservable pre-step fact checkable |
 | 11.7 | [spec 43](../../examples/valid/43_sliding_window.rfs) `bounded_until_done` + a scratch one-shot spec | `(next_seq - acked <= 4) until (state == Done)`; `bounded_eventually[4] (state == Done)` at top level | weak `until` (MC-only liveness, the two hold branches) and the ONE-SHOT top-level obligation (no corpus spec uses it - a genuine coverage gap) |
+| 11.8 | [raft_election_log](../../crates/examples/raft_election_log/README.md) `log_append_only_advances` | `always (output_has(AppendEntry) -> input_is(AppendOk(A(idx))) && idx > value_at(prev, last_log_index))` | the `value_at(prev)` pre-step referent: payload vs prior state |
+| 11.9 | [spec 60](../../examples/valid/60_value_at_trigger.rfs) `correlate` + a scratch stale-counter twin | `always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter)))` | the `value_at(trigger)` trigger-sample referent: payload vs STATE variable at the moment the obligation fires |
 
 Operator coverage across the set: `always` (11.1-11.6), `next` (11.3),
 `bounded_eventually[N]` reactive (11.1, 11.2) and one-shot (11.7), `until`
 (11.7), the `input_is` / `output_has` anchoring atoms (11.2, 11.4, 11.5, 11.6),
-and assumptions as a first-class citizen (11.2).
+assumptions as a first-class citizen (11.2), and the `value_at` expression
+operator - `prev` (11.8) and `trigger` (11.9).
 
 ### 11.1 coap_retransmit `ack_or_abort` - the reactive bounded obligation
 
@@ -1210,6 +1223,131 @@ Two subtleties worth internalizing:
 The full example project is `crates/examples/raft_election_log` (pass/fail/fixed
 variants); a minimal standalone demo of the operator is
 `examples/valid/59_value_at_prev.rfs`.
+
+### 11.9 spec 60 `correlate` - value_at(trigger) and the trigger-sample referent
+
+The trigger designator's flagship use: correlating a payload with a STATE
+VARIABLE at the moment an obligation fires. The demo machine
+([spec 60](../../examples/valid/60_value_at_trigger.rfs)) arms on `Evt(x)` -
+storing the live counter in `trig_counter` and the payload in `pending_x` - and
+accepts back to Idle only a correctly correlated `Evt2(y)`:
+
+```rfs
+prop correlate : always (input_is(Evt(V(x))) -> bounded_eventually[3](input_is(Evt2(W(y))) && y == x + value_at(trigger, counter))) ;
+```
+
+Read it as: **when the machine arms on `Evt(x)`, an obligation is armed that
+expires 3 samples later** - by then an `Evt2(y)` must have arrived with
+`y == x + counter-AT-TRIGGER`: the counter as it was when the machine ARMED,
+not the counter at the checking sample. The counter advances only on the Evt2
+step (post-step), so a now/post-step read of `counter` would see the already-
+incremented value and false-fail this PASS spec; only the trigger-sample
+referent holds. This is expressible ONLY with `value_at(trigger, ...)`: task
+8B's payload capture reads PAYLOAD fields at the trigger sample, never state
+variables.
+
+**HOLD case** (illustrative walk-through from the transition table - a correct
+correlation with x=3, counter=5):
+
+```text
+sample:         t0        t1          t2           t3
+input:          -         Evt(x=3)    Evt2(y=8)    -
+state (after):  Idle      Armed       Idle         -
+counter:        5         5           6            -
+trig_counter:   0         5           5            -
+antecedent:     F         T           F            -
+trigger sample: -         * @t1       -            -
+body (window):  -         F (input is Evt)  T (8 == 3 + 5)  -
+obligation:     -         armed @t1, deadline t4   CLEARED at t2  -
+formula:        HOLD      HOLD        HOLD         HOLD
+```
+
+Walk: at `t0` no input is consumed - antecedent false, nothing to check. At
+`t1` Evt(x=3) is consumed and the machine arms with trig_counter=5 - trigger
+TRUE, obligation armed with window `[t1, t4)`. The body is checked at the
+trigger sample itself: the input there is Evt, not Evt2, so the body is false
+and the countdown runs (remaining 3 -> 2). At `t2` the correlated Evt2(y=8)
+arrives - 8 == 3 + counter-at-trigger(5) - the machine accepts it (its guard
+checks y against pending_x + trig_counter, the same correlation) and the body
+is TRUE: obligation cleared one sample before its deadline. Any OTHER input at
+`t2` would deadlock the machine in Armed - the trace dies before the deadline
+and the obligation is weakly satisfied (task 3A), which is what makes the
+machine PASS complete.
+
+Real output of `rfs mc-ref --mode exact examples/valid/60_value_at_trigger.rfs`
+(byte-identical to a fresh run):
+
+```text
+PASS (complete)
+model-check summary: status=pass-complete states=513 transitions=4368 max_depth=32
+  unexpected terminations: 12048
+  first unexpected: config 0 input index 16
+  monitor size: 7 bits
+  memory estimate: 17955 bytes
+```
+
+**VIOLATION case** (REAL pinned counterexample - the stale-counter twin, which
+is `SMT_TRIG_FAIL_SRC` in `tests/ref_mc_smt_test.rs`, stores `trig_counter = 0`
+instead of the live counter, so the machine accepts `Evt2(y = x)` while the
+property demands `y == x + counter-at-trigger (= x + 5)`):
+
+```rfs
+// scratch twin of spec 60 - only the arming transition differs:
+transition Idle on Evt(V(x)) {
+  next Armed;
+  set trig_counter = 0;        // stale: the live counter is 5
+  set pending_x = x;
+}
+```
+
+```text
+sample:         t0        t1          t2           t3
+input:          -         Evt(x=0)    Evt2(y=0)    Evt(x=0)
+state (after):  Idle      Armed       Idle         Armed
+counter:        5         5           6            6
+trig_counter:   0         0           0            0
+antecedent:     F         T           F            T
+trigger sample: -         * @t1       -            * @t3 (new instance)
+body (window):  -         F (input is Evt)  F (0 != 0 + 5)  F (input is Evt)
+obligation:     -         armed @t1, deadline t4   pending    CONFIRMED at t3
+formula:        HOLD      HOLD        HOLD         VIOLATED
+```
+
+Walk: at `t1` the machine arms with the STALE trig_counter=0. At `t2` the
+machine's own guard accepts Evt2(y=0) (0 == pending_x + trig_counter = 0 + 0),
+but the property's body demands y == x + counter-at-trigger = 0 + 5 - false.
+At `t3` a fresh Evt re-arms; the window `[t1, t4)` has now expired without the
+body ever holding - violation confirmed at its last position. The machine and
+the property disagree on what "correlated" means: exactly the defect the
+trigger-sample referent exists to catch.
+
+Real output of `rfs mc-ref --mode exact` on the twin (byte-identical to a fresh
+run):
+
+```text
+FAIL
+model-check summary: status=fail states=513 transitions=513 max_depth=2 reason=property-violation label=correlate step=3
+  unexpected terminations: 131072
+  first unexpected: config 0 input index 256
+  monitor size: 11 bits
+  memory estimate: 18981 bytes
+property violation: correlate
+  trigger step: 1
+  vars at trigger step: Vars { counter: 5, trig_counter: 0, pending_x: 0 }
+  violation step: 3
+  vars at violation step: Vars { counter: 6, trig_counter: 0, pending_x: 0 }
+counterexample trace:
+  initial state=State::Idle vars=Vars { counter: 5, trig_counter: 0, pending_x: 0 }
+  step 0 input=Input::Evt_V { x: 0 } outputs=[] from=State::Idle to=State::Armed vars=Vars { counter: 5, trig_counter: 0, pending_x: 0 }
+  step 1 input=Input::Evt2_W { y: 0 } outputs=[] from=State::Armed to=State::Idle vars=Vars { counter: 6, trig_counter: 0, pending_x: 0 }
+  step 2 input=Input::Evt_V { x: 0 } outputs=[] from=State::Idle to=State::Armed vars=Vars { counter: 6, trig_counter: 0, pending_x: 0 }
+```
+
+(The trace's `step k` produces sample t(k+1): trigger step 1 is the Evt at
+trace step 0; violation step 3 is the Evt at trace step 2 - the window's last
+position. The five-surface parity of this exact pin, including the FAIL twin's
+pinned label, is `task8d_trigger_pass` / `task8d_trigger_fail_stale_counter` in
+`tests/ref_mc_smt_test.rs`.)
 
 ## 12. Pattern language reference: bindings, constraints, wildcards
 

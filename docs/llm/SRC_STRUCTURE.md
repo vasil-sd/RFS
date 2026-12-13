@@ -1,4 +1,4 @@
-<!-- llm-budget: 1970 -->
+<!-- llm-budget: 2000 -->
 # RFS Source Structure - function and type inventory
 
 Complete, dependency-annotated inventory of every function and every data
@@ -1195,6 +1195,28 @@ refactoring/editing tasks. Test source has its own inventory:
 | crates/examples/bms_protection/src/lib.rs::run_unmonitored_session | crates/examples/bms_protection/src/lib.rs::MonitorReport | Example crates | property monitoring, codegen-production | release-build twin of the over-charged sequence: monitors compiled out, all nine inputs step Ok (zero runtime cost) | dev:workspace-crates-overview, dev:workspace-crates-examples, llm:workspace-crates |
 | crates/examples/uart_i2c_line/src/lib.rs::run_session | crates/examples/uart_i2c_line/src/lib.rs::expect_outputs, crates/examples/uart_i2c_line/src/lib.rs::SessionReport | Example crates | codegen-production | drive one full bit-level frame session through the #![no_std] artifact (a valid frame emitting a byte, an I2C ack in Idle, a framing-error frame emitting no byte) | dev:workspace-crates-overview, dev:workspace-crates-examples, llm:workspace-crates |
 | crates/examples/uart_i2c_line/src/lib.rs::expect_outputs |  | Example crates | codegen-production | step helper: assert the step succeeds and emits exactly the expected outputs (no_std, alloc-only) | dev:workspace-crates-overview, dev:workspace-crates-examples, llm:workspace-crates |
+| src/codegen/backends/c/fsm.rs::Gen::mon_uses_trigger_c |  |  |  | C mirror of mon_uses_trigger: does a monitor subtree read either trigger designator (provider gating) |  |
+| src/codegen/backends/c/fsm.rs::Gen::mon_uses_trigger_prev_c |  |  |  | C mirror: does a monitor subtree read trigger_prev only (vacuity flag) |  |
+| src/codegen/backends/c/fsm.rs::Gen::sig_uses_trigger_c |  |  |  | C mirror of sig_uses_trigger: signal-level either-designator walker |  |
+| src/codegen/backends/c/fsm.rs::Gen::sig_uses_trigger_prev_c |  |  |  | C mirror: signal-level trigger_prev-only walker |  |
+| src/codegen/backends/c/fsm.rs::Gen::trig_names_for_c |  |  |  | C trig snapshot field-name map for a node (n{id}_trig_<var>) |  |
+| src/codegen/backends/c/fsm.rs::Gen::trig_prev_names_for_c |  |  |  | C trig_prev snapshot field-name map for a node |  |
+| src/codegen/backends/rust/fsm.rs::Gen::mon_uses_trigger |  |  |  | does a monitor subtree read either trigger designator (provider gating for trig fields) |  |
+| src/codegen/backends/rust/fsm.rs::Gen::mon_uses_trigger_prev |  |  |  | does a monitor subtree read trigger_prev only (vacuity wrap flag) |  |
+| src/codegen/backends/rust/fsm.rs::Gen::sig_uses_trigger |  |  |  | signal-level walker: body reads either trigger designator |  |
+| src/codegen/backends/rust/fsm.rs::Gen::sig_uses_trigger_prev |  |  |  | signal-level walker: body reads trigger_prev only |  |
+| src/codegen/backends/rust/fsm.rs::Gen::trig_names_for |  |  |  | trig snapshot field-name map for a node (n{id}_trig_<var>) |  |
+| src/lang/validator.rs::expr_uses_value_at_trigger |  |  |  | expr walker: contains value_at(trigger,...) or value_at(trigger_prev,...) - either designator; consumed by the scoping rule + ref_mc key gating |  |
+| src/lang/validator.rs::expr_uses_value_at_trigger_prev |  |  |  | expr walker: contains a trigger_prev reference only (vacuity flag) |  |
+| src/mc/ref_mc.rs::Sample::eval_ctx_trig |  |  |  | EvalCtx builder over a trigger snapshot - sub-context for value_at(trigger/trigger_prev) evaluation |  |
+| src/mc/ref_mc.rs::enum_variant_index |  |  |  | variant index of an enum value string in a var's declared variants (key encoding) |  |
+| src/mc/ref_mc.rs::mon_uses_trigger |  |  |  | monitor walker: subtree reads either trigger designator (BFS key gating) |  |
+| src/mc/ref_mc.rs::mon_uses_trigger_prev |  |  |  | monitor walker: subtree reads trigger_prev only (vacuity flag + 8D.8 key gate) |  |
+| src/mc/ref_mc.rs::push_trig_cfg_words |  |  |  | encode one trigger-configuration snapshot as key words (tag + state index + var values, declaration order) |  |
+| src/mc/ref_mc.rs::read_trig_cfg_words |  |  |  | decode the inverse of push_trig_cfg_words from a key |  |
+| src/mc/ref_mc.rs::sig_uses_trigger |  |  |  | signal walker: body reads either trigger designator (key gating; counts both) |  |
+| src/mc/ref_mc.rs::sig_uses_trigger_prev |  |  |  | signal walker: body reads trigger_prev only (vacuity flag) |  |
+| src/mc/smt_plan.rs::formula_has_trigger_prev |  |  |  | formula walker: property contains an unshifted trigger_prev reference (vacuity flags for anchored BE / one-shot / persistent) |  |
 
 ## All types
 

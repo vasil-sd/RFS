@@ -369,8 +369,16 @@ Expressions are pure and total. Operators:
 | `<`, `<=`, `>`, `>=` | unsigned comparison of the full values |
 | `!` | boolean negation |
 | `&&`, `\|\|` | boolean connectives (short-circuit in generated code) |
+| `value_at(time, e)` | sample-designated evaluation: `e` evaluated at the designated sample (`now` = current post-step value, `prev` = previous sample's post-step value, `trigger` / `trigger_prev` = the enclosing obligation's trigger sample and the sample before it) - has `e`'s type (SEMANTICS 5.6) |
 
 There is NO division.
+
+`value_at` is a FORMULA-language operator: it is legal in property/assumption
+formulas only, and rejected in transition guards, assignments, initializers,
+and emit arguments (those evaluate at the post-step valuation by
+construction). The `trigger` / `trigger_prev` designators are additionally
+restricted to obligation bodies where a trigger sample exists (SEMANTICS 5.6
+scoping rule); no `value_at` may nest inside another's expression.
 
 Precedence, tightest first: the cast `bit<N>(...)` > unary (`!` `~` `-`) > `*`
 > `+` `-` > `<<` `>>` > `&` > `^` > `|` > relational (`<` `<=` `>` `>=`) >

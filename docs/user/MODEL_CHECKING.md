@@ -119,6 +119,12 @@ Variable initializers may be constant expressions
 the bare expression, and `prev` reads the previous step's var/state arrays (a
 plain index into the unrolled configuration - no carry). A prev-bearing universal
 check drops anchor 0 (vacuous at sample 0), exactly as exact mode does (task 8C).
+`value_at(trigger, expr)` / `value_at(trigger_prev, expr)` are supported too
+(task 8D): they read the ANCHOR step's and anchor-minus-1 var/state arrays -
+the same plain-index pattern, no carry. An anchored-BE instance at anchor 0
+whose body uses trigger_prev renders vacuously satisfied, and a one-shot BE
+with a trigger_prev body is skipped entirely (no solver call) - the identical
+vacuity rules exact mode applies.
 Section 10 lists what still differs from exact mode and how to close each gap. `next` anchors within one step of the horizon are dropped
 (sound: they can only miss a violation, never create a false FAIL), and a
 `next` obligation is weak when the path has died - if an unhandled input
@@ -693,5 +699,6 @@ assumptions unroll to O(k*N) constraints.
 | Bare / top-level `next` property forms | anchored at every sample | desugared to `always(...)` (task 3G) | none - unified |
 | Constant-expression var initializers | folded at init, rule-4 fit check (tasks 3H/3L) | identical fold + fit check | none - unified |
 | `value_at(now/prev, expr)` - sample-designated expression read | the monitor carries the previous sample's var valuation; a prev-bearing universal check drops anchor 0 (vacuous - no previous sample) (task 8C) | step-i-1 var references (no carry); the identical anchor-0 drop + BE disjunct-0 omission (task 8C) | none - unified (five-surface parity) |
+| `value_at(trigger/trigger_prev, expr)` - obligation-trigger-sample read | the monitor snapshots the trigger-sample configuration AND its carried previous-sample configuration when the antecedent holds; an instance triggered at sample 0 with a trigger_prev body is born satisfied; the snapshots are keyed GATED ON USAGE (pre-trigger words only when the body reads trigger_prev - task 8D.8) | anchor-step / anchor-1 var references (no carry); the identical vacuity gates + one-shot skip (task 8D) | none - unified (five-surface parity) |
 | Sample-0 input-constraining assumption | rejected, exit 1: "violated at initial configuration" (mc-ref) / constructor panic (generated) | identical pre-solve rejection, byte-identical line (task 3M) | none - unified (task 3M) |
 | Completeness of a passing verdict | exhaustive over all reachable configurations | paths of length <= k only | inherent - no bound makes bounded MC complete; use fuzz as a complement |

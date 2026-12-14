@@ -19,6 +19,7 @@ const SUBCOMMANDS: &[&str] = &[
     "doc-section",
     "inventory",
     "calls",
+    "test-scope",
 ];
 
 /// Subverbs of the two grouped subcommands (pinned with the surface).
@@ -28,7 +29,7 @@ const CALLS_SUBVERBS: &[&str] = &["extract", "classify"];
 fn usage() -> String {
     "usage: rfs-dev <sync-check|sync-fix|context|edit-rename|edit-move|".to_string()
         + "edit-replace-item|doc-section|inventory <add|update|remove|audit>|"
-        + "calls <extract|classify>>"
+        + "calls <extract|classify>|test-scope>"
 }
 
 /// Top-level `--help` / `-h` reference (stdout, exit 0). The compact error-path
@@ -49,6 +50,7 @@ usage: rfs-dev <subcommand> [args] [--root DIR]
   inventory add|update|remove|audit     structure-inventory row ops + the string-masked completeness audit
   calls extract <commands.md> --out F   port of extract_calls.py: one JSON row per call + reconciliation summary
   calls classify <calls.jsonl> --kind K [--out F]   port of classify_calls.py: one TSV per call kind
+  test-scope [--base REF|--files F...|--symbol ID]   the minimal related test set for a change (reverse Depends closure -> cargo commands)
 
 common flags:
   --root DIR    repo root; default walks up from the cwd to tests/dev_docs_manifest.txt
@@ -173,6 +175,22 @@ The Rust port of classify_calls.py: categorizes the extracted calls and writes
 one TSV per kind. Default output is <kind>_categories.tsv in the current
 directory; --out overrides it. Read-only over the inventory."#
         }
+        "test-scope" => {
+            r#"usage: rfs-dev test-scope [--base REF] [--files F ...] [--symbol FILE.rs::name]
+                            [--strict] [--json] [--dump-reverse] [--root DIR]
+
+The minimal related test set for a change: the REVERSE closure over the
+structure inventories' Depends columns (everything that transitively depends on
+the changed items), filtered to runnable tests, mapped to exact cargo commands,
+with an explainable rationale table. Exactly one seed mode: --base REF (default
+HEAD - git diff), --files F ... (explicit file list, no git), or --symbol
+FILE.rs::name (one inventory row). A change reaching a pipeline root (parser
+entry, validator entry, IR wire format) prints GLOBAL CHANGE - full matrix
+required instead of a suite list. --strict is accepted (no-op until the bridge
+tables land); --json emits the machine-readable scope document; --dump-reverse
+prints the full reverse edge index and selects nothing. Read-only. Exit 0
+success / 1 operational failure / 2 usage error."#
+        }
         _ => return None,
     })
 }
@@ -284,6 +302,7 @@ fn dispatch(args: &[String]) -> i32 {
         }
         "calls extract" => run_calls_extract(&args[2..]),
         "calls classify" => run_calls_classify(&args[2..]),
+        "test-scope" => run_test_scope(&args[1..]),
         // Remaining stubs - pinned message, asserted byte-for-byte by
         // tests/dispatch_test.rs. Task 5 fills them subtask by subtask.
         _ => {
@@ -914,6 +933,120 @@ fn run_calls_classify(rest: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("rfs-dev calls classify: {e}");
+            1
+        }
+    }
+}
+
+/// `test-scope [--base REF] [--files F ...] [--symbol FILE.rs::name]
+/// [--strict] [--json] [--dump-reverse] [--root DIR]` (Phase 19 task 1):
+/// the minimal related test set for a change. Exactly one seed mode -
+/// --base (default HEAD), --files, or --symbol.
+fn run_test_scope(rest: &[String]) -> i32 {
+    let mut base: Option<String> = None;
+    let mut files: Vec<String> = vec![];
+    let mut symbol: Option<String> = None;
+    let mut strict = false;
+    let mut json = false;
+    let mut dump_reverse = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--root" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("rfs-dev test-scope: --root requires a directory argument");
+                    return 2;
+                }
+                i += 2; // skip the value
+            }
+            "--base" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("rfs-dev test-scope: --base requires a ref argument");
+                    return 2;
+                }
+                if base.is_some() || symbol.is_some() || !files.is_empty() {
+                    eprintln!("rfs-dev test-scope: --base conflicts with another seed mode (--files/--symbol)");
+                    return 2;
+                }
+                base = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--files" => {
+                if symbol.is_some() || base.is_some() {
+                    eprintln!("rfs-dev test-scope: --files conflicts with another seed mode (--base/--symbol)");
+                    return 2;
+                }
+                let mut j = i + 1;
+                while j < rest.len() && !rest[j].starts_with("--") {
+                    files.push(rest[j].clone());
+                    j += 1;
+                }
+                if files.is_empty() {
+                    eprintln!("rfs-dev test-scope: --files requires at least one file argument");
+                    return 2;
+                }
+                i = j;
+            }
+            "--symbol" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("rfs-dev test-scope: --symbol requires an identifier argument");
+                    return 2;
+                }
+                if base.is_some() || !files.is_empty() {
+                    eprintln!("rfs-dev test-scope: --symbol conflicts with another seed mode (--base/--files)");
+                    return 2;
+                }
+                symbol = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--dump-reverse" => {
+                dump_reverse = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("rfs-dev test-scope: unknown flag `{other}`");
+                return 2;
+            }
+            _ => {
+                eprintln!(
+                    "rfs-dev test-scope: unexpected positional argument `{}`",
+                    rest[i]
+                );
+                return 2;
+            }
+        }
+    }
+    let root = match resolve_root(rest) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rfs-dev test-scope: {e}");
+            return 1;
+        }
+    };
+    // No explicit seed mode -> run() defaults to --base HEAD.
+    match rfs_dev::test_scope::run(
+        &root,
+        base.as_deref(),
+        &files,
+        symbol.as_deref(),
+        strict,
+        json,
+        dump_reverse,
+    ) {
+        Ok(text) => {
+            print!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("rfs-dev test-scope: {e}");
             1
         }
     }

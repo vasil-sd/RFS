@@ -1,0 +1,7 @@
+# Fixture data file - a non-.rs path that test-scope must pass through as a
+# data-file entry (selecting nothing in task 1; data rules land in task 2).
+module fixture {
+  initial S0;
+  event Tick;
+  transition S0 on Tick { next S0; }
+}

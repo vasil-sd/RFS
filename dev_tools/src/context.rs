@@ -99,26 +99,38 @@ pub fn parse_inventory_doc(content: &str, doc: &str) -> Vec<Row> {
         let raw_header = header.to_string();
         let raw_sep = lines[i + 1].to_string();
         i += 2;
-        while i < lines.len() && lines[i].starts_with('|') {
-            let cells = split_row(lines[i]);
-            if cells.len() == 6 && !cells[0].is_empty() {
-                rows.push(Row {
-                    doc: doc.to_string(),
-                    table: table.to_string(),
-                    identifier: cells[0].clone(),
-                    depends: cells[1]
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                    cells,
-                    raw_header: raw_header.clone(),
-                    raw_sep: raw_sep.clone(),
-                    raw_row: lines[i].to_string(),
-                });
+        // Rows run until a NON-EMPTY non-pipe line (a heading or prose). A
+        // blank line inside the table does NOT end it - the same tolerant rule
+        // as inventory.rs's audit parser, so a stray blank line can never
+        // silently truncate the inventory (observed 2026-12-14: TEST_STRUCTURE.md
+        // carried one at old line 780, hiding ~600 rows from this parser).
+        while i < lines.len() {
+            let ln = lines[i];
+            if ln.starts_with('|') {
+                let cells = split_row(ln);
+                if cells.len() == 6 && !cells[0].is_empty() {
+                    rows.push(Row {
+                        doc: doc.to_string(),
+                        table: table.to_string(),
+                        identifier: cells[0].clone(),
+                        depends: cells[1]
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        cells,
+                        raw_header: raw_header.clone(),
+                        raw_sep: raw_sep.clone(),
+                        raw_row: ln.to_string(),
+                    });
+                }
+                i += 1;
+            } else if ln.trim().is_empty() {
+                i += 1;
+            } else {
+                break;
             }
-            i += 1;
         }
     }
     rows
@@ -527,6 +539,18 @@ mod tests {
         assert_eq!(rows[2].identifier, "src/a.rs::T");
         // the Components table row must NOT be parsed
         assert!(!rows.iter().any(|r| r.identifier == "comp"));
+    }
+
+    #[test]
+    fn a_blank_line_inside_a_table_does_not_truncate_it() {
+        // Regression pin (2026-12-14): TEST_STRUCTURE.md carried a stray blank
+        // line mid-table that silently hid every row after it from this parser
+        // while the audit parser (inventory.rs) kept seeing them. Blank lines
+        // are skipped; only a non-empty non-pipe line ends the table.
+        let content = "## All functions\n\n| Function | Depends | Component | Functionality | Short description | Documented in |\n|---|---|---|---|---|---|\n| src/a.rs::one |  | c | f | d1 |  |\n\n| src/a.rs::two | src/a.rs::one | c | f | d2 |  |\n\n## All types\n";
+        let rows = parse_inventory_doc(content, "docs/llm/SRC_STRUCTURE.md");
+        assert_eq!(rows.len(), 2, "the blank line must not end the table");
+        assert_eq!(rows[1].identifier, "src/a.rs::two");
     }
 
     #[test]

@@ -131,6 +131,23 @@ the reconciliation summary to `--out` (required); read-only over the input.
 output is `<kind>_categories.tsv` in the current directory, `--out` overrides it.
 Neither takes `--root`.
 
+### `test-scope`
+```
+usage: rfs-dev test-scope [--base REF] [--files F ...] [--symbol FILE.rs::name]
+                            [--strict] [--json] [--dump-reverse] [--root DIR]
+```
+The minimal related test set for a change (Phase 19 task 1): reverse Depends
+closure over both structure inventories -> runnable tests -> cargo commands.
+Exactly one seed mode: `--base REF` (default HEAD - git diff, syn item
+extraction with hunk intersection), `--files F ...` (explicit list, whole-file
+seeds for `.rs`, data-file passthrough otherwise), or `--symbol FILE.rs::name`
+(one inventory row). Prints a rationale table (changed item -> reached roots ->
+test count) and the grouped run commands; a change reaching a pipeline root
+(`parse_source`, `validate_ir`, IR wire format) prints the GLOBAL CHANGE verdict
+instead of a list. `--json` emits the machine-readable form; `--dump-reverse`
+prints the full sources->tests edge list (the reverse index); `--strict` is
+accepted as a no-op until task 2's bridges land. Read-only.
+
 ## The six tools - when to use each
 
 ### 1. `doc-section` - read a doc section by heading (replaces grep+sed range reads)

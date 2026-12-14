@@ -128,3 +128,52 @@ and the string-masked grep audit (the Phase 10/11 close-out method: extract
 every fn/type identifier from the source with strings masked, diff against the
 inventory rows per file) is the check: zero per-file diffs, or the commit is
 not done.
+
+The same discipline extends to the TEST dimension: a commit that changes a src
+symbol's observable behavior is expected to touch at least one test in its
+`test-scope` scope OR record why not in the TASKS.md entry. `rfs-dev test-scope
+--check` prints the warning list when neither happened ("these suites cover your
+change but were neither updated nor run"), and its output IS the run list. This
+is enforced by review convention + the warning - NOT a hard gate (hard gates on
+"tests must change" produce ritual test edits). Section 5's title is thereby true
+in full: docs<->source AND tests<->source correspondence, both living-document
+rules.
+
+## 6. Testing scopes and verification
+
+Different testing scopes exist; a change owes exactly one, DETERMINED by the tool
+- not chosen by the session:
+
+- **T0** - build / fmt / clippy / lib tests. Owed by EVERY change.
+- **T1** - T0 + the `rfs-dev test-scope` selection for the diff. The default for
+  small changes.
+- **T2** - the full root + workspace test matrix.
+- **T3** - T2 + smt + generated-code + fuzz smoke.
+
+That one-line-per-tier summary is all this section carries; the full tier table
+with the required-tier rules lives in `BUILD.md` section 5.
+
+**The scope is determined, not chosen.** Before verifying any change, run
+`rfs-dev test-scope` on the diff. Its rationale table names every selected suite
+and the changed items that reach it (`<item> -> no root -> N test(s)`); a change
+reaching a pipeline root prints `GLOBAL CHANGE - full matrix required (reached
+pipeline roots: ...)` and that verdict overrides all scoping.
+
+**The full matrix (T2/T3) is mandatory ONLY in these four closed cases:** the
+tool printed the global-change verdict; a bridge table (`dev_tools/data/*.tsv`)
+or a data rule changed; at phase close-out (section 3 step r's exit-criteria
+check, made explicit here); or on the scheduled full run (the convention
+`BUILD.md` installs - independent of any change, catching environment
+regressions scoped runs cannot see). A session asking "do I owe the full matrix?"
+gets a yes/no from this list, not a judgment call; a new case is a plan
+correction that amends the list, never an ad-hoc escalation.
+
+**The tier is a floor.** Scoping never replaces T3 for a codegen / MC / SMT /
+generated-output change - the bridges force the higher tier explicitly - and a
+session may always run MORE than owed, never less.
+
+**All details live in `dev_tools/SKILL.md`**, not here: the tier decision
+procedure and worked examples ("Test execution - when and what to run") and the
+refactoring sync checkpoints ("Deep refactoring - per-operation data sync").
+PROTOCOL.md states the obligation and points at the skill; it carries no
+algorithm prose.

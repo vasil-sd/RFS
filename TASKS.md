@@ -3567,3 +3567,17 @@ PHASE 8 IS NOW COMPLETE.
 - `dev_tools/SKILL.md`: test-scope reference gains the three verb usage lines + a description paragraph.
 - Verification: `cargo test -p rfs-dev` **165 pass / 0 fail** (82 lib + 5 main + 4/8/6/10/13/5/5/27 integration); `cargo clippy -p rfs-dev --all-targets` **0 warnings**; `cargo fmt -p rfs-dev --check` clean; `rfs-dev inventory audit` **EXACT** (SRC 1175 fns / 228 types, TEST 1317 fns / 35 types); `cargo build --workspace` OK. Real-tree: `--debt` shows all 8 backend files at 158-167 reachable tests (no broken bridges), 20 non-backend files as honest debt; `--check`/`--verify-edges` run end-to-end and exit 0.
 - Findings: (1) RUSTC_WRAPPER breaks CARGO_BIN_EXE_rfs-dev for rfs-dev integration tests (pre-existing - reproduced on the pristine tree); ran them with /dev/null healed + wrapper unset. (2) No inventory rows owed - dev_tools/ is outside the audit's walked regions (src/crates/tests/fuzz), so the "add inventory rows" step is a no-op and the audit stays EXACT. Status: docs/roadmap/phase_19/tasks/PHASE_19_TASK_3_STATUS.md.
+
+## 2026-12-14 15:08 — Phase 19 task 4: PROTOCOL.md testing-scope section 6 + section-5 src<->test extension
+
+### Interpretation & plan
+
+- Requested: execute Phase 19 task 4 - give PROTOCOL.md an explicit testing-scope rule (section 6) and extend section 5 with the src<->test same-commit correspondence. Docs-only; PROTOCOL.md states the RULE, SKILL.md (tasks 5-6) carries the ALGORITHM.
+- Plan per `docs/roadmap/phase_19/tasks/PHASE_19_TASK_4.md`: (1) run every command the text will cite and record its exact output shape; (2) write section 6 (tiers named, scope determined by test-scope, four closed full-matrix cases, SKILL.md pointer, floor rule); (3) extend section 5; (4) verify with docs_md_test + sync-check.
+
+### Report
+
+- `docs/roadmap/PROTOCOL.md`: new section 6 "Testing scopes and verification" (38 lines, appended after section 5 - no renumbering). Names T0-T3 one line each + pointer to BUILD.md section 5; states the scope is DETERMINED by `rfs-dev test-scope` (citing the verified rationale-table shape `<item> -> no root -> N test(s)` and the GLOBAL CHANGE verdict); the four closed full-matrix-mandatory cases (global verdict / bridge-table-or-data-rule change / phase close-out / scheduled full run); the tier-is-a-floor rule; and the pointer to `dev_tools/SKILL.md` naming the exact section titles tasks 5-6 will use. Section 5 gains the src<->test paragraph: a behavior-changing commit touches an in-scope test OR records why not; `test-scope --check` is the warning-not-hard-gate whose output IS the run list.
+- Action 4.1 verification (all cited commands run against the implemented tool): clean-tree `--base HEAD` -> empty scope; real change -> rationale table; `--symbol src/lang/parser.rs::parse_source` -> GLOBAL CHANGE verdict; `--check --files src/codegen/ident.rs` (no inline tests) -> WARNING block naming each suite + reaching items; `--debt` -> "debt: 83 src file(s), 20 with zero reachable tests". No cited-but-absent flag found, so no plan correction to tasks 1-3 was needed.
+- Verification: `cargo test --test docs_md_test` **5 pass / 0 fail** (all_repo_docs_pass_quality_checks + mermaid/link checks over the edited file); `rfs-dev sync-check` **exit 0** (no fragment created/orphaned). Section is 38 lines - within the small-file rule, no algorithm prose.
+- Status: docs/roadmap/phase_19/tasks/PHASE_19_TASK_4_STATUS.md.

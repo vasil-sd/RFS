@@ -349,9 +349,193 @@ diff; costs are warm-cache sums of the selected suites' measured times):
 
 **Cross-references:** PROTOCOL.md section 6 (the rule this implements), BUILD.md
 section 5 (the tier table with required-tier rules - task 7), the "Deep
-refactoring - per-operation data sync" section (task 6 - checkpoints invoke
+refactoring - per-operation data sync" section below (task 6 - checkpoints invoke
 `test-scope --check`), and `TEST_EFFECTIVENESS_RESEARCH.md` section 1 (the source
 of the measured suite times).
+
+## Deep refactoring - per-operation data sync
+
+> The refactoring-mode sibling of the "Test execution" section above: that one is
+> the daily verification protocol, this one is the checkpoint discipline for
+> multi-operation refactors (rename / move / split / delete). Both invoke
+> `test-scope --check`. Activation preamble: the block at the top of this file.
+
+**The Phase 11 precedent (why this exists).** Phase 11 executed 43 source-file
+renames/moves + import-site rewrites + the docs<->source re-sync (1,794 stale
+references) - the scale at which ad-hoc incremental sync becomes unmanageable and
+an end-of-refactor mega-sync becomes unverifiable. Its byte-identity preservation
+(535 main + 1,683 generated tests unchanged on the final tree) was heroic; this
+discipline exists to make that outcome routine rather than heroic.
+
+**The three strategies compared.** Keeping the data dimensions (inventories,
+docs<->source pointers, tests<->sources scopes) in sync during a refactor has
+three possible shapes:
+
+1. *Ad-hoc incremental sync* - fix references piecemeal as edits happen, no fixed
+   checkpoint. Error-prone: a rename half-done leaves doc pointers, inventory
+   rows, and test scopes all stale at once; nothing is verifiable until the whole
+   refactor is finished, by which time the error space is huge.
+2. *One giant end-of-refactor sync* - plow through every operation, then reconcile
+   everything at the end. The reconciliation is too big to verify: a single missed
+   edge among hundreds of changed references is invisible, and the final audit
+   failure gives no clue WHICH operation introduced it.
+3. *Per-operation comprehensive sync (this section)* - each atomic operation is
+   followed by ONE full multi-dimensional checkpoint; the operation + its clean
+   sync are committed together. Slower (every operation pays the sync cost), but
+   each checkpoint is small enough to verify completely, an error is attributed to
+   the exact operation that introduced it, and no staleness ever carries forward
+   into the next operation's context.
+
+**The four dimensions - every checkpoint runs all four** ("comprehensive" means
+none is skipped):
+
+1. *Inventories* - `rfs-dev inventory add/update/remove` for every identifier the
+   operation created/renamed/deleted (the identifier column is immutable - a
+   rename is remove+add), plus `update` on the test rows whose Depends edge moved.
+   Then `rfs-dev inventory audit`. Clean = `EXACT: ... zero per-file diffs`,
+   exit 0.
+2. *Docs<->source pointers* - `rfs-dev sync-check` lists every stale/missing/
+   orphan `//! Docs:` pointer and doc reference (file + span, exactly). Fix the
+   listed references with the fixer that covers their shape (each sequence below
+   says which), then `sync-check` again. Clean = no output, exit 0.
+3. *Tests<->sources scope* - `git add -A` FIRST (untracked new files are invisible
+   to the diff-based check - a freshly created file gets no edge verification
+   until staged), then `rfs-dev test-scope --check`: warns if the operation's test
+   scope was neither updated nor run, and auto-runs `--verify-edges` on every
+   touched row (a rename that missed a call site surfaces here as a missing/stale
+   edge). For behavior-preserving refactors the expectation is "scope covered" -
+   a WARNING here means an edge was dropped and the refactor is NOT
+   behavior-preserving. Clean = quiet, or its warning explicitly accepted and
+   recorded.
+4. *The build floor (T0)* - `cargo build && cargo fmt --check && cargo clippy
+   --all-targets && cargo test --lib`. The tree must compile and the lib tests
+   must pass for any sync output to mean anything, so the sequences run it LAST as
+   the final gate before commit: a failure there voids the checkpoint (fix, then
+   re-run the failed dimension). `clippy --all-targets` compiles the test targets,
+   so a half-done move - a call site still naming the old module - fails HERE as
+   E0433. Item removals can also leave blank-line residue that `fmt --check`
+   catches: run `cargo fmt` before the checkpoint.
+
+**The checkpoint-done rule (binding).** A checkpoint is DONE only when ALL FOUR
+dimensions are clean: T0 green, audit EXACT, sync-check empty, test-scope
+--check quiet (or its warning explicitly accepted and recorded). If any dimension
+reports problems, fix them BEFORE the next operation - never carry staleness
+forward. The operation + its clean checkpoint are ONE commit (PROTOCOL.md section
+5's same-commit rule at refactoring granularity; message per FORMATTING.md
+section 7).
+
+**RENAME** (`rfs-dev edit-rename old new`) - verified sequence:
+
+```sh
+rfs-dev edit-rename beta_fn beta_two --dry-run      # review the plan first
+rfs-dev edit-rename beta_fn beta_two                # declaration + every reference site (incl. tests)
+rfs-dev inventory remove --doc SRC --kind fn --id src/beta.rs::beta_fn
+rfs-dev inventory add --doc SRC --kind fn --id src/beta.rs::beta_two \
+    --component Beta --functionality b --description 'returns two' --documented dev:beta-overview
+rfs-dev inventory update --doc TEST --kind fn --id tests/t_test.rs::t_beta --set depends=src/beta.rs::beta_two
+rfs-dev sync-check                                  # lists the stale doc refs (file + span, exactly)
+# rewrite each listed ref BY HAND in docs/dev/ + docs/llm/ - sync-fix --map is PATH-ONLY:
+# a `path::old=path::new` map matches nothing ("no stale references match the given mappings")
+rfs-dev sync-check                                  # clean (exit 0, no output) or the checkpoint fails
+git add -A
+rfs-dev test-scope --check                          # expect "scope covered" + verify-edges clean
+rfs-dev inventory audit                             # EXACT or the checkpoint fails
+cargo build && cargo fmt --check && cargo clippy --all-targets && cargo test --lib   # T0
+git commit -am "rename beta_fn -> beta_two + checkpoint sync (all four dimensions clean)"
+```
+
+**MOVE** (`rfs-dev edit-move from to`) - verified sequence:
+
+```sh
+rfs-dev edit-move src/beta.rs src/two.rs --dry-run
+rfs-dev edit-move src/beta.rs src/two.rs           # moves the file, rewrites the mod declaration + use-tree imports
+# inline fully-qualified call sites (walkfix::beta::x()) are NOT rewritten - T0's clippy
+# --all-targets names every survivor as E0433; rewrite them by hand now
+sed -i 's/walkfix::beta::/walkfix::two::/' tests/t_test.rs
+sed -i 's|^src/beta\.rs$|src/two.rs|' tests/dev_docs_manifest.txt    # the manifest is tool-less
+rfs-dev inventory remove --doc SRC --kind fn --id src/beta.rs::beta_two
+rfs-dev inventory remove --doc SRC --kind fn --id src/beta.rs::gamma_fn
+rfs-dev inventory add --doc SRC --kind fn --id src/two.rs::beta_two \
+    --component Beta --functionality b --description 'returns two' --documented dev:beta-overview
+rfs-dev inventory add --doc SRC --kind fn --id src/two.rs::gamma_fn \
+    --component Beta --functionality g --description 'returns three' --documented dev:beta-overview
+rfs-dev inventory update --doc TEST --kind fn --id tests/t_test.rs::t_beta --set depends=src/two.rs::beta_two
+rfs-dev inventory update --doc TEST --kind fn --id tests/t_test.rs::t_gamma --set depends=src/two.rs::gamma_fn
+rfs-dev sync-check                                  # lists the stale path refs
+rfs-dev sync-fix --map 'src/beta.rs=src/two.rs' --dry-run
+rfs-dev sync-fix --map 'src/beta.rs=src/two.rs'     # rewrites every stale ref, ::item suffixes preserved
+# KNOWN ARTIFACT (correction 6a): rewritten spans end double-backticked (`x``) - check the
+# plan's lines and repair the doubled closing backtick by hand; a blanket sed breaks code fences
+rfs-dev sync-check                                  # clean or the checkpoint fails
+git add -A
+rfs-dev test-scope --check                          # covered + verify-edges on every touched file incl. the new one
+rfs-dev inventory audit
+cargo build && cargo fmt --check && cargo clippy --all-targets && cargo test --lib   # T0
+git commit -am "move src/beta.rs -> src/two.rs + checkpoint sync (all four dimensions clean)"
+```
+
+**SPLIT** (create new file(s), move items out) - verified sequence:
+
+```sh
+# create the new file BY HAND (brand-new files are design work - the No-tool rule),
+# with its own //! Docs: line + fragments; add the mod declaration + manifest line
+cat > src/three.rs <<'EOF'
+//! Docs: dev:three-overview, llm:three
+pub fn gamma_fn() -> i32 {
+    3
+}
+EOF
+printf 'pub mod three;\n' >> src/lib.rs
+printf 'src/three.rs\n' >> tests/dev_docs_manifest.txt
+# (create docs/dev/three.md + docs/llm/three.md with the anchors, as for any new fragment)
+: > /tmp/empty_item.rs
+rfs-dev edit-replace-item src/two.rs gamma_fn --new-from /tmp/empty_item.rs --dry-run
+rfs-dev edit-replace-item src/two.rs gamma_fn --new-from /tmp/empty_item.rs   # empty --new-from = item removal
+sed -i 's/walkfix::two::gamma_fn/walkfix::three::gamma_fn/' tests/t_test.rs   # the moved item's call sites
+rfs-dev inventory add --doc SRC --kind fn --id src/three.rs::gamma_fn \
+    --component Beta --functionality g --description 'returns three' --documented dev:three-overview
+rfs-dev inventory remove --doc SRC --kind fn --id src/two.rs::gamma_fn
+rfs-dev inventory update --doc TEST --kind fn --id tests/t_test.rs::t_gamma --set depends=src/three.rs::gamma_fn
+# the old file's fragment CONTENT may need dividing too (beta.md's gamma sentence -> three.md)
+# - a normal doc edit inside the operation; sync-check verifies it
+rfs-dev sync-check                                  # clean or fix the listed refs by hand
+git add -A
+rfs-dev test-scope --check                          # covered + verify-edges incl. the new file
+rfs-dev inventory audit
+cargo fmt                                           # item removal can leave a blank line - T0's fmt --check catches it
+cargo build && cargo fmt --check && cargo clippy --all-targets && cargo test --lib   # T0
+git commit -am "split gamma_fn out to src/three.rs + checkpoint sync (all four dimensions clean)"
+```
+
+**DELETE** (remove a file or item) - verified sequence:
+
+```sh
+git rm src/three.rs
+sed -i '/pub mod three;/d' src/lib.rs
+rfs-dev inventory remove --doc SRC --kind fn --id src/three.rs::gamma_fn
+rfs-dev sync-check                                  # dangling doc pointers die here: stale refs + orphan fragments + manifest entry
+# delete the listed fragment files, the manifest line, and any ref naming the vanished file - by hand
+rm docs/dev/three.md docs/llm/three.md
+sed -i '/^src\/three\.rs$/d' tests/dev_docs_manifest.txt
+rfs-dev sync-check                                  # clean or the checkpoint fails
+git add -A
+rfs-dev test-scope --check                          # WARNING expected: the untouched test file still holds the orphaned test
+# the warning forces the deliberate decision: delete the orphaned test (its only dependency
+# vanished) or re-point it - record the decision in the commit message (FORMATTING.md section 7)
+# <delete tests/t_test.rs::t_gamma by hand>
+rfs-dev inventory remove --doc TEST --kind fn --id tests/t_test.rs::t_gamma
+git add -A
+rfs-dev test-scope --check                          # now "scope covered"
+rfs-dev inventory audit
+cargo fmt && cargo build && cargo fmt --check && cargo clippy --all-targets && cargo test --lib   # T0
+git commit -am "delete src/three.rs (gamma_fn) + checkpoint sync; orphaned test t_gamma deleted with its row (decision recorded)"
+```
+
+**Cross-references:** the "Test execution" section above (the daily protocol whose
+`--check` step the checkpoints reuse), PROTOCOL.md sections 4-5 (impact
+calculation + the same-commit correspondence rule this discipline operationalizes
+at refactoring granularity), and entry 3 of "The seven tools" (the `edit-*`
+commands the sequences start from - plan-first, `--dry-run` first).
 
 ## No tool - use the normal mechanism instead
 

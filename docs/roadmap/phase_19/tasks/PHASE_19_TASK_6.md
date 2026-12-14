@@ -57,25 +57,46 @@ context is still fresh. This is user note 2b.
      compiling tree makes every other check meaningless).
 - **The per-operation command sequences (write these verbatim, copy-paste
   executable, with the activation preamble noted once at the section top).**
-  - *RENAME* (`rfs-dev edit-rename old new`): run the edit -> `inventory
-    update/remove+add` for the renamed rows (identifier column is immutable - a
-    rename is remove+add per the inventory tool's contract) -> `sync-check` +
-    `sync-fix --map old=new` -> `test-scope --check` -> `inventory audit` -> T0.
-  - *MOVE* (`rfs-dev edit-move from to`): run the edit (it rewrites every import
-    site) -> `inventory remove` the old-file rows + `add` the new-file rows (same
-    identifiers' file part changes) -> `sync-check` + `sync-fix --map from=to`
+  - *RENAME* (`rfs-dev edit-rename old new`) - VERIFIED form (action 6.1):
+    run the edit (declaration + every reference site, incl. tests) -> `inventory
+    remove`+`add` for the renamed rows (identifier column is immutable - a rename
+    is remove+add per the inventory tool's contract) + `update` the test rows'
+    Depends edges -> `sync-check` (lists the stale doc refs, file + span exactly)
+    -> rewrite each listed ref BY HAND in docs/dev/ + docs/llm/ (sync-fix --map
+    is PATH-ONLY - a `path::old=path::new` map matches nothing: "no stale
+    references match the given mappings") -> `sync-check` clean -> `git add -A`
     -> `test-scope --check` -> `inventory audit` -> T0.
-  - *SPLIT* (create new file(s), move items out): create the file(s) ->
-    `edit-replace-item` / manual item moves per the edit tools -> `inventory
-    add` every moved item under its new id + `remove` from the old file ->
-    `sync-check`/`sync-fix` (the old file's `//! Docs:` line may need its fragment
-    list split too) -> `test-scope --check` -> `inventory audit` -> T0.
-  - *DELETE* (remove a file or item): `inventory remove` every vanished item ->
-    `sync-check`/`sync-fix` (dangling doc pointers die here - a doc still
-    referencing the deleted item is listed and fixed) -> `test-scope --check`
-    (orphaned tests surface here - a test whose only dependency was the deleted
-    item now selects nothing and must be deleted or re-pointed deliberately) ->
-    `inventory audit` -> T0.
+  - *MOVE* (`rfs-dev edit-move from to`) - VERIFIED form (action 6.1): run the
+    edit (it rewrites the module declaration + use-tree import sites ONLY) ->
+    rewrite inline fully-qualified call sites BY HAND (T0's `clippy
+    --all-targets` names every survivor as E0433 - real RFS tests use both
+    import styles) + swap the manifest line (the manifest is tool-less) ->
+    `inventory remove` the old-file rows + `add` the new-file rows (same
+    identifiers' file part changes) + `update` the test edges -> `sync-check` +
+    `sync-fix --map from=to` (rewrites every stale path ref, `::item` suffixes
+    preserved; KNOWN ARTIFACT - correction 6a: rewritten spans end double-
+    backticked, check the plan's lines and repair) -> `sync-check` clean ->
+    `git add -A` -> `test-scope --check` -> `inventory audit` -> T0.
+  - *SPLIT* (create new file(s), move items out) - VERIFIED form (action 6.1):
+    create the file(s) BY HAND (each with its own `//! Docs:` line + fragments;
+    brand-new files are design work per the No-tool rule) + mod declaration +
+    manifest line -> `edit-replace-item` with an EMPTY --new-from = item removal
+    / manual item moves -> rewrite the moved items' call sites by hand ->
+    `inventory add` every moved item under its new id + `remove` from the old
+    file + `update` the test edges -> `sync-check` (the old file's fragment
+    CONTENT may need dividing too - a normal doc edit) -> `git add -A` ->
+    `test-scope --check` -> `inventory audit` -> `cargo fmt` (removals can leave
+    blank-line residue that `fmt --check` catches) + T0.
+  - *DELETE* (remove a file or item) - VERIFIED form (action 6.1): `git rm` the
+    file + drop its mod declaration -> `inventory remove` every vanished item ->
+    `sync-check` (dangling doc pointers die here: stale refs + orphan fragments
+    + the manifest entry are listed; the deletions are manual - sync-fix has no
+    mapping target for a vanished path) -> `sync-check` clean -> `git add -A` ->
+    `test-scope --check` (WARNING expected BEFORE the test decision: the
+    untouched test file still holds the orphaned test - the warning forces the
+    deliberate delete/re-point, recorded in the commit message per FORMATTING.md
+    section 7) -> re-run `--check` after the decision ("scope covered") ->
+    `inventory audit` -> `cargo fmt` + T0.
 - **The checkpoint-done rule (state it as the section's binding sentence).** A
   checkpoint is DONE only when ALL FOUR dimensions are clean: audit EXACT, sync-
   check empty, test-scope --check quiet (or its warning explicitly accepted and
@@ -211,6 +232,8 @@ refactoring"` resolves the section by title.
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| 6.1 (change) | the four per-operation sequences above are the VERIFIED form from action 6.1's walkthrough - they add `git add -A` before every `test-scope --check` (untracked new files are invisible to the diff-based check), MOVE's manual inline-path rewrite + manifest swap (edit-move covers declarations + use-trees only), RENAME's manual doc rewrite (sync-fix --map is path-only), and `cargo fmt` before T0 after item removals (fmt residue). See PHASE_19_PLAN.md correction 6.1. |
+| 6a (new) | sync-fix defect found by the walkthrough: the replacement pattern omits the closing backtick, so every rewritten span ends double-backticked; sync-check and the committed sync test are blind to it, and on multi-reference lines subsequent refs fall out of code-span status and go invisible to sync-check. Fix task filed as PHASE_19_TASK_6A.md. See PHASE_19_PLAN.md correction 6a. |
 
 ## Other information
 

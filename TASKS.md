@@ -3581,3 +3581,18 @@ PHASE 8 IS NOW COMPLETE.
 - Action 4.1 verification (all cited commands run against the implemented tool): clean-tree `--base HEAD` -> empty scope; real change -> rationale table; `--symbol src/lang/parser.rs::parse_source` -> GLOBAL CHANGE verdict; `--check --files src/codegen/ident.rs` (no inline tests) -> WARNING block naming each suite + reaching items; `--debt` -> "debt: 83 src file(s), 20 with zero reachable tests". No cited-but-absent flag found, so no plan correction to tasks 1-3 was needed.
 - Verification: `cargo test --test docs_md_test` **5 pass / 0 fail** (all_repo_docs_pass_quality_checks + mermaid/link checks over the edited file); `rfs-dev sync-check` **exit 0** (no fragment created/orphaned). Section is 38 lines - within the small-file rule, no algorithm prose.
 - Status: docs/roadmap/phase_19/tasks/PHASE_19_TASK_4_STATUS.md.
+
+## 2026-12-14 18:30 - Phase 19 task 5: SKILL.md tiered test-execution algorithm + seven-tools rename
+
+### Interpretation & plan
+
+- Requested: execute Phase 19 task 5 - write the detailed test-execution algorithm into dev_tools/SKILL.md (the "details" PROTOCOL.md section 6 points to): the full-matrix-only-when-really-needed thesis, the six-step decision procedure, the tier floor, the scheduled-run convention, and five worked examples on MEASURED numbers; plus rename "The six tools" -> "The seven tools" and add narrative entry 7 for test-scope.
+- Plan: (1) action 5.1 - re-run test-scope on each worked-example diff shape and record the ACTUAL verdict + command list (the tree grew since the research record, so projected numbers would mis-teach); (2) write the new top-level section between the seven-tools section and "No tool"; (3) rename six->seven + entry 7; (4) verify docs_md_test green + doc-section resolves the section by title + entry-point self-test.
+
+### Report
+
+- dev_tools/SKILL.md: new section "Test execution - when and what to run (the tiered protocol)" (thesis with the five owed-by cases, six-step procedure, tier floor, scheduled run via scripts/full_matrix.sh [task 7], five worked examples); "The six tools" -> "The seven tools"; narrative entry 7 for test-scope added.
+- Action 5.1 re-verified all five command lists against the implemented tool: doc-only (docs/user/LANGUAGE.md) -> dev_docs_test + docs_md_test; example spec (01_trivial_two_state.rfs) -> 7 corpus suites + filtered generated-code (_01_trivial_two_state); mermaid plugin -> exactly 9 tests / 3 suites; leaf validator check (contradictory_equalities) -> 19 tests / 2 suites, NO SMT; backend c/fsm.rs -> 161 tests / 22 suites incl. ref_mc_smt + smt_bounded.
+- Finding: the research record's validator example was STALE - it claimed "NO SMT" at 181/12 (file level), but the current file-level scope is 327/25 and DOES reach the SMT suites (smt-bounded validates). Cited the verified LEAF-check numbers (19/2, no SMT) and stated honestly that broader validator symbols reach SMT - no projected number papered over. Backend example updated 160/21 -> 161/22 (tree grew by one).
+- Verification: cargo test --test docs_md_test 5/0 OK; rfs-dev doc-section dev_tools/SKILL.md "Test execution - when and what to run (the tiered protocol)" exit 0 (resolves by title); entry-point self-test passed (every step references only START.md + roadmap set + SKILL.md knowledge). Costs stated as warm-cache sums (relative, not absolute) per the research record.
+- Status: docs/roadmap/phase_19/tasks/PHASE_19_TASK_5_STATUS.md.

@@ -193,7 +193,7 @@ walkers by sync tests inside `cargo test -p rfs-dev` (T0) - drift in either
 direction fails the universal tier, so extend a table in the same commit as
 the registry change it mirrors. Read-only.
 
-## The six tools - when to use each
+## The seven tools - when to use each
 
 ### 1. `doc-section` - read a doc section by heading (replaces grep+sed range reads)
 
@@ -271,6 +271,87 @@ byte-identical to it:
 rfs-dev calls extract commands.md --out /tmp/calls.jsonl
 rfs-dev calls classify /tmp/calls.jsonl --kind terminal
 ```
+
+### 7. `test-scope` - the minimal related test set for a change (the tiered protocol's engine)
+
+Run it BEFORE verifying any change: it computes the reverse-Depends closure of
+the diff and prints exactly which suites to run and why. It is also the gate at
+every refactoring checkpoint (the "Deep refactoring" section's `--check` step)
+and answers the standing "what tests my file?" question via `--debt`. The full
+when/what decision procedure - tiers, the full-matrix-only-when-really-needed
+rule, worked examples on measured numbers - is the "Test execution" section below.
+
+## Test execution - when and what to run (the tiered protocol)
+
+> The detail that PROTOCOL.md section 6 ("Testing scopes and verification")
+> points to. Costs below are WARM-CACHE wall times on this machine - read them as
+> relative, not absolute; a cold tree adds compilation on top of every one.
+
+**The full matrix is owed ONLY when really needed.** A change owes the full
+matrix (T2/T3) in exactly five cases: a GLOBAL CHANGE verdict from `test-scope`;
+a bridge table (`dev_tools/data/*.tsv`) or data-rule change (T2); a codegen / MC /
+SMT / generated-output change (T3 floor); phase close-out (T3); or the scheduled
+full run (T3). Every other change owes T0 + its scoped T1 selection - nothing more.
+
+**The decision procedure, in order:**
+
+1. **Run T0 always**: `cargo build && cargo fmt --check && cargo clippy
+   --all-targets && cargo test --lib` (~1-2 min warm). No change is verified
+   without it - the universal floor.
+2. **Run `rfs-dev test-scope` on the diff** (default `--base HEAD`). Read its
+   verdict FIRST: if it printed `GLOBAL CHANGE - full matrix required (reached
+   pipeline roots: ...)`, stop reasoning and run the full matrix (T2 or T3 per
+   step 5's class rule).
+3. **Otherwise run EXACTLY the emitted scoped commands** (T1) - never more, never
+   less, unless the user directs otherwise. The rationale table names every
+   selected suite and the changed item that reached it; if a suite looks wrong the
+   table shows why - trim or widen only with that evidence, and record the
+   deviation in the TASKS.md entry.
+4. **Run `rfs-dev test-scope --check`**: if it warns ("these suites cover your
+   change but were neither updated nor run"), either run the warned suites or
+   record the reason in the TASKS.md entry - the warning is the record-keeping
+   trigger, not a blocker.
+5. **Apply the tier FLOOR by change class** (scoping never goes below this):
+   codegen / MC / SMT / generated-output changes owe T3 (the bridges force it - a
+   backend-file scope includes the parity/MC/smt suites); a bridge-table or
+   data-rule change owes T2; phase close-out owes T3 regardless of scope;
+   everything else owes T1. A session may always run MORE than owed, never less.
+6. **The scheduled full run**: independent of any change, the full matrix (T3 via
+   `scripts/full_matrix.sh`, task 7) runs at phase close-outs and on a manual
+   schedule - it catches environment regressions scoped runs cannot see (the
+   recurring mmdc/puppeteer cache loss is the standing example: scoped runs never
+   execute the real-tool suites, so only the scheduled full run sees that failure).
+
+**Worked examples** (command lists verified against `test-scope` on the matching
+diff; costs are warm-cache sums of the selected suites' measured times):
+
+- **Doc-only change** (`docs/user/LANGUAGE.md`): scope = `dev_docs_test` +
+  `docs_md_test` (~3 min, vs ~2 h for the full matrix). A `DESIGN.md` edit adds
+  `info_format_test`'s grammar-parity walk.
+- **One valid example spec** (`examples/valid/01_trivial_two_state.rfs`): the
+  seven corpus-walking suites (`example_corpus`, `info_format`,
+  `diagram_render_parity`, `backend_parity`, `prod_parity`, `benchmark_mc`,
+  `liveness_mc`) + `cargo test-generated-code` filtered to that spec's module
+  (`_01_trivial_two_state`) + its `example_projects` leg if it has one (~5-8 min).
+- **A diagram plugin fix** (`src/cli/commands/diagram/mermaid.rs`): exactly 9
+  tests - `diagram_render_parity_test` (6) + `info_format_test` (1) +
+  `utils_test` (2) - ~10 s of test time.
+- **A validator check tweak** (`src/lang/validator.rs::contradictory_equalities`,
+  a leaf check): 19 tests / 2 suites - `cargo test --lib` (6) + `utils_test` (13),
+  NO SMT, NO example_projects - ~20 s. Broader validator symbols (and the whole
+  file) DO reach the SMT suites, because smt-bounded mode validates - the scope
+  tracks which symbol you touch, and the rationale table shows it.
+- **A backend FSM lowering change** (`src/codegen/backends/c/fsm.rs`): 161 tests /
+  22 suites including `backend_parity_test`, `ref_mc_smt_test`,
+  `smt_bounded_test` + filtered example legs + generated-code - ~15-20 min, still
+  large, correctly so; the rationale table shows why each suite is in. This is a
+  T3-floor change.
+
+**Cross-references:** PROTOCOL.md section 6 (the rule this implements), BUILD.md
+section 5 (the tier table with required-tier rules - task 7), the "Deep
+refactoring - per-operation data sync" section (task 6 - checkpoints invoke
+`test-scope --check`), and `TEST_EFFECTIVENESS_RESEARCH.md` section 1 (the source
+of the measured suite times).
 
 ## No tool - use the normal mechanism instead
 

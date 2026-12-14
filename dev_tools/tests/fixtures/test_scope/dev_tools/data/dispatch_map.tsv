@@ -1,0 +1,13 @@
+# Fixture dispatch map (test-scope integration suite): mirrors the real
+# dev_tools/data/dispatch_map.tsv schema against the fixture's fake
+# registries. The dispatch-map sync test walks these fake statics and diffs
+# them against this table in both directions.
+src/cli/commands/diagram/mod.rs::run_cli	src/cli/commands/diagram/fakefmt.rs
+src/cli/commands/diagram/mod.rs::run_cli	src/cli/commands/diagram/mod.rs
+src/cli/commands/fakecmd.rs::run_cli	src/cli/commands/fakecmd.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/fake/fsm.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/fake/mod.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/fake/fsm.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/fake/mod.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/fake/fsm.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/fake/mod.rs

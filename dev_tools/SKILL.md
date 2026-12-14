@@ -135,18 +135,63 @@ Neither takes `--root`.
 ```
 usage: rfs-dev test-scope [--base REF] [--files F ...] [--symbol FILE.rs::name]
                             [--strict] [--json] [--dump-reverse] [--root DIR]
+       rfs-dev test-scope --check [--base REF|--files F...|--symbol ID] [--strict] [--json]
+       rfs-dev test-scope --debt [--json] [--root DIR]
+       rfs-dev test-scope --verify-edges [--base REF|--files F...|--symbol ID] [--root DIR]
 ```
-The minimal related test set for a change (Phase 19 task 1): reverse Depends
-closure over both structure inventories -> runnable tests -> cargo commands.
+The minimal related test set for a change (Phase 19 tasks 1-2): reverse Depends
+closure over both structure inventories -> runnable tests -> cargo commands,
+AUGMENTED by the two bridge tables under `dev_tools/data/` (the conservative
+default - an unbridged scope is never silent, the `bridges:` line reports what
+was applied):
+- `dispatch_map.tsv` - virtual edges across registry/trait dispatch boundaries
+  the static call graph cannot see (codegen backend registry, CLI subcommand
+dispatch, diagram plugin registry): "root depends on every symbol of these
+files", so a change inside a backend file selects every test that reaches it
+through the registry.
+- `data_rules.tsv` - pattern -> suite mappings for the corpus-driven walkers
+  (suites that walk DATA files, not code): changed `examples/valid/*.rfs`
+  select the corpus suites + `cargo test-generated-code` (the rationale line
+  names the spec's generated-code module filter); `crates/examples/<proj>/**`
+emits the per-leg cargo name filter; `training/**`, `docs/**/*.md`,
+  `examples/invalid/*.rfs`, `DESIGN.md` likewise.
 Exactly one seed mode: `--base REF` (default HEAD - git diff, syn item
 extraction with hunk intersection), `--files F ...` (explicit list, whole-file
-seeds for `.rs`, data-file passthrough otherwise), or `--symbol FILE.rs::name`
-(one inventory row). Prints a rationale table (changed item -> reached roots ->
-test count) and the grouped run commands; a change reaching a pipeline root
-(`parse_source`, `validate_ir`, IR wire format) prints the GLOBAL CHANGE verdict
-instead of a list. `--json` emits the machine-readable form; `--dump-reverse`
-prints the full sources->tests edge list (the reverse index); `--strict` is
-accepted as a no-op until task 2's bridges land. Read-only.
+seeds for `.rs`, data-rule post-selection otherwise), or `--symbol
+FILE.rs::name` (one inventory row). Prints a rationale table (changed item ->
+reached roots -> test count; data files -> the rules that fired) and the
+grouped run commands; a change reaching a pipeline root (`parse_source`,
+IR wire format) prints the GLOBAL CHANGE verdict instead of a list. `--strict`
+selects the PURE inventory edges only (both bridges skipped) and warns on
+stderr that dispatch boundaries are unbridged - use it to see what the static
+graph alone would have selected. `--json` emits the machine-readable form;
+`--dump-reverse` prints the full reverse edge list (inventory + virtual
+edges).
+The three sync-discipline verbs (Phase 19 task 3) - exactly one output mode per
+invocation (scope / `--dump-reverse` / `--check` / `--debt` / `--verify-edges`):
+- `--check` - the src<->test change GATE. Computes the bridged scope; if it is
+  non-empty and NO in-scope test file was touched by the change, prints a WARNING
+  naming every affected suite and the items/data that reach it ("these suites
+  cover your change but were neither updated nor run - record the decision in the
+  TASKS.md entry"). A touched in-scope test file prints the covered line; an empty
+  scope over changed data files warns about a missing data rule. Exit 0 ALWAYS
+  (warning, never failure - a hard gate would produce ritual test edits). It also
+  runs `--verify-edges` automatically on the changed `.rs` files.
+- `--debt` - per-src-file coverage report on the BRIDGED graph: for every file in
+  SRC_STRUCTURE.md, the count of runnable tests in its reverse closure. Zero
+  coverage under a backend path is tagged "possible broken bridge - check
+  dispatch_map.tsv" (the report doubles as the bridge-completeness audit). Takes
+  no seed mode; `--json` for the machine-readable form.
+- `--verify-edges` - the edge-CORRECTNESS cross-check (complements the inventory
+  audit's row-COMPLETENESS check): syn-extracts each changed file's referenced
+  names (calls, type refs, macro-arg idents; bare primitive types and single
+  lowercase letters filtered as local noise) and diffs against the inventory
+  Depends column - MISSING EDGE (called, not in Depends), STALE EDGE (in Depends,
+  never called), AMBIGUOUS (resolves to multiple rows - informational only).
+Both tables are machine-checked against the live registries and corpus
+walkers by sync tests inside `cargo test -p rfs-dev` (T0) - drift in either
+direction fails the universal tier, so extend a table in the same commit as
+the registry change it mirrors. Read-only.
 
 ## The six tools - when to use each
 

@@ -14,3 +14,4 @@ seed the root -> GLOBAL verdict.
 | tests/t_test.rs::t_two | src/b.rs::beta | Test | t2 | runnable test reaching B directly |  |
 | src/a.rs::tests::inline_t | src/a.rs::alpha | Test | ti | inline test-module fn (runnable via ::tests::) |  |
 | tests/t_test.rs::t_three | src/lang/parser.rs::parse_source | Test | t3 | depends on the pipeline root - proves the verdict wins over a non-empty selection |  |
+| tests/t_test.rs::t_bridge | src/codegen/mod.rs::CodegenCommandKind::run | Test | tb | selected ONLY through the dispatch-map virtual edge (emit_fake_fsm -> run) - the fixture's bridge functional test |  |

@@ -1,0 +1,4 @@
+# Missing-bridge fixture dispatch map: bridges ONLY the fake backend. The ghost
+# backend is registered in ALL_BACKENDS and on disk but has NO row here - the
+# deliberate gap --debt must tag as a possible broken bridge.
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/fake/fsm.rs

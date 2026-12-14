@@ -1,0 +1,52 @@
+# dispatch_map.tsv - the dispatch bridge (Phase 19 task 2).
+#
+# One row per (root, file) pair: the registry ROOT depends on EVERY inventory
+# symbol of FILE - a virtual edge the static call graph cannot see (registry /
+# trait / function-pointer dispatch). Columns: root<TAB>file. Rows strictly
+# sorted; `#` comments and blank lines skipped. Machine-checked against the
+# real registries by the dispatch-map sync test (cargo test -p rfs-dev):
+#   - codegen rows  <- the ALL_BACKENDS static in src/codegen/mod.rs + every
+#                      .rs file under src/codegen/backends/<module>/
+#   - CLI rows      <- the ALL_COMMANDS static in src/cli/commands/mod.rs
+#                      (each command module's run_cli -> its own file)
+#   - diagram rows  <- the ALL_DIAGRAMS static in src/cli/commands/diagram/
+#                      mod.rs (the diagram command fn -> every plugin file;
+#                      `table` and `md` share tables.rs, so 5 formats = 4 files)
+# A missing or stale row fails T0 - extend the table in the same commit as
+# the registry change.
+src/cli/commands/codegen.rs::run_cli	src/cli/commands/codegen.rs
+src/cli/commands/diagram/mod.rs::run_cli	src/cli/commands/diagram/dot.rs
+src/cli/commands/diagram/mod.rs::run_cli	src/cli/commands/diagram/mermaid.rs
+src/cli/commands/diagram/mod.rs::run_cli	src/cli/commands/diagram/mod.rs
+src/cli/commands/diagram/mod.rs::run_cli	src/cli/commands/diagram/plantuml.rs
+src/cli/commands/diagram/mod.rs::run_cli	src/cli/commands/diagram/tables.rs
+src/cli/commands/gen_spec.rs::run_cli	src/cli/commands/gen_spec.rs
+src/cli/commands/info.rs::run_cli	src/cli/commands/info.rs
+src/cli/commands/mc_ref.rs::run_cli	src/cli/commands/mc_ref.rs
+src/cli/commands/parse.rs::run_cli	src/cli/commands/parse.rs
+src/cli/commands/test.rs::run_cli	src/cli/commands/test.rs
+src/cli/commands/validate.rs::run_cli	src/cli/commands/validate.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/c/fsm.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/c/mc.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/c/mod.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/c/test.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/rust/fsm.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/rust/mc.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/rust/mod.rs
+src/codegen/mod.rs::CodegenCommandKind::run	src/codegen/backends/rust/test.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/c/fsm.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/c/mc.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/c/mod.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/c/test.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/rust/fsm.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/rust/mc.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/rust/mod.rs
+src/codegen/mod.rs::CodegenCommandKind::run_module	src/codegen/backends/rust/test.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/c/fsm.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/c/mc.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/c/mod.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/c/test.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/rust/fsm.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/rust/mc.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/rust/mod.rs
+src/codegen/mod.rs::get_backend	src/codegen/backends/rust/test.rs

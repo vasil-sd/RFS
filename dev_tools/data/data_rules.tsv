@@ -1,0 +1,33 @@
+# data_rules.tsv - the data rules (Phase 19 task 2).
+#
+# Static file-pattern -> suite mappings for the corpus-driven walkers: suites
+# that walk DATA files, not code (no inventory edge can connect them). Columns:
+# pattern<TAB>suite_or_filter. A pattern may appear in several rows (several
+# suites). Pattern syntax: `*` globs within one path segment, `**` matches zero
+# or more whole segments, `<name>` captures one segment (substituted into the
+# value). Value forms: a bare suite name -> `cargo test --test <suite>`;
+# `suite:<filter>` -> cargo's test name filter (the per-leg selection - no
+# test-code change is ever needed); a literal `cargo ...` command passes
+# through. Rows strictly sorted; `#` comments and blank lines skipped.
+#
+# Machine-checked by the data-rules sync test (cargo test -p rfs-dev): every
+# suite named must exist as tests/<suite>.rs, and every corpus walker's
+# directory constant (the hard-coded examples/valid, crates/examples,
+# training, docs paths in the walking suites' source) must be covered by at
+# least one rule. Drift fails T0.
+DESIGN.md	info_format_test
+crates/examples/<proj>/**	example_projects_test:<proj>
+docs/**/*.md	dev_docs_test
+docs/**/*.md	docs_md_test
+examples/invalid/*.rfs	example_corpus_test
+examples/invalid/*.rfs	utils_test
+examples/valid/*.rfs	backend_parity_test
+examples/valid/*.rfs	benchmark_mc_test
+examples/valid/*.rfs	cargo test-generated-code
+examples/valid/*.rfs	diagram_render_parity_test
+examples/valid/*.rfs	example_corpus_test
+examples/valid/*.rfs	info_format_test
+examples/valid/*.rfs	liveness_mc_test
+examples/valid/*.rfs	prod_parity_test
+training/**	cargo test-generated-code
+training/**	cargo test-training

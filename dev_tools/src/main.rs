@@ -51,6 +51,7 @@ usage: rfs-dev <subcommand> [args] [--root DIR]
   calls extract <commands.md> --out F   port of extract_calls.py: one JSON row per call + reconciliation summary
   calls classify <calls.jsonl> --kind K [--out F]   port of classify_calls.py: one TSV per call kind
   test-scope [--base REF|--files F...|--symbol ID]   the minimal related test set for a change (reverse Depends closure -> cargo commands)
+       ... --check | --debt | --verify-edges   the sync-discipline verbs (change gate / coverage debt / edge cross-check)
 
 common flags:
   --root DIR    repo root; default walks up from the cwd to tests/dev_docs_manifest.txt
@@ -178,6 +179,9 @@ directory; --out overrides it. Read-only over the inventory."#
         "test-scope" => {
             r#"usage: rfs-dev test-scope [--base REF] [--files F ...] [--symbol FILE.rs::name]
                             [--strict] [--json] [--dump-reverse] [--root DIR]
+       rfs-dev test-scope --check [--base REF|--files F...|--symbol ID] [--strict] [--json]
+       rfs-dev test-scope --debt [--json] [--root DIR]
+       rfs-dev test-scope --verify-edges [--base REF|--files F...|--symbol ID] [--root DIR]
 
 The minimal related test set for a change: the REVERSE closure over the
 structure inventories' Depends columns (everything that transitively depends on
@@ -186,10 +190,27 @@ with an explainable rationale table. Exactly one seed mode: --base REF (default
 HEAD - git diff), --files F ... (explicit file list, no git), or --symbol
 FILE.rs::name (one inventory row). A change reaching a pipeline root (parser
 entry, validator entry, IR wire format) prints GLOBAL CHANGE - full matrix
-required instead of a suite list. --strict is accepted (no-op until the bridge
-tables land); --json emits the machine-readable scope document; --dump-reverse
-prints the full reverse edge index and selects nothing. Read-only. Exit 0
-success / 1 operational failure / 2 usage error."#
+required instead of a suite list. The bridges are the conservative default:
+the dispatch map (dev_tools/data/dispatch_map.tsv) adds virtual edges across
+registry/trait dispatch boundaries, and the data rules
+(dev_tools/data/data_rules.tsv) select the corpus-walking suites for changed
+data files; --strict selects the pure inventory edges only (unbridged) and
+warns. --json emits the machine-readable scope document; --dump-reverse prints
+the full reverse edge index (inventory + virtual edges) and selects nothing.
+
+The three sync-discipline verbs (task 3): --check is the src<->test change
+gate - it computes the bridged scope and, if non-empty with no in-scope test
+file touched by the change, prints a WARNING naming every affected suite and
+the items/data that reach it (exit 0 always - warning, never failure); a
+touched in-scope test file prints the covered line; an empty scope over changed
+data files warns about a missing data rule. It also runs --verify-edges
+automatically on the changed .rs files. --debt reports, for every src file, the
+count of runnable tests in its bridged reverse closure; zero coverage under a
+backend path is tagged as a possible broken bridge (the report doubles as the
+bridge-completeness audit). --verify-edges cross-checks each changed file's
+syn-extracted call set against the inventory Depends column, reporting MISSING
+EDGE / STALE EDGE / AMBIGUOUS per row. Read-only. Exit 0 success / 1 operational
+failure / 2 usage error."#
         }
         _ => return None,
     })
@@ -949,6 +970,9 @@ fn run_test_scope(rest: &[String]) -> i32 {
     let mut strict = false;
     let mut json = false;
     let mut dump_reverse = false;
+    let mut check = false;
+    let mut debt = false;
+    let mut verify_edges = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -1011,6 +1035,18 @@ fn run_test_scope(rest: &[String]) -> i32 {
                 dump_reverse = true;
                 i += 1;
             }
+            "--check" => {
+                check = true;
+                i += 1;
+            }
+            "--debt" => {
+                debt = true;
+                i += 1;
+            }
+            "--verify-edges" => {
+                verify_edges = true;
+                i += 1;
+            }
             other if other.starts_with("--") => {
                 eprintln!("rfs-dev test-scope: unknown flag `{other}`");
                 return 2;
@@ -1031,17 +1067,48 @@ fn run_test_scope(rest: &[String]) -> i32 {
             return 1;
         }
     };
-    // No explicit seed mode -> run() defaults to --base HEAD.
-    match rfs_dev::test_scope::run(
-        &root,
-        base.as_deref(),
-        &files,
-        symbol.as_deref(),
-        strict,
-        json,
-        dump_reverse,
-    ) {
-        Ok(text) => {
+    // Exactly one output mode: scope (default), --dump-reverse, --check,
+    // --debt, or --verify-edges. Combining two is a usage error.
+    let modes = [dump_reverse, check, debt, verify_edges];
+    if modes.iter().filter(|m| **m).count() > 1 {
+        eprintln!("rfs-dev test-scope: --dump-reverse/--check/--debt/--verify-edges are mutually exclusive");
+        return 2;
+    }
+    // --debt reports over every src file - it takes no seed mode.
+    if debt && (base.is_some() || !files.is_empty() || symbol.is_some()) {
+        eprintln!("rfs-dev test-scope: --debt takes no seed mode (--base/--files/--symbol)");
+        return 2;
+    }
+    let result = if debt {
+        rfs_dev::test_scope::run_debt(&root, json)
+    } else if check {
+        rfs_dev::test_scope::run_check(
+            &root,
+            base.as_deref(),
+            &files,
+            symbol.as_deref(),
+            strict,
+            json,
+        )
+    } else if verify_edges {
+        rfs_dev::test_scope::run_verify(&root, base.as_deref(), &files, symbol.as_deref())
+    } else {
+        // No explicit output mode -> the plain scope (run() defaults to --base HEAD).
+        rfs_dev::test_scope::run(
+            &root,
+            base.as_deref(),
+            &files,
+            symbol.as_deref(),
+            strict,
+            json,
+            dump_reverse,
+        )
+    };
+    match result {
+        Ok((text, warnings)) => {
+            for w in &warnings {
+                eprintln!("rfs-dev test-scope: {w}");
+            }
             print!("{text}");
             0
         }

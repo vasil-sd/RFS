@@ -1,0 +1,5 @@
+# Fixture data rules (test-scope integration suite): one rule covering the
+# fixture's only corpus directory (examples/valid) with the fixture's only
+# test binary (t_test). The data-rules sync test checks that t_test exists as
+# tests/t_test.rs and that the examples/valid walker constant is covered.
+examples/valid/*.rfs	t_test

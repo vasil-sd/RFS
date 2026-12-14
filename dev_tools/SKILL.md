@@ -464,8 +464,6 @@ rfs-dev inventory update --doc TEST --kind fn --id tests/t_test.rs::t_gamma --se
 rfs-dev sync-check                                  # lists the stale path refs
 rfs-dev sync-fix --map 'src/beta.rs=src/two.rs' --dry-run
 rfs-dev sync-fix --map 'src/beta.rs=src/two.rs'     # rewrites every stale ref, ::item suffixes preserved
-# KNOWN ARTIFACT (correction 6a): rewritten spans end double-backticked (`x``) - check the
-# plan's lines and repair the doubled closing backtick by hand; a blanket sed breaks code fences
 rfs-dev sync-check                                  # clean or the checkpoint fails
 git add -A
 rfs-dev test-scope --check                          # covered + verify-edges on every touched file incl. the new one

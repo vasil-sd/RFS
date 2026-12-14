@@ -118,10 +118,54 @@ fn sync_fix_with_mapping_rewrites_the_reference_and_the_tree_becomes_clean() {
         doc.contains("`src/newmod.rs::run`"),
         "reference not rewritten:\n{doc}"
     );
+    // BOTH references on the line were rewritten as code spans (the second one
+    // is the blindness case - a corrupted first rewrite would leave it plain text):
+    assert!(
+        doc.contains("`src/newmod.rs::other`"),
+        "second reference on the line not rewritten:\n{doc}"
+    );
+    // no doubled-backtick corruption (the task-6a defect signature - the old
+    // pattern left every rewritten span as `x``):
+    assert!(
+        !doc.contains("``"),
+        "doubled backticks in rewritten doc:\n{doc}"
+    );
     assert!(!doc.contains("oldmod"), "stale path still present:\n{doc}");
     // and a follow-up sync-check on the fixed copy is clean:
     let (code2, out2) = run_sync(&["sync-check", "--root", root.to_str().unwrap()]);
     assert_eq!(code2, 0, "stdout was: {out2}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_fix_blindness_second_reference_still_visible_to_check() {
+    // The task-6a blindness case: after a rewrite, the SECOND reference on the
+    // line must still be a code span that sync-check can flag when it goes
+    // stale. With the old opening-backtick-only pattern the corrupted first
+    // rewrite re-paired the second ref's delimiters into plain text and
+    // sync-check went silent on it.
+    let root = copy_fixture_to_temp("moved", "blindness");
+    let (code, out) = run_sync(&[
+        "sync-fix",
+        "--root",
+        root.to_str().unwrap(),
+        "--map",
+        "src/oldmod.rs=src/newmod.rs",
+    ]);
+    assert_eq!(code, 0, "stdout was: {out}");
+    // Now make the second reference stale: drop `other` from the target file.
+    let src = root.join("src/newmod.rs");
+    let text = std::fs::read_to_string(&src).unwrap();
+    std::fs::write(&src, text.replace("pub fn other() {}", "")).unwrap();
+    let (code2, out2) = run_sync(&["sync-check", "--root", root.to_str().unwrap()]);
+    assert_eq!(
+        code2, 1,
+        "stale second ref must be flagged; stdout was: {out2}"
+    );
+    assert!(
+        out2.contains("item `other` is not declared in src/newmod.rs"),
+        "second reference on the line went invisible to sync-check:\n{out2}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

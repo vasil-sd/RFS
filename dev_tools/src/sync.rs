@@ -523,7 +523,11 @@ pub fn fix(root: &Path, maps: &[(String, String)], dry_run: bool) -> (Vec<String
                             None => format!("`{new}`"),
                         };
                         plan.push(format!("{rel}: `{span}` -> {rewritten}"));
-                        new_content = new_content.replace(&format!("`{span}"), &rewritten);
+                        // Search the FULLY backticked span so the replace swaps both
+                        // delimiters - searching only the opening backtick leaves the
+                        // original closing one behind (double-backtick corruption that
+                        // also blinds sync-check to later refs on the same line).
+                        new_content = new_content.replace(&format!("`{span}`"), &rewritten);
                     }
                 }
             }

@@ -17,6 +17,8 @@
 # least one rule. Drift fails T0.
 DESIGN.md	info_format_test
 crates/examples/<proj>/**	example_projects_test:<proj>
+crates/examples/async_handler/**	cargo test -p async_handler
+crates/examples/sync_handler/**	cargo test -p sync_handler
 docs/**/*.md	dev_docs_test
 docs/**/*.md	docs_md_test
 examples/invalid/*.rfs	example_corpus_test

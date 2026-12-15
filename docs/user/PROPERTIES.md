@@ -1346,7 +1346,9 @@ counterexample trace:
 (The trace's `step k` produces sample t(k+1): trigger step 1 is the Evt at
 trace step 0; violation step 3 is the Evt at trace step 2 - the window's last
 position. The five-surface parity of this exact pin, including the FAIL twin's
-pinned label, is `task8d_trigger_pass` / `task8d_trigger_fail_stale_counter` in
+pinned label, is `task8d_trigger_pass_bounded` (in-tier SMT + monitor parity) /
+`task8d_trigger_pass_full` (the T3-only pass-complete exact-ref leg,
+RFS_RUN_FULL_SMT=1) / `task8d_trigger_fail_stale_counter` in
 `tests/ref_mc_smt_test.rs`.)
 
 ## 12. Pattern language reference: bindings, constraints, wildcards

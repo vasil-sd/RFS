@@ -1362,12 +1362,13 @@ has its own inventory: `SRC_STRUCTURE.md`.
 | tests/ref_mc_smt_test.rs::task8d_trigger_at_0_well_defined |  |  |  | five-surface pin: trigger-at-0 well-defined (==7 PASS / ==8 FAIL twins) |  |
 | tests/ref_mc_smt_test.rs::task8d_trigger_fail_stale_counter |  |  |  | five-surface pin: stale-counter defect FAILs with the pinned label |  |
 | tests/ref_mc_smt_test.rs::task8d_trigger_free_generation_has_no_trig_fields |  |  |  | provider-gating proof: a trigger-free spec's generated monitor carries NO trig fields |  |
-| tests/ref_mc_smt_test.rs::task8d_trigger_pass |  |  |  | five-surface pin: trigger-correlation PASS - full pass-complete bit<8> exact-ref leg with the 8D.8 guards |  |
 | tests/ref_mc_smt_test.rs::task8d_trigger_prev_oneshot_skipped |  |  |  | five-surface pin: one-shot BE with a trigger_prev body is vacuously satisfied (skipped) |  |
 | tests/ref_mc_smt_test.rs::task8d_trigger_prev_vacuous_at_0 |  |  |  | five-surface pin: instance triggered at sample 0 with a trigger_prev body is vacuously satisfied |  |
 | tests/ref_mc_smt_test.rs::testmon_binary |  |  |  | generate + compile BOTH backends' exact test-monitor binaries for an inline spec (per-process cache) |  |
 | tests/ref_mc_smt_test.rs::testmon_coverage_line |  |  |  | extract the random-trace coverage line from a test-monitor run |  |
 | tests/ref_mc_smt_test.rs::testmon_parity |  |  |  | backend-parity assertion over generated test-monitor runs (outcomes + coverage line) |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_pass_bounded | tests/ref_mc_smt_test.rs::parity_task1a, tests/ref_mc_smt_test.rs::testmon_parity |  |  | in-tier twin of task8d_trigger_pass_full: bounded SMT surfaces + generated exact test-monitor parity for the trigger-correlation PASS spec (the ~990 s exact-ref pass-complete leg is T3-only - see _full) |  |
+| tests/ref_mc_smt_test.rs::task8d_trigger_pass_full | tests/ref_mc_smt_test.rs::exact_ref_guarded, tests/ref_mc_smt_test.rs::assert_pass_complete_capped, tests/ref_mc_smt_test.rs::parity_task1a, tests/ref_mc_smt_test.rs::testmon_parity |  |  | five-surface pin: trigger-correlation PASS - full pass-complete bit<8> exact-ref leg with the 8D.8 guards, env-gated on RFS_RUN_FULL_SMT=1 (T3 / close-out / scheduled run); skips with a note in lower tiers |  |
 | tests/smt_bounded_test.rs::smt_bounded_task8d_trigger_generated_backends |  |  |  | both generated SMT backends compile gcc -Wall clean on a trigger spec and agree byte-for-byte; PROP_HAS_TRIGGER_PREV template table present in both |  |
 | tests/value_at_prev_test.rs::assumption_with_prev_prunes_successors |  |  |  | a prev-bearing assumption prunes the violating successor (unified sample-0 check) |  |
 | tests/value_at_prev_test.rs::bit_counter_advances_by_one_passes |  |  |  | a bit counter advances by exactly one from its pre-step value (PASS) |  |

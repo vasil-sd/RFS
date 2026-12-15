@@ -59,6 +59,9 @@ run_suite "T2 workspace"       cargo test --workspace
 # --- T3 additions: smt - the dual-workspace run bar, z3 env per TOOLCHAIN.md 5.2
 export PATH="/workspace/host/z3/bin:$PATH"
 export Z3_LIBRARY_PATH_OVERRIDE=/workspace/host/z3/bin
+# Phase 19 task 9: un-gate ref_mc_smt_test::task8d_trigger_pass_full (the ~990 s
+# pass-complete soundness leg - it skips with a note in every lower tier).
+export RFS_RUN_FULL_SMT=1
 run_suite "T3 smt (root)"      cargo test --features smt
 run_suite "T3 smt (workspace)" cargo test --workspace --features smt
 

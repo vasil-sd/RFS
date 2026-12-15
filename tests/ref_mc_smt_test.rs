@@ -1655,7 +1655,7 @@ module smt_trig_persist_fail {
 "#;
 
 #[test]
-fn task8d_trigger_pass() {
+fn task8d_trigger_pass_full() {
     // The trigger-time correlation holds at every bound. FULL class (an
     // always-implication with a BE consequent) - checked via --full-properties
     // on all three SMT surfaces, so the pass is genuine, not an omission.
@@ -1670,8 +1670,35 @@ fn task8d_trigger_pass() {
     // measurement: hard cap 1M states (~7.6x), soft cap 500k (~3.8x), wall-clock
     // 2000s (~2x the measured run, well under the pre-fix OOM) - a re-introduced
     // over-encoding fails on one of them in minutes, not after an hour.
+    // Phase 19 task 9: this is a SOUNDNESS proof (the trigger-snapshot encoding
+    // does not inflate the state space), not a regression test - it runs only at
+    // T3 / phase close-out / the scheduled full run, where RFS_RUN_FULL_SMT=1 is
+    // set (scripts/full_matrix.sh exports it). Unset -> skip with this note
+    // (skip-never-fail, the availability-gated pattern); the bounded twin
+    // task8d_trigger_pass_bounded keeps in-tier coverage of the same spec.
+    if std::env::var("RFS_RUN_FULL_SMT").ok().as_deref() != Some("1") {
+        eprintln!("note: RFS_RUN_FULL_SMT unset - task8d_trigger_pass_full skipped (the ~990 s pass-complete soundness leg runs at T3 / close-out / the scheduled full run, where scripts/full_matrix.sh sets RFS_RUN_FULL_SMT=1)");
+        return;
+    }
     let out = exact_ref_guarded(SMT_TRIG_PASS_SRC, 1_000_000, 2000);
     assert_pass_complete_capped(&out, 500_000, "trig_pass");
+    parity_task1a(SMT_TRIG_PASS_SRC, "trig_pass", true, |_| 0);
+    testmon_parity(SMT_TRIG_PASS_SRC, "trig_pass");
+}
+
+#[test]
+fn task8d_trigger_pass_bounded() {
+    // Phase 19 task 9: the in-tier twin of task8d_trigger_pass_full. The
+    // bounded SMT surfaces (all three engines at bounds [1,3,5] via
+    // --full-properties) + the generated exact test monitors (both backends)
+    // keep in-tier coverage of the trigger-snapshot encoding on this spec.
+    // The exact-ref pass-complete leg is NOT duplicated here: the measured
+    // post-fix graph is 131073 states, which closes under ANY sub-500k cap -
+    // so a capped exact-ref run explores the whole graph regardless of the cap
+    // (measured 2026-12-15: 200k soft cap -> pass-complete in 942 s, not
+    // seconds). Exploration cost scales with state count, not with the cap;
+    // the soundness proof therefore lives solely in task8d_trigger_pass_full
+    // (T3 / close-out / scheduled run, RFS_RUN_FULL_SMT=1).
     parity_task1a(SMT_TRIG_PASS_SRC, "trig_pass", true, |_| 0);
     testmon_parity(SMT_TRIG_PASS_SRC, "trig_pass");
 }

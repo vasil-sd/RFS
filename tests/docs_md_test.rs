@@ -152,7 +152,29 @@ fn check_markdown(content: &str, base_dir: &Path) -> Vec<String> {
 /// Collect every `.md` file in the repo. Skips `target/`, `__pycache__/`
 /// and all hidden directories (`.git/`, `.ref_docs/` - external reference
 /// material whose links are site-relative, not repo-relative).
+///
+/// Phase 19 task 9: `RFS_DOCS_MD_ONLY=<path>` restricts the walk to a single
+/// file (repo-relative or absolute) - a doc change at T1 parses only what
+/// changed instead of the whole repo (~2m41s warm). The full-tree parse stays
+/// at T2/T3 and on the scheduled run. Link resolution is unaffected:
+/// check_link tests target EXISTENCE, and unfiltered targets exist on disk
+/// even when not parsed.
 fn collect_docs(root: &Path) -> Vec<PathBuf> {
+    if let Some(only) = std::env::var("RFS_DOCS_MD_ONLY")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        let p = if Path::new(&only).is_absolute() {
+            PathBuf::from(&only)
+        } else {
+            root.join(&only)
+        };
+        assert!(
+            p.is_file() && p.extension().is_some_and(|e| e == "md"),
+            "RFS_DOCS_MD_ONLY={only} is not an existing .md file"
+        );
+        return vec![p];
+    }
     let mut out = vec![];
     fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -181,13 +203,22 @@ fn all_repo_docs_pass_quality_checks() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let docs = collect_docs(&root);
 
+    // Phase 19 task 9: under an active RFS_DOCS_MD_ONLY filter a one-file
+    // selection is valid - both vacuity guards below stay for the unfiltered
+    // walk only.
+    let filtered = std::env::var("RFS_DOCS_MD_ONLY")
+        .ok()
+        .is_some_and(|v| !v.is_empty());
+
     // Sanity: the walk must have found the core doc set (a silent empty walk
     // would make this test pass vacuously).
-    assert!(
-        docs.len() >= 10,
-        "expected at least 10 .md files, found {}",
-        docs.len()
-    );
+    if !filtered {
+        assert!(
+            docs.len() >= 10,
+            "expected at least 10 .md files, found {}",
+            docs.len()
+        );
+    }
     let rel: Vec<String> = docs
         .iter()
         .map(|p| {
@@ -197,17 +228,19 @@ fn all_repo_docs_pass_quality_checks() {
                 .into_owned()
         })
         .collect();
-    for required in [
-        "START.md",
-        "BUILD.md",
-        "TOOLCHAIN.md",
-        "docs/roadmap/INTRO.md",
-    ] {
-        assert!(
-            rel.iter().any(|r| r == required),
-            "required doc missing from the walk: {required} (found {} files)",
-            rel.len()
-        );
+    if !filtered {
+        for required in [
+            "START.md",
+            "BUILD.md",
+            "TOOLCHAIN.md",
+            "docs/roadmap/INTRO.md",
+        ] {
+            assert!(
+                rel.iter().any(|r| r == required),
+                "required doc missing from the walk: {required} (found {} files)",
+                rel.len()
+            );
+        }
     }
 
     let mut failures = vec![];

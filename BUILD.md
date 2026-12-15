@@ -106,6 +106,9 @@ run with `--assumes none`), in-process parse/codegen timing (informational), and
 JSON report (`target/mc_benchmarks.json`, development artifact; wall-clock/timings/
 RSS informational - section 7).
 
+Verification tiers - what a change owes: section 5 (T0 always + `rfs-dev test-scope`
+selection; full matrix only per its mandatory cases).
+
 ## 4. Common commands (cargo aliases in `.cargo/config.toml`)
 
 | Task | Command |
@@ -167,51 +170,78 @@ grep/sed for those operations.
 
 ## 5. Verification checklist after changes
 
-After any non-trivial change, run at minimum (the RUSTC_WRAPPER export is task 3K's
-durable defense against the sandbox's mid-run /dev/null re-corruption - keep it on every
-run, especially long ones; see TOOLCHAIN.md section 4):
+The checklist is tiered (Phase 19 task 7): a change owes exactly one tier, DETERMINED
+by the tool and the change class - not chosen by the session (PROTOCOL.md section 6
+states the rule; this table is what a session consults). The RUSTC_WRAPPER export is
+task 3K's durable defense against the sandbox's mid-run /dev/null re-corruption - keep
+it on every run, especially long ones; see TOOLCHAIN.md section 4:
 
 ```sh
 export RUSTC_WRAPPER=/workspace/host/RFS/scripts/rustc-wrap.sh
-cargo build && cargo test && cargo clippy --all-targets && cargo fmt --check
+cargo build && cargo fmt --check && cargo clippy --all-targets && cargo test --lib   # T0
 ```
 
-Additional checks depending on what changed:
+| Tier | Contents | Required by |
+|---|---|---|
+| **T0** | `cargo build && cargo fmt --check && cargo clippy --all-targets && cargo test --lib` (~1-2 min warm) | EVERY change - the universal floor. Replaces the old "run at minimum" line: the full `cargo test` moves to T2, which is the whole point of tiering |
+| **T1** | T0 + the `rfs-dev test-scope` selection: run the tool on the diff, run EXACTLY its emitted commands. The rationale table names every selected suite and the changed item that reached it - record it in the TASKS.md entry (which suites ran, which were skipped and why) | any src/ or data-file change - the default for small changes. A GLOBAL CHANGE verdict from test-scope escalates per the floor rule below |
+| **T2** | full root `cargo test` (section 3: 754) + `cargo test --workspace` (section 3: 906) | a GLOBAL CHANGE verdict from test-scope; any change to a bridge table (`dev_tools/data/*.tsv`) or a data rule; phase close-out |
+| **T3** | T2 + `cargo test --features smt` (root + workspace - the dual-workspace run bar inherited from Phase 18, z3 env per TOOLCHAIN.md section 5.2) + `cargo test-generated-code` (section 3: 1825) + the bounded toolchain-fuzz smoke (section 6) | codegen / MC / SMT / generated-output changes; phase close-out; the scheduled full run |
 
-- Touched parser/validator/examples -> `cargo test --test example_corpus_test`.
-- Touched codegen or backends -> `cargo test-generated-code` (regenerate the aggregate
-  crate first if you changed generation output).
-- Touched training sets -> `cargo extract-training-snippets && cargo build-training && cargo test-training`.
-- Touched language syntax -> also update `DESIGN.md`/`KB.md` and add valid+invalid examples first.
-- Touched SMT mode / the feature-gated z3 dependency -> rebuild with the SMT feature
-  and the z3 env vars from `TOOLCHAIN.md` section 5.2; spot-compile generated C SMT
-  output per section 5.3.
-- Touched `rfs-adapters` or the example crates -> `cargo test -p rfs-adapters --all-features`
-  + `cargo run -p sync_handler && cargo run -p async_handler` (both must exit 0;
-  they need the toolchain built first - `cargo build` - or `RFS_BIN`).
-- Touched the fuzz pipelines (`rfs test --suite fuzz`) -> `cargo test --test frontend_test e2e_fuzz`
-  (real-tool runs are availability-gated: clang for C, cargo-fuzz + a nightly
-  toolchain for Rust - install per `TOOLCHAIN.md` section 7).
+**The floor rule:** the tier is a floor, not a target - scoping never replaces T3 for
+a codegen/MC/SMT/generated-output change (the bridges force it explicitly); a session
+may always run MORE than owed, never less.
+
+**Change-class obligations no tier replaces** (preserved from the pre-tiering checklist
+- neither scope-selectable nor floors):
+
+- Touched training sets -> regenerate FIRST: `cargo extract-training-snippets &&
+  cargo build-training` (the tests themselves are scope-selected by the
+  `training/**` data rule).
+- Touched `rfs-adapters`, the example member crates, or `dev_tools/` -> run their own
+  suites: `cargo test -p rfs-adapters --all-features` +
+  `cargo run -p sync_handler && cargo run -p async_handler` (both must exit 0; they
+  need the toolchain built first - `cargo build` - or `RFS_BIN`) / `cargo test -p
+  rfs-dev`. These paths are outside the two structure inventories' coverage, so a
+  scope selection over them is structurally empty - an empty scope there is NOT
+  evidence of no impact. (The dev_tools calls port-equality tests shell out to the
+  committed python oracle, so they are availability-gated on `python3` - they skip,
+  not fail, when it is absent.)
+- Touched any source file's //! Docs: line -> `cargo test --test dev_docs_test`
+  directly (the gate that checks pointers; doc-file changes are already
+  scope-selected by the `docs/**/*.md` data rule - its output IS the update list;
+  new fragments need an owner file, new tracked .rs files need a manifest entry +
+  //! Docs: line).
 - Touched external-tool resolution or any tool invocation (CLI `ext_tool`, the
   `tests/common/toolchain.rs` helpers, or a Makefile) -> confirm no hardcoded tool
   path was reintroduced (`grep -rnE 'Command::new\("(gcc|clang|rustc|make|cargo)"|/usr/bin/' src tests crates`) and that absent tools skip rather than fail; the precedence is `RFS_*` > standard var > PATH/pkg-config (`TOOLCHAIN.md` section 8).
-- Touched diagram generation or rendering -> `cargo test --test diagram_render_parity_test`
-  (the internal half always runs; the external half is an availability-gated
-  opt-in check: dot/plantuml/mmdc - install per `TOOLCHAIN.md` section 6).
-- Touched `docs/dev/` or `docs/llm/`, or any source file's //! Docs: line ->
-  `cargo test --test dev_docs_test` (the Phase 8 sync gate names exactly which
-  pointers/references/fragments/budgets are broken - its output IS the update
-  list; new fragments need an owner file, new tracked .rs files need a
-  manifest entry + //! Docs: line).
-- Touched `dev_tools/` (the Phase 12 maintenance tooling) ->
-  `cargo test -p rfs-dev` (104 pass). The calls port-equality tests shell out to
-  the committed python oracle, so they are availability-gated on `python3`
-  (they skip, not fail, when it is absent).
+- Touched language syntax -> update `DESIGN.md`/`KB.md` and add valid+invalid
+  examples FIRST (the docs-sync half of the old bullet - a workflow obligation,
+  not a test tier; START.md section 8's syntax procedure carries it).
 
-- Touched parser/validator/IR/codegen/MC -> bounded toolchain-fuzz smoke (Phase 6
-  task 5, availability-gated: nightly for the Rust side, clang for C - see
-  section 6): `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=10`
-  per target; any crash is a real bug to fix (never weaken the target).
+The scope-selectable bullets of the old checklist are subsumed by T1: parser/
+validator/examples changes reach `example_corpus_test` through the reverse closure
+and the `examples/{valid,invalid}/*.rfs` data rules; codegen/backend changes owe the
+T3 floor (`cargo test-generated-code` - regenerate the aggregate crate first if you
+changed generation output); SMT-mode changes owe T3's `--features smt` runs (spot-
+compile generated C SMT output per section 5.3); fuzz-pipeline changes reach
+`frontend_test e2e_fuzz` through the closure (real-tool runs are availability-gated:
+clang for C, cargo-fuzz + a nightly toolchain for Rust - install per `TOOLCHAIN.md`
+section 7); diagram changes reach `diagram_render_parity_test` through the closure
+and the `examples/valid/*.rfs` data rule (the external half is an availability-gated
+opt-in check: dot/plantuml/mmdc - install per `TOOLCHAIN.md` section 6); and
+parser/validator/IR/codegen/MC changes owe T3's bounded toolchain-fuzz smoke
+(availability-gated: nightly for the Rust side, clang for C - see section 6):
+`cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=10` per target; any
+crash is a real bug to fix (never weaken the target).
+
+**The scheduled full run.** Independent of any change, the full matrix (T3) runs at
+phase close-outs and on a manual schedule via `scripts/full_matrix.sh` (activation
+preamble + the puppeteer symlink precondition per TOOLCHAIN.md section 6.4 + T0-T3
+end-to-end with per-suite timing to `target/full_matrix.log`). It is a CONVENTION +
+SCRIPT, not CI infrastructure: scoped runs never execute the real-tool suites, so
+only the scheduled full run sees environment regressions (the recurring
+mmdc/puppeteer cache loss - six recorded occurrences).
 
 Known-good baseline (re-measured 2026-11-23 after Phase 18 tasks 1-3C -
 supersedes the 2026-11-20 Phase 17 close-out numbers, which superseded the

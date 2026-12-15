@@ -347,11 +347,11 @@ dev_tools/SKILL.md. The grep/sed forms are the fallback when `rfs-dev` is absent
 | Task type | Read (on demand) | Do | Verify |
 |---|---|---|---|
 | Add a valid/invalid example | `BUILD.md` section 3 (suite expectations) | Drop `.rfs` into `examples/valid|invalid` - no test-code change | `cargo test --test example_corpus_test` |
-| Change RFS syntax/grammar | `DESIGN.md` sections 5-6 (the language surface + grammar - KB.md section 3 is a pointer stub to them) + `KB.md` section 6.5 (parser findings); add examples FIRST | Update parser/validator | Full checklist (`BUILD.md` section 5) + update DESIGN/KB |
-| Change the IR | `DESIGN.md` section 7 + `to_json`/`from_json` in `src/lang/ir.rs` (hand-rolled, D-P5-2) | Decide backward compat; bump `IR_VERSION` if needed | JSON round-trip tests + full checklist |
+| Change RFS syntax/grammar | `DESIGN.md` sections 5-6 (the language surface + grammar - KB.md section 3 is a pointer stub to them) + `KB.md` section 6.5 (parser findings); add examples FIRST | Update parser/validator | T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) + update DESIGN/KB |
+| Change the IR | `DESIGN.md` section 7 + `to_json`/`from_json` in `src/lang/ir.rs` (hand-rolled, D-P5-2) | Decide backward compat; bump `IR_VERSION` if needed | JSON round-trip tests + T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) |
 | Add a codegen backend language | `src/codegen/CODEGEN.md` fully + `src/codegen/backends/RUST.md` / `src/codegen/backends/C.md` as references | Implement 3 command fns in `src/codegen/backends/<lang>/*.rs`, register static in `BACKENDS` | per-command generation tests (see CODEGEN section 8) |
-| Phase implementation (Phases 0-17 COMPLETE; Phase 18 in progress - the real-world FSM example catalogue + the smt-bounded unification arc, tasks 3A-3E) | `docs/roadmap/INTRO.md` + `PROTOCOL.md` + `FORMATTING.md` fully + `docs/roadmap/phase_N/PHASE_N.md`; phase-specific docs (`DESIGN.md` sections 22-25 for the shipped MC/toolchain/docs decisions, `DESIGN.md` sections 12 + 5.10 for properties - KB.md section 2.6 is a pointer stub to them) | Two-stage protocol from PROTOCOL.md: planning stage writes `phase_N/PHASE_N_PLAN.md`, then stops for user review; implementation stage executes the plan, tracks corrections, writes `phase_N/PHASE_N_STATUS.md` at exit criteria | Full checklist + docs sync + TASKS.md entry |
-| Improve validator/codegen checks | `DESIGN.md` sections 19-20 (decision tables D1-D10) + `KB.md` section 7 | Implement checks, add invalid examples first | Full checklist |
+| Phase implementation (Phases 0-17 COMPLETE; Phase 18 in progress - the real-world FSM example catalogue + the smt-bounded unification arc, tasks 3A-3E) | `docs/roadmap/INTRO.md` + `PROTOCOL.md` + `FORMATTING.md` fully + `docs/roadmap/phase_N/PHASE_N.md`; phase-specific docs (`DESIGN.md` sections 22-25 for the shipped MC/toolchain/docs decisions, `DESIGN.md` sections 12 + 5.10 for properties - KB.md section 2.6 is a pointer stub to them) | Two-stage protocol from PROTOCOL.md: planning stage writes `phase_N/PHASE_N_PLAN.md`, then stops for user review; implementation stage executes the plan, tracks corrections, writes `phase_N/PHASE_N_STATUS.md` at exit criteria | T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) + docs sync + TASKS.md entry |
+| Improve validator/codegen checks | `DESIGN.md` sections 19-20 (decision tables D1-D10) + `KB.md` section 7 | Implement checks, add invalid examples first | T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) |
 | Training-set work | `KB.md` section 4.6 (format rules: 2 messages, `< think> ... < /think>` assistant, snippets auto-extracted) | Edit `training/<cat>/rfs_training.jsonl` | `cargo extract-training-snippets && cargo build-training && cargo test-training` |
 | LLM training run (GPU) | `head -60 training.py` (docstring only) + `BUILD.md` last command row | `python training.py --stage both` | `--dry-run` first for CPU-only data/reward validation |
 | Locate where a feature lives (any command/subsystem/test suite) | `docs/llm/TASK_MAP.md` (functionality -> files/functions + read-fragment index) | - | - |
@@ -367,6 +367,9 @@ cargo test-generated-code        # 1683 generated unit tests (after codegen chan
 rfs validate --input rfs examples/valid             # quick sanity, exit 0 expected
 ```
 
+What a change OWES (tiers): `BUILD.md` section 5 - T0 always + `rfs-dev test-scope`
+selection; full matrix only per its mandatory cases (the block above is the
+pre-tiering flat minimum).
 Expected results and every command/alias: `BUILD.md` sections 3-4.
 
 ## 8. Workflow rules (condensed from KB.md section 10)
@@ -378,7 +381,8 @@ Expected results and every command/alias: `BUILD.md` sections 3-4.
 - Do not break the file-driven example suite (new examples work without test changes).
 - Keep training data category-local: add SFT examples to
   `training/<category>/rfs_training.jsonl`, then regenerate snippets + aggregate.
-- Keep `cargo test`, `cargo clippy --all-targets`, and `cargo fmt` green.
+- Run the verification tier your change owes (`BUILD.md` section 5): T0 always,
+  scope the rest with `rfs-dev test-scope`, full matrix only per its mandatory cases.
 - Keep `DESIGN.md`, the `docs/roadmap/` phase files (incl. status reports), and
   `KB.md` (and `BUILD.md`/`TOOLCHAIN.md` when commands/toolchain change)
   synchronized with design-relevant changes.

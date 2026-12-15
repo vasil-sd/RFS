@@ -743,17 +743,88 @@ pub fn production_artifacts(
 pub fn build_drivers(tag: &str, module: &rfs::Module, scratch_root: &Path) -> (PathBuf, PathBuf) {
     let art = production_artifacts(tag, module, scratch_root);
     let dir = art.rust_path.parent().unwrap().to_path_buf();
-    let rust_drv_src = rust_driver_source(module, &art.rust_code);
+    let rust_bin = compile_rust_driver(tag, module, &art, &dir);
+    let c_bin = compile_c_driver(tag, module, &art, &dir);
+    (rust_bin, c_bin)
+}
 
+/// The fixed options production_artifacts generates with - shared by the
+/// codegen and the cache key so the two can never drift apart.
+pub fn production_options() -> rfs::codegen::BackendOptions {
+    rfs::codegen::BackendOptions {
+        with_property_monitors: true,
+        ..rfs::codegen::BackendOptions::default()
+    }
+}
+
+/// The persistently cached twin of [`build_drivers`] (Phase 19 task 8): the
+/// compiled driver binaries are served from tests/common/artifact_cache when
+/// the key (spec bytes + command + backend + options + rfs stamp + source-tree
+/// fingerprint + compiler version + the driver wrapper sources) is unchanged,
+/// so a warm run costs hash lookups instead of rustc/gcc invocations. The
+/// warning-free gcc assertion still runs on every MISS (a HIT trusts the
+/// binary that passed it when it was built - same inputs, same bytes).
+pub fn build_drivers_cached(
+    spec_bytes: &[u8],
+    spec_label: &str,
+    tag: &str,
+    module: &rfs::Module,
+    scratch_root: &Path,
+) -> (PathBuf, PathBuf) {
+    let art = production_artifacts(tag, module, scratch_root);
+    let options = production_options();
+    let rust_src = rust_driver_source(module, &art.rust_code);
+    let c_src = c_driver_source(module, &art.c_path.file_name().unwrap().to_string_lossy());
+    let rust_inputs = super::artifact_cache::KeyInputs {
+        spec_bytes,
+        spec_label,
+        command: "production",
+        backend: "rust",
+        options: &options,
+        extra: &[("rust_driver_source".to_string(), rust_src)],
+    };
+    let c_inputs = super::artifact_cache::KeyInputs {
+        spec_bytes,
+        spec_label,
+        command: "production",
+        backend: "c",
+        options: &options,
+        extra: &[("c_driver_source".to_string(), c_src)],
+    };
+    let rust_bin = super::artifact_cache::get_or_make(&rust_inputs, |scratch| {
+        stage_artifacts(&art, scratch);
+        compile_rust_driver(tag, module, &art, scratch)
+    });
+    let c_bin = super::artifact_cache::get_or_make(&c_inputs, |scratch| {
+        stage_artifacts(&art, scratch);
+        compile_c_driver(tag, module, &art, scratch)
+    });
+    (rust_bin, c_bin)
+}
+
+/// Copy the generated artifact files into `dst` so quoted includes resolve
+/// when compiling inside a private dir (the cached path): the C driver
+/// `#include`s its generated .c by file name, which in turn includes its own
+/// header - all three must sit next to the driver source.
+fn stage_artifacts(art: &ProductionArtifacts, dst: &Path) {
+    for f in [&art.rust_path, &art.c_path] {
+        std::fs::copy(f, dst.join(f.file_name().unwrap())).expect("stage artifact");
+    }
+    let hdr = art.c_path.parent().unwrap().join("rfs_fsm.h");
+    std::fs::copy(&hdr, dst.join("rfs_fsm.h")).expect("stage c header");
+}
+
+/// Write + rustc-compile the Rust driver for one artifact set (the compile
+/// half of the old build_drivers body - unchanged behavior).
+fn compile_rust_driver(
+    tag: &str,
+    module: &rfs::Module,
+    art: &ProductionArtifacts,
+    dir: &Path,
+) -> PathBuf {
+    let rust_drv_src = rust_driver_source(module, &art.rust_code);
     let rust_drv = dir.join(format!("{tag}_driver.rs"));
     std::fs::write(&rust_drv, rust_drv_src).expect("write rust driver");
-    let c_drv = dir.join(format!("{tag}_driver.c"));
-    std::fs::write(
-        &c_drv,
-        c_driver_source(module, &art.c_path.file_name().unwrap().to_string_lossy()),
-    )
-    .expect("write c driver");
-
     let rust_bin = dir.join(format!("{tag}_drv_rs"));
     let out = Command::new(rustc())
         .args(["--edition", "2021"])
@@ -768,7 +839,24 @@ pub fn build_drivers(tag: &str, module: &rfs::Module, scratch_root: &Path) -> (P
         rust_drv.display(),
         String::from_utf8_lossy(&out.stderr)
     );
+    rust_bin
+}
 
+/// Write + gcc-compile the C driver for one artifact set, asserting the
+/// warning-free bar (the compile half of the old build_drivers body -
+/// unchanged behavior).
+fn compile_c_driver(
+    tag: &str,
+    module: &rfs::Module,
+    art: &ProductionArtifacts,
+    dir: &Path,
+) -> PathBuf {
+    let c_drv = dir.join(format!("{tag}_driver.c"));
+    std::fs::write(
+        &c_drv,
+        c_driver_source(module, &art.c_path.file_name().unwrap().to_string_lossy()),
+    )
+    .expect("write c driver");
     let c_bin = dir.join(format!("{tag}_drv_c"));
     let out = Command::new(super::toolchain::gcc())
         .arg("-Wall")
@@ -788,8 +876,7 @@ pub fn build_drivers(tag: &str, module: &rfs::Module, scratch_root: &Path) -> (P
         "gcc -Wall emitted warnings on {} (generated C must be warning-free):\n{stderr}",
         c_drv.display()
     );
-
-    (rust_bin, c_bin)
+    c_bin
 }
 
 // ---------------------------------------------------------------------------

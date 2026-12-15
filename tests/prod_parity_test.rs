@@ -50,8 +50,16 @@ fn run_one(spec: &Path) -> DriverRun {
     // Multi-module files: the codegen command convention drives the FIRST
     // module only.
     let module = &ir.modules[0];
-    let (rust_bin, c_bin) =
-        prod_driver::build_drivers(&rel, module, &root().join("target").join("rfs_prod_parity"));
+    // Phase 19 task 8: the compiled drivers are persistently cached (the key
+    // carries the spec bytes + driver sources + rfs stamp + source-tree
+    // fingerprint + compiler version) - a warm run costs hash lookups.
+    let (rust_bin, c_bin) = prod_driver::build_drivers_cached(
+        src.as_bytes(),
+        spec.to_str().unwrap_or("?"),
+        &rel,
+        module,
+        &root().join("target").join("rfs_prod_parity"),
+    );
     let script = prod_driver::input_script(module, SCRIPT_SEED, SCRIPT_STEPS);
     let rust = prod_driver::run_driver(&rust_bin, &script);
     let c = prod_driver::run_driver(&c_bin, &script);

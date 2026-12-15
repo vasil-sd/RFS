@@ -22,10 +22,8 @@
 
 mod common;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -73,30 +71,31 @@ fn example_name(spec: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Generation + compilation (cached: tests 1 and 2 share the MC binaries)
+// Generation + compilation (persistently cached across runs:
+// tests/common/artifact_cache - unchanged specs cost a hash lookup instead of
+// a recompile; the key carries the spec bytes, command, backend, the
+// byte-affecting options, the rfs stamp, a source-tree fingerprint and the
+// compiler version, so any input that changes the compiled bytes misses)
 // ---------------------------------------------------------------------------
 
-static BIN_CACHE: LazyLock<Mutex<HashMap<String, PathBuf>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The fixed options every file-based generation in this suite uses (the same
+/// values the old inline constructions carried) - shared by codegen AND the
+/// cache key so the two can never drift apart.
+fn standard_options() -> rfs::codegen::BackendOptions {
+    rfs::codegen::BackendOptions {
+        assumptions: rfs::codegen::AssumptionSelection::All,
+        steps: 4,
+        with_property_monitors: false,
 
-/// Compile-and-cache under one lock so each key is built exactly once even
-/// when test threads race for it.
-fn cached_binary(key: &str, make: impl FnOnce(&Path) -> PathBuf) -> PathBuf {
-    let mut cache = BIN_CACHE.lock().unwrap();
-    if let Some(p) = cache.get(key) {
-        return p.clone();
+        ..rfs::codegen::BackendOptions::default()
     }
-    let dir = root().join("target").join("rfs_backend_parity");
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    let path = make(&dir);
-    cache.insert(key.to_string(), path.clone());
-    path
 }
 
 fn generate_full(
     backend_name: &str,
     command: rfs::codegen::CodegenCommandKind,
     spec: &Path,
+    options: &rfs::codegen::BackendOptions,
 ) -> rfs::codegen::CodegenOutput {
     let src = std::fs::read_to_string(spec).unwrap_or_else(|e| panic!("read {:?}: {e}", spec));
     let ir = rfs::parse_source(&src)
@@ -104,15 +103,8 @@ fn generate_full(
     assert_eq!(ir.modules.len(), 1);
     let backend = rfs::codegen::get_backend(backend_name)
         .unwrap_or_else(|| panic!("backend {backend_name} registered"));
-    let options = rfs::codegen::BackendOptions {
-        assumptions: rfs::codegen::AssumptionSelection::All,
-        steps: 4,
-        with_property_monitors: false,
-
-        ..rfs::codegen::BackendOptions::default()
-    };
     command
-        .run(backend, &ir, &options)
+        .run(backend, &ir, options)
         .unwrap_or_else(|e| panic!("codegen {backend_name} {:?} must succeed: {e:?}", spec))
 }
 
@@ -140,112 +132,139 @@ fn compile_rust(src: &Path, bin: &Path, as_test: bool) {
 
 fn mc_binary(spec: &Path, backend_name: &str) -> PathBuf {
     let stem = spec.file_stem().unwrap().to_string_lossy().into_owned();
-    cached_binary(&format!("mc|{stem}|{backend_name}"), |dir| {
-        let bin = dir.join(format!("{stem}_mc_{backend_name}"));
-        if backend_name == "c" {
-            // Phase 14 task 3: the C MC is a header/source pair that references
-            // the separately generated fsm pair - build via object+link.
-            let out = generate_full(
-                backend_name,
-                rfs::codegen::CodegenCommandKind::ModelChecker,
-                spec,
-            );
-            common::prod_driver::build_c_mc_binary(&out, dir, &bin);
-        } else {
-            // Phase 14 task 5: the Rust mc references the fsm via include!.
-            // Many stems share this dir, so the default `rfs_fsm.rs` would
-            // collide - give each a per-stem fsm file and rewrite the include!.
-            let out = generate_full(
-                backend_name,
-                rfs::codegen::CodegenCommandKind::ModelChecker,
-                spec,
-            );
-            let mut src_code = out.primary_code().to_string();
-            if let Some(fsm) = out.fsm_code.as_deref() {
-                let fsm_name = format!("{stem}_mc_fsm.rs");
-                std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
-                src_code = src_code.replace(
-                    "include!(\"rfs_fsm.rs\")",
-                    &format!("include!(\"{fsm_name}\")"),
+    let options = standard_options();
+    let spec_bytes = std::fs::read(spec).unwrap_or_else(|e| panic!("read {:?}: {e}", spec));
+    common::artifact_cache::get_or_make(
+        &common::artifact_cache::KeyInputs {
+            spec_bytes: &spec_bytes,
+            spec_label: spec.to_str().unwrap_or("?"),
+            command: "mc",
+            backend: backend_name,
+            options: &options,
+            extra: &[],
+        },
+        |dir| {
+            let bin = dir.join(format!("{stem}_mc_{backend_name}"));
+            if backend_name == "c" {
+                // Phase 14 task 3: the C MC is a header/source pair that references
+                // the separately generated fsm pair - build via object+link.
+                let out = generate_full(
+                    backend_name,
+                    rfs::codegen::CodegenCommandKind::ModelChecker,
+                    spec,
+                    &options,
                 );
+                common::prod_driver::build_c_mc_binary(&out, dir, &bin);
+            } else {
+                // Phase 14 task 5: the Rust mc references the fsm via include!.
+                // Many stems share this dir, so the default `rfs_fsm.rs` would
+                // collide - give each a per-stem fsm file and rewrite the include!.
+                let out = generate_full(
+                    backend_name,
+                    rfs::codegen::CodegenCommandKind::ModelChecker,
+                    spec,
+                    &options,
+                );
+                let mut src_code = out.primary_code().to_string();
+                if let Some(fsm) = out.fsm_code.as_deref() {
+                    let fsm_name = format!("{stem}_mc_fsm.rs");
+                    std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
+                    src_code = src_code.replace(
+                        "include!(\"rfs_fsm.rs\")",
+                        &format!("include!(\"{fsm_name}\")"),
+                    );
+                }
+                let src = dir.join(format!("{stem}_mc.rs"));
+                std::fs::write(&src, src_code).expect("write MC source");
+                compile_rust(&src, &bin, false);
             }
-            let src = dir.join(format!("{stem}_mc.rs"));
-            std::fs::write(&src, src_code).expect("write MC source");
-            compile_rust(&src, &bin, false);
-        }
-        bin
-    })
+            bin
+        },
+    )
 }
 
 fn test_binary(spec: &Path, backend_name: &str) -> PathBuf {
     let stem = spec.file_stem().unwrap().to_string_lossy().into_owned();
-    cached_binary(&format!("test|{stem}|{backend_name}"), |dir| {
-        let bin = dir.join(format!("{stem}_test_{backend_name}"));
-        let out = generate_full(
-            backend_name,
-            rfs::codegen::CodegenCommandKind::UnitTests,
-            spec,
-        );
-        if backend_name == "c" {
-            // Phase 14 task 4: the test source references the fsm header - build
-            // via object+link (write the fsm pair + test source, compile both,
-            // link). The standalone default header name is used (`rfs test` /
-            // this helper stamp no custom reference names).
-            let fsm_h = dir.join("rfs_fsm.h");
-            let fsm_c = dir.join("rfs_fsm.c");
-            let test_c = dir.join(format!("{stem}_test.c"));
-            std::fs::write(
-                &fsm_h,
-                out.fsm_header
-                    .as_deref()
-                    .expect("c test fills the fsm-header slot"),
-            )
-            .expect("write fsm header");
-            std::fs::write(
-                &fsm_c,
-                out.fsm_code
-                    .as_deref()
-                    .expect("c test fills the fsm-code slot"),
-            )
-            .expect("write fsm source");
-            std::fs::write(&test_c, out.primary_code()).expect("write test source");
-            common::prod_driver::compile_c_object(&fsm_c, &dir.join("rfs_fsm.o"), dir);
-            common::prod_driver::compile_c_object(
-                &test_c,
-                &dir.join(format!("{stem}_test.o")),
-                dir,
+    let options = standard_options();
+    let spec_bytes = std::fs::read(spec).unwrap_or_else(|e| panic!("read {:?}: {e}", spec));
+    common::artifact_cache::get_or_make(
+        &common::artifact_cache::KeyInputs {
+            spec_bytes: &spec_bytes,
+            spec_label: spec.to_str().unwrap_or("?"),
+            command: "test",
+            backend: backend_name,
+            options: &options,
+            extra: &[],
+        },
+        |dir| {
+            let bin = dir.join(format!("{stem}_test_{backend_name}"));
+            let out = generate_full(
+                backend_name,
+                rfs::codegen::CodegenCommandKind::UnitTests,
+                spec,
+                &options,
             );
-            let linked = std::process::Command::new(common::toolchain::gcc())
-                .arg(dir.join("rfs_fsm.o"))
-                .arg(dir.join(format!("{stem}_test.o")))
-                .arg("-o")
-                .arg(&bin)
-                .output()
-                .expect("link test objects");
-            assert!(
-                linked.status.success(),
-                "link of c test objects failed:\n{}",
-                String::from_utf8_lossy(&linked.stderr)
-            );
-        } else {
-            // Phase 14 task 5: the Rust test artifact references the fsm via
-            // include!. Many stems share this dir, so the default `rfs_fsm.rs`
-            // would collide - give each a per-stem fsm file and rewrite it.
-            let mut src_code = out.primary_code().to_string();
-            if let Some(fsm) = out.fsm_code.as_deref() {
-                let fsm_name = format!("{stem}_test_fsm.rs");
-                std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
-                src_code = src_code.replace(
-                    "include!(\"rfs_fsm.rs\")",
-                    &format!("include!(\"{fsm_name}\")"),
+            if backend_name == "c" {
+                // Phase 14 task 4: the test source references the fsm header - build
+                // via object+link (write the fsm pair + test source, compile both,
+                // link). The standalone default header name is used (`rfs test` /
+                // this helper stamp no custom reference names).
+                let fsm_h = dir.join("rfs_fsm.h");
+                let fsm_c = dir.join("rfs_fsm.c");
+                let test_c = dir.join(format!("{stem}_test.c"));
+                std::fs::write(
+                    &fsm_h,
+                    out.fsm_header
+                        .as_deref()
+                        .expect("c test fills the fsm-header slot"),
+                )
+                .expect("write fsm header");
+                std::fs::write(
+                    &fsm_c,
+                    out.fsm_code
+                        .as_deref()
+                        .expect("c test fills the fsm-code slot"),
+                )
+                .expect("write fsm source");
+                std::fs::write(&test_c, out.primary_code()).expect("write test source");
+                common::prod_driver::compile_c_object(&fsm_c, &dir.join("rfs_fsm.o"), dir);
+                common::prod_driver::compile_c_object(
+                    &test_c,
+                    &dir.join(format!("{stem}_test.o")),
+                    dir,
                 );
+                let linked = std::process::Command::new(common::toolchain::gcc())
+                    .arg(dir.join("rfs_fsm.o"))
+                    .arg(dir.join(format!("{stem}_test.o")))
+                    .arg("-o")
+                    .arg(&bin)
+                    .output()
+                    .expect("link test objects");
+                assert!(
+                    linked.status.success(),
+                    "link of c test objects failed:\n{}",
+                    String::from_utf8_lossy(&linked.stderr)
+                );
+            } else {
+                // Phase 14 task 5: the Rust test artifact references the fsm via
+                // include!. Many stems share this dir, so the default `rfs_fsm.rs`
+                // would collide - give each a per-stem fsm file and rewrite it.
+                let mut src_code = out.primary_code().to_string();
+                if let Some(fsm) = out.fsm_code.as_deref() {
+                    let fsm_name = format!("{stem}_test_fsm.rs");
+                    std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
+                    src_code = src_code.replace(
+                        "include!(\"rfs_fsm.rs\")",
+                        &format!("include!(\"{fsm_name}\")"),
+                    );
+                }
+                let src = dir.join(format!("{stem}_test.rs"));
+                std::fs::write(&src, src_code).expect("write test source");
+                compile_rust(&src, &bin, true);
             }
-            let src = dir.join(format!("{stem}_test.rs"));
-            std::fs::write(&src, src_code).expect("write test source");
-            compile_rust(&src, &bin, true);
-        }
-        bin
-    })
+            bin
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -972,8 +991,19 @@ fn generated_test_executables_parity_all_property_bearing_examples() {
         let name = example_name(&spec);
         // Fuzz skeletons must exist in BOTH backends (Phase 14 task 1: the
         // named fuzz-target slot, one per backend).
-        let rfull = generate_full("rust", rfs::codegen::CodegenCommandKind::UnitTests, &spec);
-        let cfull = generate_full("c", rfs::codegen::CodegenCommandKind::UnitTests, &spec);
+        let options = standard_options();
+        let rfull = generate_full(
+            "rust",
+            rfs::codegen::CodegenCommandKind::UnitTests,
+            &spec,
+            &options,
+        );
+        let cfull = generate_full(
+            "c",
+            rfs::codegen::CodegenCommandKind::UnitTests,
+            &spec,
+            &options,
+        );
         assert!(rfull.fuzz_target.is_some(), "[{name}] rust fuzz skeleton");
         assert!(cfull.fuzz_target.is_some(), "[{name}] c fuzz skeleton");
 
@@ -1159,48 +1189,57 @@ module liv_safety_precedence {
 "#;
 
 /// MC codegen for an inline spec (the file-based twin of [`generate_full`]).
-fn generate_inline(backend_name: &str, src: &str) -> rfs::codegen::CodegenOutput {
+fn generate_inline(
+    backend_name: &str,
+    src: &str,
+    options: &rfs::codegen::BackendOptions,
+) -> rfs::codegen::CodegenOutput {
     let ir = rfs::parse_source(src)
         .unwrap_or_else(|e| panic!("inline liveness spec must parse ({backend_name}): {e}"));
     assert_eq!(ir.modules.len(), 1);
     let backend = rfs::codegen::get_backend(backend_name)
         .unwrap_or_else(|| panic!("backend {backend_name} registered"));
-    let options = rfs::codegen::BackendOptions {
-        assumptions: rfs::codegen::AssumptionSelection::All,
-        steps: 4,
-        with_property_monitors: false,
-        ..rfs::codegen::BackendOptions::default()
-    };
     rfs::codegen::CodegenCommandKind::ModelChecker
-        .run(backend, &ir, &options)
+        .run(backend, &ir, options)
         .unwrap_or_else(|e| panic!("MC codegen ({backend_name}) must succeed: {e:?}"))
 }
 
 fn liv_mc_binary(tag: &str, backend_name: &str, src: &str) -> PathBuf {
-    cached_binary(&format!("mc|liv_{tag}|{backend_name}"), |dir| {
-        let b = dir.join(format!("liv_{tag}_mc_{backend_name}"));
-        let out = generate_inline(backend_name, src);
-        if backend_name == "c" {
-            common::prod_driver::build_c_mc_binary(&out, dir, &b);
-        } else {
-            // Phase 14 task 5: the Rust mc references the fsm via include!.
-            // Many tags share this dir, so the default `rfs_fsm.rs` would
-            // collide - give each a per-tag fsm file and rewrite the include!.
-            let mut src_code = out.primary_code().to_string();
-            if let Some(fsm) = out.fsm_code.as_deref() {
-                let fsm_name = format!("liv_{tag}_mc_fsm.rs");
-                std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
-                src_code = src_code.replace(
-                    "include!(\"rfs_fsm.rs\")",
-                    &format!("include!(\"{fsm_name}\")"),
-                );
+    let options = standard_options();
+    common::artifact_cache::get_or_make(
+        &common::artifact_cache::KeyInputs {
+            spec_bytes: src.as_bytes(),
+            spec_label: &format!("inline:{tag}"),
+            command: "mc",
+            backend: backend_name,
+            options: &options,
+            extra: &[],
+        },
+        |dir| {
+            let b = dir.join(format!("liv_{tag}_mc_{backend_name}"));
+            let out = generate_inline(backend_name, src, &options);
+            if backend_name == "c" {
+                common::prod_driver::build_c_mc_binary(&out, dir, &b);
+            } else {
+                // Phase 14 task 5: the Rust mc references the fsm via include!.
+                // Many tags share this dir, so the default `rfs_fsm.rs` would
+                // collide - give each a per-tag fsm file and rewrite the include!.
+                let mut src_code = out.primary_code().to_string();
+                if let Some(fsm) = out.fsm_code.as_deref() {
+                    let fsm_name = format!("liv_{tag}_mc_fsm.rs");
+                    std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
+                    src_code = src_code.replace(
+                        "include!(\"rfs_fsm.rs\")",
+                        &format!("include!(\"{fsm_name}\")"),
+                    );
+                }
+                let s = dir.join(format!("liv_{tag}_mc.rs"));
+                std::fs::write(&s, src_code).expect("write MC source");
+                compile_rust(&s, &b, false);
             }
-            let s = dir.join(format!("liv_{tag}_mc.rs"));
-            std::fs::write(&s, src_code).expect("write MC source");
-            compile_rust(&s, &b, false);
-        }
-        b
-    })
+            b
+        },
+    )
 }
 
 fn run_bin(bin: &Path, args: &[&str]) -> (i32, String) {
@@ -1412,30 +1451,42 @@ fn generate_spec_json(backend_name: &str, spec: &Path) -> rfs::codegen::CodegenO
 
 fn mc_json_binary(spec: &Path, backend_name: &str) -> PathBuf {
     let stem = spec.file_stem().unwrap().to_string_lossy().into_owned();
-    cached_binary(&format!("mcjson|{stem}|{backend_name}"), |dir| {
-        let bin = dir.join(format!("{stem}_mc_json_{backend_name}"));
-        let out = generate_spec_json(backend_name, spec);
-        if backend_name == "c" {
-            common::prod_driver::build_c_mc_binary(&out, dir, &bin);
-        } else {
-            // Phase 14 task 5: the Rust mc references the fsm via include!.
-            // Many stems share this dir, so the default `rfs_fsm.rs` would
-            // collide - give each a per-stem fsm file and rewrite the include!.
-            let mut src_code = out.primary_code().to_string();
-            if let Some(fsm) = out.fsm_code.as_deref() {
-                let fsm_name = format!("{stem}_mc_json_fsm.rs");
-                std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
-                src_code = src_code.replace(
-                    "include!(\"rfs_fsm.rs\")",
-                    &format!("include!(\"{fsm_name}\")"),
-                );
+    let options = json_options();
+    let spec_bytes = std::fs::read(spec).unwrap_or_else(|e| panic!("read {:?}: {e}", spec));
+    common::artifact_cache::get_or_make(
+        &common::artifact_cache::KeyInputs {
+            spec_bytes: &spec_bytes,
+            spec_label: spec.to_str().unwrap_or("?"),
+            command: "mc",
+            backend: backend_name,
+            options: &options,
+            extra: &[],
+        },
+        |dir| {
+            let bin = dir.join(format!("{stem}_mc_json_{backend_name}"));
+            let out = generate_spec_json(backend_name, spec);
+            if backend_name == "c" {
+                common::prod_driver::build_c_mc_binary(&out, dir, &bin);
+            } else {
+                // Phase 14 task 5: the Rust mc references the fsm via include!.
+                // Many stems share this dir, so the default `rfs_fsm.rs` would
+                // collide - give each a per-stem fsm file and rewrite the include!.
+                let mut src_code = out.primary_code().to_string();
+                if let Some(fsm) = out.fsm_code.as_deref() {
+                    let fsm_name = format!("{stem}_mc_json_fsm.rs");
+                    std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
+                    src_code = src_code.replace(
+                        "include!(\"rfs_fsm.rs\")",
+                        &format!("include!(\"{fsm_name}\")"),
+                    );
+                }
+                let src = dir.join(format!("{stem}_mc_json.rs"));
+                std::fs::write(&src, src_code).expect("write MC source");
+                compile_rust(&src, &bin, false);
             }
-            let src = dir.join(format!("{stem}_mc_json.rs"));
-            std::fs::write(&src, src_code).expect("write MC source");
-            compile_rust(&src, &bin, false);
-        }
-        bin
-    })
+            bin
+        },
+    )
 }
 
 fn generate_inline_json(backend_name: &str, src: &str) -> rfs::codegen::CodegenOutput {
@@ -1450,30 +1501,41 @@ fn generate_inline_json(backend_name: &str, src: &str) -> rfs::codegen::CodegenO
 }
 
 fn mc_json_binary_for(tag: &str, backend_name: &str, src: &str) -> PathBuf {
-    cached_binary(&format!("mcjson|{tag}|{backend_name}"), |dir| {
-        let b = dir.join(format!("{tag}_mc_json_{backend_name}"));
-        let out = generate_inline_json(backend_name, src);
-        if backend_name == "c" {
-            common::prod_driver::build_c_mc_binary(&out, dir, &b);
-        } else {
-            // Phase 14 task 5: the Rust mc references the fsm via include!.
-            // Many tags share this dir, so the default `rfs_fsm.rs` would
-            // collide - give each a per-tag fsm file and rewrite the include!.
-            let mut src_code = out.primary_code().to_string();
-            if let Some(fsm) = out.fsm_code.as_deref() {
-                let fsm_name = format!("{tag}_mc_json_fsm.rs");
-                std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
-                src_code = src_code.replace(
-                    "include!(\"rfs_fsm.rs\")",
-                    &format!("include!(\"{fsm_name}\")"),
-                );
+    let options = json_options();
+    common::artifact_cache::get_or_make(
+        &common::artifact_cache::KeyInputs {
+            spec_bytes: src.as_bytes(),
+            spec_label: &format!("inline:{tag}"),
+            command: "mc",
+            backend: backend_name,
+            options: &options,
+            extra: &[],
+        },
+        |dir| {
+            let b = dir.join(format!("{tag}_mc_json_{backend_name}"));
+            let out = generate_inline_json(backend_name, src);
+            if backend_name == "c" {
+                common::prod_driver::build_c_mc_binary(&out, dir, &b);
+            } else {
+                // Phase 14 task 5: the Rust mc references the fsm via include!.
+                // Many tags share this dir, so the default `rfs_fsm.rs` would
+                // collide - give each a per-tag fsm file and rewrite the include!.
+                let mut src_code = out.primary_code().to_string();
+                if let Some(fsm) = out.fsm_code.as_deref() {
+                    let fsm_name = format!("{tag}_mc_json_fsm.rs");
+                    std::fs::write(dir.join(&fsm_name), fsm).expect("write fsm file");
+                    src_code = src_code.replace(
+                        "include!(\"rfs_fsm.rs\")",
+                        &format!("include!(\"{fsm_name}\")"),
+                    );
+                }
+                let s = dir.join(format!("{tag}_mc_json.rs"));
+                std::fs::write(&s, src_code).expect("write MC source");
+                compile_rust(&s, &b, false);
             }
-            let s = dir.join(format!("{tag}_mc_json.rs"));
-            std::fs::write(&s, src_code).expect("write MC source");
-            compile_rust(&s, &b, false);
-        }
-        b
-    })
+            b
+        },
+    )
 }
 
 /// The statistics block of a TEXT run: (unexpected terminations, monitor size

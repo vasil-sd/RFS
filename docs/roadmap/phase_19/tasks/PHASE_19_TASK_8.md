@@ -221,6 +221,8 @@ run all three adopted suites twice and record the before/after wall times.
 
 | Correction | Description + rationale |
 |------------|-------------------------|
+| 8.1 (change) | the key carries two components beyond the specified set: a source-tree build fingerprint (SHA-256 over src/** + Cargo.toml + .cargo/config.toml) and the compiler version string. Rationale: the line-1 stamp's version is env!("CARGO_PKG_VERSION"), frozen at 1.0.0 since Phase 6 - a rebuild does not change it, so the mandatory rebuild->miss criterion is met by the fingerprint, with the stamp retained as specified. Verified: source change + rebuild -> 120/120 MISS; revert + rebuild -> 120/120 HIT. See PHASE_19_PLAN.md correction 8.1. |
+| 8.2 (change) | example_projects_test adoption is vacuous - all 67 legs compile inside run.sh scripts, Makefiles, rfs subprocesses, or nested cargo builds; none compiles generated artifacts in the test fn. Recorded per the task's own escape clause and left untouched. See PHASE_19_PLAN.md correction 8.2. |
 
 ## Other information
 

@@ -21,30 +21,35 @@ checklist plus the Phase 18 dual-workspace bar:
 Measured wall times per suite (warm cache; a cold tree adds minutes of
 compilation on top of every one of these):
 
-| Suite | Wall time | Notes |
-|---|---|---|
-| `example_projects_test` (67 legs) | **40m48s** | 85% of the entire root suite. Each leg builds a nested cargo project or compiles C from scratch; the in-memory binary cache is lost between runs |
-| `docs_md_test` | 2m41s | parses every repo .md + renders every mermaid block (comrak + mermaid-rs-renderer) |
-| SMT suites (`smt_bounded_test`, `ref_mc_smt_test`) | **~17 min EACH** | one test (`task8d_trigger_pass`, full pass-complete bit<8>) runs ~990 s; the rest of the suite is seconds. Feature rebuild adds to this |
-| `ref_mc_diag_test` | 94s | non-fail-fast sweep over all eligible examples |
-| `ref_mc_diff_test` | 79s | differential vs both backends + specgen seeds |
-| `backend_parity_test` | 53s | compiles ALL property-bearing examples x both backends (in-memory cache only) |
-| `ref_mc_fuzz_test` | 44s | seeded random testing, both backends |
-| `toolchain_fuzz_test` | 30s | six artifacts generated + compiled + run vs ref_mc |
-| `c_compiler_agnostic_test` | 26s | gcc+clang -O2 over every variant |
-| `info_format_test` | 24s | walks ALL valid examples against 10 embedded format models |
-| `ref_mc_sweep_test` | 24s | byte-parity sweep vs generated Rust MC |
-| `benchmark_mc_test` | 15s | six benchmarks x both backends + threads parity |
-| `utils_test` | 14s | 114 tests incl. real-tool e2e (mmdc/plantuml/dot) |
-| `psl_translation_test` | 7s | independent evaluator over all property-bearing examples |
-| `diagram_render_parity_test` | 5s | internal half always; external half serialized (two mmdc must not run concurrently) |
-| `cargo test --lib` (360 tests) | 3s | inline #[cfg(test)] modules of 35 files |
-| everything else (corpus, liveness, monitor, training, dev_docs, value_at, wide_ops, endpoint, parser_comparison) | <2s each | - |
+| Suite | Wall time (before, 2026-12-13) | Wall time (after, Phase 19 close-out 2026-12-15, warm cache) | Notes |
+|---|---|---|---|
+| `example_projects_test` (67 legs) | **40m48s** | 41m10s (2469.77 s) - UNCHANGED | 85% of the entire root suite. Each leg builds a nested cargo project or compiles C from scratch; the compilation is script-internal, which the artifact cache cannot wrap (correction 8.2). Per-leg filtering (task 9) is the mitigation: a one-project change runs exactly its leg(s) in seconds |
+| `docs_md_test` | 2m41s | 2m43s unfiltered / **0.6 s** with `RFS_DOCS_MD_ONLY=<file>` (task 9) | parses every repo .md + renders every mermaid block (comrak + mermaid-rs-renderer); the filter scopes a T1 doc change to the edited file, the full walk stays at T2/T3/scheduled |
+| SMT suites (`smt_bounded_test`, `ref_mc_smt_test`) | **~17 min EACH** | `ref_mc_smt_test`: 16m52s (1012 s) with `RFS_RUN_FULL_SMT=1` / **7m08s (428 s)** without it (task 9 split - the ~990 s full pass-complete leg moves to T3-only); `smt_bounded_test` unchanged | the bounded remainder is NOT seconds as originally projected - the multi-bound five-surface parity tests dominate; the split still saves ~9.5 min per sub-T3 invocation |
+| `ref_mc_diag_test` | 94s | 94.18 s | non-fail-fast sweep over all eligible examples |
+| `ref_mc_diff_test` | 79s | 78.80 s | differential vs both backends + specgen seeds |
+| `backend_parity_test` | 53s | **3.44 s** (task 8 persistent artifact cache) | compiles ALL property-bearing examples x both backends; unchanged specs cost a hash lookup, not a recompile |
+| `ref_mc_fuzz_test` | 44s | 43.87 s | seeded random testing, both backends |
+| `toolchain_fuzz_test` | 30s | 31.45 s | six artifacts generated + compiled + run vs ref_mc |
+| `c_compiler_agnostic_test` | 26s | 28.65 s | gcc+clang -O2 over every variant |
+| `info_format_test` | 24s | 23.81 s | walks ALL valid examples against 10 embedded format models |
+| `ref_mc_sweep_test` | 24s | 23.20 s | byte-parity sweep vs generated Rust MC |
+| `benchmark_mc_test` | 15s | 16.27 s | six benchmarks x both backends + threads parity |
+| `utils_test` | 14s | 14.90 s | 114 tests incl. real-tool e2e (mmdc/plantuml/dot) |
+| `psl_translation_test` | 7s | 7.27 s | independent evaluator over all property-bearing examples |
+| `diagram_render_parity_test` | 5s | 5.50 s | internal half always; external half serialized (two mmdc must not run concurrently) |
+| `cargo test --lib` (360 tests) | 3s | 3.11 s | inline #[cfg(test)] modules of 35 files |
+| everything else (corpus, liveness, monitor, training, dev_docs, value_at, wide_ops, endpoint, parser_comparison) | <2s each | <1 s each (measured 0.00-0.93 s) | - |
 
-**Root `cargo test` total: ~48 min. Full matrix: ~1.5-2 h even warm.** The
-distribution is extremely skewed: one suite (example_projects) is 85% of the
-root time; the two SMT invocations are another ~34 min; docs_md is 2.7 min;
-everything else combined is under 6 min.
+**Root `cargo test` total: ~48 min before / 50m20s (3020 s) measured at the
+Phase 19 close-out. Full T3 matrix via `scripts/full_matrix.sh`: ~4h18m end-to-end
+(T0 ~1 min + root 50m20s + workspace 51m27s + smt-root 67m35s + smt-workspace
+67m21s + generated-code 5 s warm; the fuzz smoke is availability-gated and skips
+without nightly+clang).** The distribution is extremely skewed: one suite
+(example_projects) is 85% of the root time; the two SMT invocations are another
+~34 min (now ~12 min in sub-T3 tiers after the task-9 split); docs_md is 2.7 min
+(0.6 s filtered at T1); everything else combined is under 6 min - and the two
+cache-adopted parity suites dropped from 55 s combined to under 4 s.
 
 Consequences that drive the proposals below:
 

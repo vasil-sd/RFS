@@ -192,17 +192,19 @@ and you have a confirmed-working toolchain. Everything else is read on demand.
   calls extract/classify (the Rust port of the analysis pipeline, byte-identical
   to the python oracle). Dependencies: syn + pulldown-cmark + regex (the third
   declared exception). No rfs toolchain functionality changed.
-- Known-good baseline (re-measured 2026-11-08, Phase 12 task 6 close-out;
-  the 535 main-test count was preserved through Phases 9-11's docs-only and
-  functionality-preserving refactoring changes):
-  535/535 main tests (663 with `--workspace` - the 559 pre-dev_tools baseline +
-  rfs-dev's 104 tests; 537 with `--features smt`),
-  1683/1683 generated-code tests (192 modules), clippy without errors
-  (46 warning lines / 35 unique - dead-code in shared test modules
-  `tests/common/{prod_driver,mc_json,fail_variants}.rs` + pre-existing patterns
-  in `src/codegen/backends/c/fsm.rs` etc.), fmt clean;
-  50 valid + 13 invalid examples; 11 training categories / 267 aggregated SFT
-  examples (138 valid + 128 invalid snippets).
+- Known-good baseline (re-measured 2026-12-15 at the Phase 19 close-out -
+  supersedes the stale 2026-11-08 Phase 12 numbers it replaces; the functional
+  counts moved only by task 8's artifact_cache test module, which compiles into
+  every common-including test binary):
+  898/898 main tests (1108 with `--workspace` - incl. rfs-dev's 166; 976 with
+  `--features smt` under RFS_RUN_FULL_SMT=1, 1186 workspace-smt),
+  1825/1825 generated-code tests (208 modules - EXACT at the Phase 18 floor, no
+  codegen behaviour change), clippy without errors (95 warning lines, all
+  pre-existing - zero in any Phase 19 file), fmt clean;
+  60 valid + 30 invalid examples; 11 training categories / 277 aggregated SFT
+  examples (144 valid + 128 invalid snippets). Verification is tiered (T0-T3,
+  `BUILD.md` section 5): T0 always, `rfs-dev test-scope` selection for the rest,
+  full matrix only per its mandatory cases.
 
 ## 2. Documentation map (what each file is for)
 
@@ -350,7 +352,7 @@ dev_tools/SKILL.md. The grep/sed forms are the fallback when `rfs-dev` is absent
 | Change RFS syntax/grammar | `DESIGN.md` sections 5-6 (the language surface + grammar - KB.md section 3 is a pointer stub to them) + `KB.md` section 6.5 (parser findings); add examples FIRST | Update parser/validator | T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) + update DESIGN/KB |
 | Change the IR | `DESIGN.md` section 7 + `to_json`/`from_json` in `src/lang/ir.rs` (hand-rolled, D-P5-2) | Decide backward compat; bump `IR_VERSION` if needed | JSON round-trip tests + T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) |
 | Add a codegen backend language | `src/codegen/CODEGEN.md` fully + `src/codegen/backends/RUST.md` / `src/codegen/backends/C.md` as references | Implement 3 command fns in `src/codegen/backends/<lang>/*.rs`, register static in `BACKENDS` | per-command generation tests (see CODEGEN section 8) |
-| Phase implementation (Phases 0-17 COMPLETE; Phase 18 in progress - the real-world FSM example catalogue + the smt-bounded unification arc, tasks 3A-3E) | `docs/roadmap/INTRO.md` + `PROTOCOL.md` + `FORMATTING.md` fully + `docs/roadmap/phase_N/PHASE_N.md`; phase-specific docs (`DESIGN.md` sections 22-25 for the shipped MC/toolchain/docs decisions, `DESIGN.md` sections 12 + 5.10 for properties - KB.md section 2.6 is a pointer stub to them) | Two-stage protocol from PROTOCOL.md: planning stage writes `phase_N/PHASE_N_PLAN.md`, then stops for user review; implementation stage executes the plan, tracks corrections, writes `phase_N/PHASE_N_STATUS.md` at exit criteria | T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) + docs sync + TASKS.md entry |
+| Phase implementation (Phases 0-19 COMPLETE) | `docs/roadmap/INTRO.md` + `PROTOCOL.md` + `FORMATTING.md` fully + `docs/roadmap/phase_N/PHASE_N.md`; phase-specific docs (`DESIGN.md` sections 22-25 for the shipped MC/toolchain/docs decisions, `DESIGN.md` sections 12 + 5.10 for properties - KB.md section 2.6 is a pointer stub to them) | Two-stage protocol from PROTOCOL.md: planning stage writes `phase_N/PHASE_N_PLAN.md`, then stops for user review; implementation stage executes the plan, tracks corrections, writes `phase_N/PHASE_N_STATUS.md` at exit criteria | T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) + docs sync + TASKS.md entry |
 | Improve validator/codegen checks | `DESIGN.md` sections 19-20 (decision tables D1-D10) + `KB.md` section 7 | Implement checks, add invalid examples first | T0 always + `rfs-dev test-scope` selection (`BUILD.md` section 5 tiers) |
 | Training-set work | `KB.md` section 4.6 (format rules: 2 messages, `< think> ... < /think>` assistant, snippets auto-extracted) | Edit `training/<cat>/rfs_training.jsonl` | `cargo extract-training-snippets && cargo build-training && cargo test-training` |
 | LLM training run (GPU) | `head -60 training.py` (docstring only) + `BUILD.md` last command row | `python training.py --stage both` | `--dry-run` first for CPU-only data/reward validation |
